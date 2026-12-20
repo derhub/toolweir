@@ -1,0 +1,43 @@
+# Configuration, Secrets & CLI
+
+## Directory Layout
+
+```text
+~/.config/toolweir/
+├── .env.schema          # Varlock secret schema
+├── config.toml          # Upstream MCP servers (${VAR} refs) and sandbox limits
+├── scripts/             # Approved deterministic JS macros (<name>.toml + <name>.js)
+├── skills/              # Approved markdown playbooks (<name>.md)
+└── staging/             # Quarantined proposals awaiting review (never loaded by execute)
+
+~/.local/share/toolweir/
+└── toolweir.db          # Local search index and call-sequence telemetry
+```
+
+Starter templates: [examples/config.toml](../examples/config.toml) and [examples/env.schema.example](../examples/env.schema.example) (copy to `~/.config/toolweir/.env.schema`).
+
+## Upstream Servers
+
+Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server names must match `^[a-z][a-z0-9_]{0,63}$` so they map cleanly to `mcp.<server>.<tool>(args)`.
+
+- `transport = "stdio"`: spawns a local child process with `command`, `args`, and resolved `env`.
+- `transport = "http"`: connects to a Streamable HTTP MCP server at `url` with resolved `headers`.
+
+## Secrets & Varlock Modes
+
+`config.toml` references credentials via `${VAR_NAME}` placeholders rather than plaintext tokens. Two [Varlock](https://varlock.dev) modes are supported under `[varlock]`:
+
+- `mode = "direct"` (default): loads values via `varlock load --format json` when `varlock` is enabled and on `PATH`, merged with process environment variables (supporting `varlock run -- toolweir serve`). Missing `${VAR_NAME}` references fail at startup.
+- `mode = "proxy"`: requires `proxy_url`; expands `${VAR_NAME}` into deterministic placeholders without reading plaintext secrets into `toolweir` memory, injects `HTTP_PROXY` and `HTTPS_PROXY` into stdio upstreams, and routes HTTP upstreams through `proxy_url`.
+
+In both modes, resolved secret values or placeholders are replaced with `[REDACTED]` if echoed in sandbox return values, logs, or errors.
+
+## CLI Commands
+
+Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
+
+- `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, and `skills/` (`--no-watch` disables hot-reload).
+- `toolweir serve --http 127.0.0.1:8787 [--bearer-token <token>] [--allow-non-loopback]`: serve MCP over Streamable HTTP/SSE at `/mcp`. Binds loopback-only by default; `--bearer-token` (or `TOOLWEIR_HTTP_TOKEN`) enforces `Authorization: Bearer <token>`.
+- `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
+- `toolweir review [name] [--approve | --discard]`: inspect, approve (committing atomically and refreshing search), or discard staged proposals.
+- `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.

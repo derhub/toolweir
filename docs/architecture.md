@@ -1,0 +1,23 @@
+# Architecture & Decisions
+
+## Core Invariants
+
+- **Strict 2-tool MCP surface**: both `stdio` and Streamable HTTP transports expose only `search` and `execute`. Any other tool name is rejected.
+- **Search priority**: full-text search ranks approved scripts first, approved skills second, and compact TypeScript-style upstream tool signatures third.
+- **Sandbox isolation**: each `execute` call runs in a fresh JavaScript context with bounded loop iterations, recursion depth, stack size, log buffer size, and wall-clock timeout. Only `mcp.*`, `scripts.*`, `toolweir.propose(...)`, and captured `console.log` are exposed.
+- **Quarantine boundary**: `staging/` is write-only during `execute`; neither `search` nor `scripts.*` nor hot-reload reads from `staging/`.
+- **Fail-safe hot-reload**: filesystem changes to `config.toml`, `scripts/`, and `skills/` refresh the search index and runtime snapshot live. Invalid edits log a warning and keep the last valid snapshot active.
+
+## Decisions
+
+- **Strictly two MCP tools (`search`, `execute`)** (vs forwarding every upstream tool directly): keeps verbose JSON Schemas and large intermediate payloads out of the LLM context window.
+- **Fresh JS context per `execute` call** (vs persistent shared runtime): prevents cross-run global state leaks and guarantees every run starts under clean sandbox limits.
+- **Fail-closed promotion gate** (vs auto-saving repeated workflows): ensures agent-generated code never becomes executable in `scripts/` without explicit operator approval.
+- **Bundled [SQLite](https://sqlite.org) FTS5** (vs external search daemon): keeps the runtime a single binary with zero external runtime dependencies.
+- **Direct HTTP server on the shared HTTP stack** (vs adding a full web framework): serves a single `/mcp` endpoint with Bearer auth and loopback guard without extra framework dependencies.
+
+## Caveats
+
+- Local Streamable HTTP/SSE serves `/mcp` over loopback by default; place a TLS-terminating reverse proxy in front of `toolweir` if exposing it beyond localhost.
+- When `varlock` is not installed on `PATH` in `mode = "direct"`, `toolweir` falls back to process environment variables and still errors at startup if any `${VAR_NAME}` referenced in `config.toml` is missing.
+- Hot-reload updates `scripts/`, `skills/`, sandbox limits, and secret scrubbers live; adding or removing upstream MCP server connections still requires restarting `toolweir serve`.

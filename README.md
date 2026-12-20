@@ -1,67 +1,60 @@
 # toolweir
 
-Single-binary local [Model Context Protocol (MCP)](https://modelcontextprotocol.io) runtime and sandboxed JavaScript execution layer.
+**One local binary. Two MCP tools. Zero context bloat.**
 
-`toolweir` aggregates upstream MCP servers behind strictly two exposed tools (`search` and `execute`), resolves upstream credentials via [Varlock](https://varlock.dev) or process environment variables, and gates promotion of repeated agent workflows into reusable scripts or skills behind explicit operator approval.
+Connect as many [Model Context Protocol (MCP)](https://modelcontextprotocol.io) servers as you want behind a single local runtime. Instead of dumping dozens of verbose JSON tool schemas and massive API responses into your LLM's context window, `toolweir` exposes strictly two tools:
 
-## MCP Tool Surface
+- **`search`** — instant local full-text search across your saved scripts, playbooks, and compact TypeScript-style upstream tool signatures.
+- **`execute`** — runs LLM-written JavaScript in a fresh, locked-down sandbox that calls `mcp.<server>.<tool>(args)` and `scripts.<name>(args)` locally and returns only the final result.
 
-Connected MCP clients see only two tools regardless of how many upstream servers, scripts, or skills are configured:
+When a workflow proves useful, the agent can propose saving it via `toolweir.propose(...)` — gated behind an explicit human approval prompt so agent-written code never becomes active without your sign-off.
 
-- `search(query: string, limit?: number)`: full-text search returning compact matches ranked with approved scripts first, approved skills second, and compact TypeScript-style signatures for upstream MCP tools third.
-- `execute(code: string)`: runs JavaScript in a fresh, isolated context per call with async `mcp.<server>.<tool>(args)`, `scripts.<name>(args)`, `toolweir.propose(spec)`, and captured `console.log`. Filesystem, `process.env`, raw auth headers, and arbitrary network access are unavailable.
+## Quick Start
 
-## Storage & Contracts
+### 1. Install
 
-```text
-~/.config/toolweir/
-├── .env.schema          # Varlock secret schema
-├── config.toml          # Upstream MCP servers (${VAR} refs) and sandbox limits
-├── scripts/             # Approved deterministic JS macros (<name>.toml + <name>.js)
-├── skills/              # Approved markdown playbooks (<name>.md)
-└── staging/             # Quarantined proposals awaiting review (never loaded by execute)
-
-~/.local/share/toolweir/
-└── toolweir.db          # Local search index and call-sequence telemetry
-```
-
-Starter config templates live in [examples/config.toml](examples/config.toml) and [examples/env.schema.example](examples/env.schema.example) (copy to `~/.config/toolweir/.env.schema`).
-
-### Secrets & Scrubbing
-
-`config.toml` references credentials with `${VAR_NAME}` placeholders instead of plaintext values. On startup, `toolweir` loads values via `varlock load --format json` when `varlock` is enabled and available, merged with process environment variables (supporting `varlock run -- toolweir serve`). Resolved secret values are injected only into upstream MCP child processes or HTTP headers and are replaced with `[REDACTED]` if echoed in sandbox return values, logs, or errors.
-
-### Promotion Gate
-
-Calling `toolweir.propose({ kind, name, description, inputs, requires_mcp, code, instructions })` inside `execute` never writes directly to `scripts/` or `skills/`. It triggers an MCP `elicitation/create` prompt in the client, falling back to a macOS dialog or interactive TTY prompt when the client does not support elicitation, and failing closed to staging when non-interactive:
-
-- Approved proposals commit atomically to `scripts/` and/or `skills/` and re-index immediately.
-- Declined or deferred proposals write only to `staging/<name>.json` for manual inspection via `toolweir review`.
-
-## Usage
-
-- `toolweir serve`: start the MCP stdio server exposing `search` and `execute` (logs write to `stderr` so `stdout` carries only JSON-RPC frames).
-- `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
-- `toolweir review [name] [--approve | --discard]`: inspect, promote, or discard staged proposals.
-- `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh the index.
-
-Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
-
-## Decisions
-
-- **Strictly two MCP tools (`search`, `execute`)** (vs forwarding every upstream tool directly): keeps verbose JSON Schemas and large intermediate payloads out of the LLM context window.
-- **Fresh JS context per `execute` call** (vs persistent shared runtime): prevents cross-run global state leaks and guarantees every run starts under clean sandbox limits.
-- **Fail-closed promotion gate** (vs auto-saving repeated workflows): ensures agent-generated code never becomes executable in `scripts/` without explicit operator approval.
-- **Bundled [SQLite](https://sqlite.org) FTS5** (vs external search daemon): keeps the runtime a single binary with zero external runtime dependencies.
-
-## Prerequisites & Caveats
-
-- Building from source requires a Rust 2024 toolchain (`rustc` / `cargo`) and a system C compiler for bundled SQLite; the resulting binary has no external runtime dependencies:
+Requires a Rust 2024 toolchain (`cargo`) and a system C compiler for bundled [SQLite](https://sqlite.org). The compiled binary has zero external runtime dependencies.
 
 ```bash
-cargo build --release
 cargo install --path .
 ```
 
-- v1 serves MCP over `stdio` only; local HTTP/SSE server transport is not yet implemented.
-- When `varlock` is not installed on `PATH`, `toolweir` falls back to process environment variables and still errors at startup if any `${VAR_NAME}` referenced in `config.toml` is missing.
+### 2. Configure upstream MCP servers
+
+Copy [examples/config.toml](examples/config.toml) to `~/.config/toolweir/config.toml` and reference credentials with `${VAR_NAME}` placeholders instead of plaintext tokens:
+
+```toml
+[servers.github]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
+```
+
+### 3. Point your MCP client at `toolweir`
+
+Run over `stdio` (Claude Code, Cursor, OpenCode, T3 Code):
+
+```bash
+toolweir serve
+```
+
+Or serve Streamable HTTP/SSE locally on loopback:
+
+```bash
+toolweir serve --http 127.0.0.1:8787 --bearer-token "$TOOLWEIR_HTTP_TOKEN"
+```
+
+## Why toolweir
+
+- **Minimal context footprint**: upstream schemas stay indexed locally in SQLite FTS5; intermediate payloads stay inside the JS sandbox.
+- **Sandboxed by default**: every `execute` call runs in a fresh isolated JS context with loop, stack, and wall-clock timeout limits — no filesystem, `process.env`, or arbitrary network globals.
+- **No plaintext secrets**: integrates with [Varlock](https://varlock.dev) (`direct` or `proxy` egress mode) and redacts any echoed secret before output reaches the LLM.
+- **Human-gated promotion**: approve repeated workflows into reusable scripts or skills in-chat, or quarantine drafts in `staging/` for `toolweir review`.
+- **Live hot-reload**: edit `config.toml`, `scripts/`, or `skills/` without restarting `toolweir serve`.
+
+## Documentation
+
+- [Configuration, Secrets & CLI](docs/configuration.md) — config layout, Varlock direct/proxy modes, HTTP transport flags, and CLI commands.
+- [Workflow Promotion & Staging](docs/promotion.md) — `toolweir.propose(...)`, human approval flow, and script/skill asset formats.
+- [Architecture & Decisions](docs/architecture.md) — design invariants, tradeoffs, and caveats.
