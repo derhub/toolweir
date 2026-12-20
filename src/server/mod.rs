@@ -1,9 +1,11 @@
 pub mod http;
 pub mod watcher;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use rmcp::ErrorData as McpError;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequestParams,
@@ -11,19 +13,20 @@ use rmcp::model::{
     ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool,
 };
 use rmcp::service::{Peer, RequestContext, RoleServer};
-use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{SandboxLimits, SecretScrubber, load_resolved_config};
+use crate::config::{
+    SandboxLimits, SecretScrubber, UpstreamServerConfig, VarlockMode, load_resolved_config,
+};
 use crate::promotion::{
     ApprovalDecision, ApprovalGate, NativePromptGate, PromotionError, PromotionService, Proposal,
     ProposalKind,
 };
 use crate::sandbox::Sandbox;
 use crate::store::{Store, load_active_scripts, load_active_skills};
-use crate::types::AppPaths;
-use crate::upstream::{UpstreamCaller, UpstreamTool};
+use crate::types::{AppPaths, ServerName};
+use crate::upstream::{UpstreamCaller, UpstreamConnector, UpstreamTool};
 
 #[derive(Debug, Deserialize)]
 struct SearchArgs {
@@ -150,7 +153,10 @@ impl ApprovalGate for McpElicitationGate {
 pub struct RuntimeSnapshot {
     pub limits: SandboxLimits,
     pub scrubber: SecretScrubber,
+    pub upstream: Arc<dyn UpstreamCaller>,
     pub tools: Vec<UpstreamTool>,
+    pub servers_cfg: BTreeMap<ServerName, UpstreamServerConfig>,
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +164,8 @@ pub struct ReloadSummary {
     pub scripts_count: usize,
     pub skills_count: usize,
     pub config_reloaded: bool,
+    pub upstreams_reloaded: bool,
+    pub tools_count: usize,
 }
 
 /// MCP ServerHandler exposing strictly two tools: `search` and `execute`.
@@ -167,6 +175,7 @@ pub struct ToolweirServer {
     store: Arc<Store>,
     sandbox: Arc<Sandbox>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    connector: Option<Arc<dyn UpstreamConnector>>,
     gate_override: Option<Arc<dyn ApprovalGate>>,
 }
 
@@ -177,6 +186,32 @@ impl ToolweirServer {
         scrubber: SecretScrubber,
         store: Arc<Store>,
         upstream: Arc<dyn UpstreamCaller>,
+        gate_override: Option<Arc<dyn ApprovalGate>>,
+    ) -> anyhow::Result<Self> {
+        Self::initialize_with_connector(
+            paths,
+            limits,
+            scrubber,
+            store,
+            upstream,
+            BTreeMap::new(),
+            None,
+            None,
+            gate_override,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn initialize_with_connector(
+        paths: AppPaths,
+        limits: SandboxLimits,
+        scrubber: SecretScrubber,
+        store: Arc<Store>,
+        upstream: Arc<dyn UpstreamCaller>,
+        servers_cfg: BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<String>,
+        connector: Option<Arc<dyn UpstreamConnector>>,
         gate_override: Option<Arc<dyn ApprovalGate>>,
     ) -> anyhow::Result<Self> {
         let scripts = load_active_scripts(&paths)?;
@@ -198,13 +233,16 @@ impl ToolweirServer {
             limits.clone(),
             scrubber.clone(),
             Arc::clone(&store),
-            upstream,
+            Arc::clone(&upstream),
             promotion,
         ));
         let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
             limits,
             scrubber,
+            upstream,
             tools: upstream_tools,
+            servers_cfg,
+            proxy_url,
         }));
 
         Ok(Self {
@@ -212,6 +250,7 @@ impl ToolweirServer {
             store,
             sandbox,
             snapshot,
+            connector,
             gate_override,
         })
     }
@@ -223,19 +262,60 @@ impl ToolweirServer {
             .unwrap_or_default()
     }
 
-    /// Reloads active `scripts/`, `skills/`, and `config.toml` (sandbox limits + scrubber)
-    /// into SQLite FTS5 and the live `RuntimeSnapshot`. Never reads `staging/`.
-    /// On config parse error, preserves the previous valid snapshot.
-    pub fn reload_from_disk(&self) -> anyhow::Result<ReloadSummary> {
+    pub fn current_tools(&self) -> Vec<UpstreamTool> {
+        self.snapshot
+            .read()
+            .map(|s| s.tools.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reloads active `scripts/`, `skills/`, and `config.toml` (limits, scrubber, and
+    /// upstream MCP servers when `[servers.*]` or proxy settings change) atomically.
+    /// Never reads `staging/`. On any error, preserves the previous valid snapshot.
+    pub async fn reload_from_disk_async(&self) -> anyhow::Result<ReloadSummary> {
         let scripts = load_active_scripts(&self.paths)?;
         let skills = load_active_skills(&self.paths)?;
         self.store.replace_scripts(&scripts)?;
         self.store.replace_skills(&skills)?;
 
+        let prev = self
+            .snapshot
+            .read()
+            .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?
+            .clone();
+
         let mut config_reloaded = false;
+        let mut upstreams_reloaded = false;
+        let mut tools_count = prev.tools.len();
+
         if self.paths.config_file().exists() {
             let (cfg, scrubber) = load_resolved_config(&self.paths, None)?;
-            if let Ok(mut guard) = self.snapshot.write() {
+            let new_proxy = (cfg.varlock.mode == VarlockMode::Proxy)
+                .then_some(cfg.varlock.proxy_url.clone())
+                .flatten();
+
+            let upstreams_changed = cfg.servers != prev.servers_cfg || new_proxy != prev.proxy_url;
+
+            if upstreams_changed && let Some(connector) = &self.connector {
+                // Two-phase atomic swap: connect and list_tools before mutating live state.
+                let new_upstream = connector
+                    .connect(&cfg.servers, new_proxy.as_deref())
+                    .await?;
+                let new_tools = new_upstream.list_tools().await?;
+                let entries: Vec<_> = new_tools.iter().map(UpstreamTool::to_index_entry).collect();
+                self.store.replace_tools(&entries)?;
+                tools_count = new_tools.len();
+
+                if let Ok(mut guard) = self.snapshot.write() {
+                    guard.limits = cfg.sandbox;
+                    guard.scrubber = scrubber;
+                    guard.upstream = new_upstream;
+                    guard.tools = new_tools;
+                    guard.servers_cfg = cfg.servers;
+                    guard.proxy_url = new_proxy;
+                }
+                upstreams_reloaded = true;
+            } else if let Ok(mut guard) = self.snapshot.write() {
                 guard.limits = cfg.sandbox;
                 guard.scrubber = scrubber;
             }
@@ -246,6 +326,8 @@ impl ToolweirServer {
             scripts_count: scripts.len(),
             skills_count: skills.len(),
             config_reloaded,
+            upstreams_reloaded,
+            tools_count,
         })
     }
 
@@ -325,10 +407,12 @@ impl ServerHandler for ToolweirServer {
                 let args: SearchArgs = serde_json::from_value(args_val).map_err(|e| {
                     McpError::invalid_params(format!("invalid search arguments: {e}"), None)
                 })?;
-                let hits = self.store.search(&args.query, args.limit).map_err(|e| {
-                    McpError::internal_error(format!("search failed: {e}"), None)
-                })?;
-                let payload = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
+                let hits = self
+                    .store
+                    .search(&args.query, args.limit)
+                    .map_err(|e| McpError::internal_error(format!("search failed: {e}"), None))?;
+                let payload =
+                    serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
                 Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
             }
             "execute" => {
@@ -348,7 +432,14 @@ impl ServerHandler for ToolweirServer {
 
                 match self
                     .sandbox
-                    .execute_with_snapshot(&args.code, snap.limits, snap.scrubber, snap.tools, gate)
+                    .execute_with_snapshot(
+                        &args.code,
+                        snap.limits,
+                        snap.scrubber,
+                        snap.upstream,
+                        snap.tools,
+                        gate,
+                    )
                     .await
                 {
                     Ok(output) => {

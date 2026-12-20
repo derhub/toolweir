@@ -35,9 +35,10 @@ pub fn start_watcher(paths: AppPaths, server: ToolweirServer) -> anyhow::Result<
         let Ok(event) = res else {
             return;
         };
-        let relevant = event.paths.iter().any(|p| {
-            is_watched_path(p, &config_file, &scripts_dir, &skills_dir, &staging_dir)
-        });
+        let relevant = event
+            .paths
+            .iter()
+            .any(|p| is_watched_path(p, &config_file, &scripts_dir, &skills_dir, &staging_dir));
         if relevant {
             let _ = tx.try_send(());
         }
@@ -51,19 +52,21 @@ pub fn start_watcher(paths: AppPaths, server: ToolweirServer) -> anyhow::Result<
             tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
             while rx.try_recv().is_ok() {}
 
-            match server.reload_from_disk() {
+            match server.reload_from_disk_async().await {
                 Ok(summary) => {
                     tracing::info!(
                         scripts = summary.scripts_count,
                         skills = summary.skills_count,
                         config_reloaded = summary.config_reloaded,
+                        upstreams_reloaded = summary.upstreams_reloaded,
+                        tools = summary.tools_count,
                         "hot-reloaded toolweir assets"
                     );
                 }
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
-                        "hot-reload skipped due to invalid config or asset; keeping previous state"
+                        "hot-reload skipped due to invalid config or upstream failure; keeping previous state"
                     );
                 }
             }

@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ContentBlock};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
-use rmcp::ServiceExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -68,6 +68,32 @@ pub trait UpstreamCaller: Send + Sync {
         tool: &str,
         args: Value,
     ) -> Result<Value, UpstreamError>;
+}
+
+/// Connects a set of configured upstream MCP servers into an `UpstreamCaller` pool.
+#[async_trait]
+pub trait UpstreamConnector: Send + Sync {
+    async fn connect(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError>;
+}
+
+/// Production connector backed by `RmcpUpstreamPool`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RmcpUpstreamConnector;
+
+#[async_trait]
+impl UpstreamConnector for RmcpUpstreamConnector {
+    async fn connect(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
+        let pool = RmcpUpstreamPool::connect_all(servers, proxy_url).await?;
+        Ok(Arc::new(pool))
+    }
 }
 
 /// Live pool of upstream MCP servers managed via `rmcp` client connections.
@@ -179,7 +205,8 @@ impl UpstreamCaller for RmcpUpstreamPool {
                     reason: err.to_string(),
                 })?;
             for tool in tools {
-                let schema = serde_json::to_value(tool.input_schema.as_ref()).unwrap_or(Value::Null);
+                let schema =
+                    serde_json::to_value(tool.input_schema.as_ref()).unwrap_or(Value::Null);
                 all_tools.push(UpstreamTool {
                     server: server.clone(),
                     name: tool.name.into_owned(),

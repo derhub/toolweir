@@ -6,7 +6,7 @@
 - **Search priority**: full-text search ranks approved scripts first, approved skills second, and compact TypeScript-style upstream tool signatures third.
 - **Sandbox isolation**: each `execute` call runs in a fresh JavaScript context with bounded loop iterations, recursion depth, stack size, log buffer size, and wall-clock timeout. Only `mcp.*`, `scripts.*`, `toolweir.propose(...)`, and captured `console.log` are exposed.
 - **Quarantine boundary**: `staging/` is write-only during `execute`; neither `search` nor `scripts.*` nor hot-reload reads from `staging/`.
-- **Fail-safe hot-reload**: filesystem changes to `config.toml`, `scripts/`, and `skills/` refresh the search index and runtime snapshot live. Invalid edits log a warning and keep the last valid snapshot active.
+- **Fail-safe hot-reload**: filesystem changes to `config.toml`, `scripts/`, and `skills/` refresh the search index, runtime limits, scrubber, and upstream MCP server connections live. Invalid edits or failed upstream reconnects log a warning and keep the last valid snapshot active.
 
 ## Decisions
 
@@ -20,4 +20,3 @@
 
 - Local Streamable HTTP/SSE serves `/mcp` over loopback by default; place a TLS-terminating reverse proxy in front of `toolweir` if exposing it beyond localhost.
 - When `varlock` is not installed on `PATH` in `mode = "direct"`, `toolweir` falls back to process environment variables and still errors at startup if any `${VAR_NAME}` referenced in `config.toml` is missing.
-- Hot-reload updates `scripts/`, `skills/`, sandbox limits, and secret scrubbers live; adding or removing upstream MCP server connections still requires restarting `toolweir serve`.

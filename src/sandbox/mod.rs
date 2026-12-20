@@ -89,6 +89,7 @@ impl Sandbox {
             code,
             self.limits.clone(),
             self.scrubber.clone(),
+            Arc::clone(&self.upstream),
             tools,
             gate,
         )
@@ -100,6 +101,7 @@ impl Sandbox {
         code: &str,
         limits: SandboxLimits,
         scrubber: SecretScrubber,
+        upstream: Arc<dyn UpstreamCaller>,
         tools: Vec<UpstreamTool>,
         gate: Arc<dyn ApprovalGate>,
     ) -> Result<ExecuteOutput, SandboxError> {
@@ -111,7 +113,6 @@ impl Sandbox {
 
         let code = code.to_owned();
         let scrub_for_worker = scrubber.clone();
-        let upstream = Arc::clone(&self.upstream);
         let promotion = Arc::clone(&self.promotion);
         let handle = tokio::runtime::Handle::current();
 
@@ -145,11 +146,7 @@ impl Sandbox {
                     .map(|line| scrubber.scrub_str(&line))
                     .collect();
 
-                let promotion_hint = self
-                    .store
-                    .record_call_sequence(&calls, true)
-                    .ok()
-                    .flatten();
+                let promotion_hint = self.store.record_call_sequence(&calls, true).ok().flatten();
 
                 Ok(ExecuteOutput {
                     value,
@@ -202,16 +199,15 @@ async fn run_isolated_js(
 
     register_console(&mut ctx, Rc::clone(&logs))
         .map_err(|e| SandboxError::JsException(e.to_string()))?;
-    register_mcp_bindings(
+    register_mcp_bindings(&mut ctx, tools, upstream, scrubber, Rc::clone(&calls))
+        .map_err(|e| SandboxError::JsException(e.to_string()))?;
+    register_script_bindings(
         &mut ctx,
-        tools,
-        upstream,
-        scrubber,
+        active_scripts,
+        available_servers,
         Rc::clone(&calls),
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
-    register_script_bindings(&mut ctx, active_scripts, available_servers, Rc::clone(&calls))
-        .map_err(|e| SandboxError::JsException(e.to_string()))?;
     register_toolweir_bindings(&mut ctx, promotion, gate, Rc::clone(&calls))
         .map_err(|e| SandboxError::JsException(e.to_string()))?;
 

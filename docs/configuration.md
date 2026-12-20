@@ -41,3 +41,4 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 - `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
 - `toolweir review [name] [--approve | --discard]`: inspect, approve (committing atomically and refreshing search), or discard staged proposals.
 - `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.
+- `toolweir doctor [--json]`: verify config and secret resolution, Varlock/proxy setup, SQLite FTS5 + active assets, and live upstream MCP server reachability (exits 0 on pass/warn, 1 on any error, never prints secret values).

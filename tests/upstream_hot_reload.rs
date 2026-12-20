@@ -1,0 +1,255 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, ContentBlock};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+use toolweir::config::{SandboxLimits, SecretScrubber, UpstreamServerConfig, UpstreamTransport};
+use toolweir::server::ToolweirServer;
+use toolweir::store::Store;
+use toolweir::types::{AppPaths, ServerName};
+use toolweir::upstream::{UpstreamCaller, UpstreamConnector, UpstreamError, UpstreamTool};
+
+struct DynamicMockPool {
+    servers: Vec<ServerName>,
+}
+
+#[async_trait]
+impl UpstreamCaller for DynamicMockPool {
+    async fn list_tools(&self) -> Result<Vec<UpstreamTool>, UpstreamError> {
+        Ok(self
+            .servers
+            .iter()
+            .map(|srv| UpstreamTool {
+                server: srv.clone(),
+                name: "ping".to_owned(),
+                description: format!("Ping {srv}"),
+                input_schema: json!({ "type": "object" }),
+            })
+            .collect())
+    }
+
+    async fn call_tool(
+        &self,
+        server: &ServerName,
+        tool: &str,
+        _args: Value,
+    ) -> Result<Value, UpstreamError> {
+        if self.servers.contains(server) && tool == "ping" {
+            return Ok(json!({ "pong": server.as_str() }));
+        }
+        Err(UpstreamError::UnknownServer(server.clone()))
+    }
+}
+
+struct CountingConnector {
+    connect_calls: AtomicUsize,
+}
+
+#[async_trait]
+impl UpstreamConnector for CountingConnector {
+    async fn connect(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        _proxy_url: Option<&str>,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        let broken = ServerName::parse("broken").unwrap();
+        if servers.contains_key(&broken) {
+            return Err(UpstreamError::Connect {
+                server: broken,
+                reason: "simulated connection failure".to_owned(),
+            });
+        }
+        Ok(Arc::new(DynamicMockPool {
+            servers: servers.keys().cloned().collect(),
+        }))
+    }
+}
+
+fn text_from_result(content: &[ContentBlock]) -> String {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn upstream_hot_reload_adds_removes_skips_unchanged_and_preserves_on_error() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let alpha = ServerName::parse("alpha").unwrap();
+    let initial_servers = BTreeMap::from([(
+        alpha.clone(),
+        UpstreamServerConfig {
+            transport: UpstreamTransport::Stdio {
+                command: "echo".to_owned(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+        },
+    )]);
+
+    fs::write(
+        paths.config_file(),
+        r#"
+[sandbox]
+max_loop_iterations = 5000
+
+[servers.alpha]
+transport = "stdio"
+command = "echo"
+"#,
+    )
+    .expect("write initial config");
+
+    let store = Arc::new(Store::open(&paths.db_file()).expect("open db"));
+    let connector = Arc::new(CountingConnector {
+        connect_calls: AtomicUsize::new(0),
+    });
+    let initial_pool: Arc<dyn UpstreamCaller> = Arc::new(DynamicMockPool {
+        servers: vec![alpha.clone()],
+    });
+
+    let server = ToolweirServer::initialize_with_connector(
+        paths.clone(),
+        SandboxLimits {
+            max_loop_iterations: 5000,
+            ..SandboxLimits::default()
+        },
+        SecretScrubber::default(),
+        Arc::clone(&store),
+        initial_pool,
+        initial_servers,
+        None,
+        Some(connector.clone()),
+        None,
+    )
+    .await
+    .expect("init server");
+
+    // 1. Sandbox-only edit must NOT reconnect upstreams.
+    fs::write(
+        paths.config_file(),
+        r#"
+[sandbox]
+max_loop_iterations = 9000
+
+[servers.alpha]
+transport = "stdio"
+command = "echo"
+"#,
+    )
+    .expect("write sandbox-only edit");
+
+    let summary1 = server.reload_from_disk_async().await.expect("reload 1");
+    assert!(summary1.config_reloaded);
+    assert!(!summary1.upstreams_reloaded);
+    assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.current_limits().max_loop_iterations, 9000);
+
+    // 2. Add server `beta` -> reconnects, updates FTS5, and is callable via MCP execute!
+    fs::write(
+        paths.config_file(),
+        r#"
+[sandbox]
+max_loop_iterations = 9000
+
+[servers.alpha]
+transport = "stdio"
+command = "echo"
+
+[servers.beta]
+transport = "stdio"
+command = "echo"
+"#,
+    )
+    .expect("write add beta");
+
+    let summary2 = server.reload_from_disk_async().await.expect("reload 2");
+    assert!(summary2.upstreams_reloaded);
+    assert_eq!(summary2.tools_count, 2);
+    assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.search("beta", 5).expect("search beta").len(), 1);
+
+    let (client_io, server_io) = tokio::io::duplex(65_536);
+    let srv_clone = server.clone();
+    let srv_task = tokio::spawn(async move {
+        let running = srv_clone.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("connect");
+
+    let exec_beta = client
+        .call_tool(
+            CallToolRequestParams::new("execute").with_arguments(
+                json!({ "code": "return await mcp.beta.ping({});" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("call beta");
+    let out: Value = serde_json::from_str(&text_from_result(&exec_beta.content)).unwrap();
+    assert_eq!(out["value"], json!({ "pong": "beta" }));
+
+    // 3. Broken upstream fails reload -> previous alpha+beta pool and FTS5 index remain active.
+    fs::write(
+        paths.config_file(),
+        r#"
+[servers.broken]
+transport = "stdio"
+command = "echo"
+"#,
+    )
+    .expect("write broken");
+
+    let err = server
+        .reload_from_disk_async()
+        .await
+        .expect_err("broken upstream must fail reload");
+    assert!(err.to_string().contains("broken"));
+    assert_eq!(server.current_tools().len(), 2);
+    assert_eq!(
+        store
+            .search("beta", 5)
+            .expect("search beta still there")
+            .len(),
+        1
+    );
+
+    // 4. Remove `beta` -> reconnects and drops `beta` from FTS5.
+    fs::write(
+        paths.config_file(),
+        r#"
+[servers.alpha]
+transport = "stdio"
+command = "echo"
+"#,
+    )
+    .expect("write remove beta");
+
+    let summary4 = server.reload_from_disk_async().await.expect("reload 4");
+    assert!(summary4.upstreams_reloaded);
+    assert_eq!(summary4.tools_count, 1);
+    assert!(
+        store
+            .search("beta", 5)
+            .expect("search beta gone")
+            .is_empty()
+    );
+
+    drop(client);
+    let _ = srv_task.await;
+}

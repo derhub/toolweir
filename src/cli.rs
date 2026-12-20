@@ -9,6 +9,7 @@ use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::load_resolved_config;
+use crate::doctor::run_doctor;
 use crate::promotion::PromotionService;
 use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
@@ -17,7 +18,7 @@ use crate::store::{
     Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
 };
 use crate::types::{AppPaths, AssetName};
-use crate::upstream::RmcpUpstreamPool;
+use crate::upstream::{RmcpUpstreamConnector, RmcpUpstreamPool};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -73,6 +74,12 @@ pub enum Commands {
         /// Path to a .toml script manifest or .md skill playbook
         path: PathBuf,
     },
+    /// Run health checks on config, secrets, SQLite FTS5, and upstream MCP servers
+    Doctor {
+        /// Output machine-readable JSON instead of a human checklist
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -101,6 +108,7 @@ pub async fn run() -> anyhow::Result<()> {
         } => cmd_review(&paths, name.as_deref(), approve, discard),
         Commands::List => cmd_list(&paths),
         Commands::Import { path } => cmd_import(&paths, &path),
+        Commands::Doctor { json } => cmd_doctor(&paths, json).await,
     }
 }
 
@@ -125,13 +133,23 @@ async fn cmd_serve(
     let (cfg, scrubber) = load_resolved_config(&paths, None)?;
     let store = Arc::new(Store::open(&paths.db_file())?);
     let proxy_url = (cfg.varlock.mode == crate::config::VarlockMode::Proxy)
-        .then_some(cfg.varlock.proxy_url.as_deref())
+        .then_some(cfg.varlock.proxy_url.clone())
         .flatten();
-    let upstream = Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url).await?);
+    let upstream =
+        Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url.as_deref()).await?);
 
-    let server =
-        ToolweirServer::initialize(paths.clone(), cfg.sandbox, scrubber, store, upstream, None)
-            .await?;
+    let server = ToolweirServer::initialize_with_connector(
+        paths.clone(),
+        cfg.sandbox,
+        scrubber,
+        store,
+        upstream,
+        cfg.servers,
+        proxy_url,
+        Some(Arc::new(RmcpUpstreamConnector)),
+        None,
+    )
+    .await?;
 
     let _watch_guard = if no_watch {
         None
@@ -258,7 +276,11 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
 
             let scripts = load_active_scripts(paths)?;
             store.replace_scripts(&scripts)?;
-            println!("Imported script '{}' into {}", manifest.name, dst_js.display());
+            println!(
+                "Imported script '{}' into {}",
+                manifest.name,
+                dst_js.display()
+            );
         }
         "md" => {
             let raw = fs::read_to_string(src)
@@ -272,6 +294,19 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
             println!("Imported skill '{}' into {}", skill.name, dst_md.display());
         }
         other => bail!("unsupported import extension '.{other}' (expected .toml or .md)"),
+    }
+    Ok(())
+}
+
+async fn cmd_doctor(paths: &AppPaths, json_mode: bool) -> anyhow::Result<()> {
+    let report = run_doctor(paths, &RmcpUpstreamConnector, None).await;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.format_human());
+    }
+    if !report.ok {
+        bail!("doctor reported one or more failed checks");
     }
     Ok(())
 }
