@@ -167,7 +167,12 @@ impl Store {
         let steps_json = serde_json::to_string(steps)?;
         let mut hasher = Sha256::new();
         hasher.update(steps_json.as_bytes());
-        let sequence_hash = format!("{:x}", hasher.finalize());
+        let digest = hasher.finalize();
+        let mut sequence_hash = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut sequence_hash, "{byte:02x}");
+        }
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
