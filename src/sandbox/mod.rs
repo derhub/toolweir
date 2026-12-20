@@ -85,6 +85,24 @@ impl Sandbox {
         tools: Vec<UpstreamTool>,
         gate: Arc<dyn ApprovalGate>,
     ) -> Result<ExecuteOutput, SandboxError> {
+        self.execute_with_snapshot(
+            code,
+            self.limits.clone(),
+            self.scrubber.clone(),
+            tools,
+            gate,
+        )
+        .await
+    }
+
+    pub async fn execute_with_snapshot(
+        &self,
+        code: &str,
+        limits: SandboxLimits,
+        scrubber: SecretScrubber,
+        tools: Vec<UpstreamTool>,
+        gate: Arc<dyn ApprovalGate>,
+    ) -> Result<ExecuteOutput, SandboxError> {
         // Load active scripts fresh from `scripts/` only (never `staging/`).
         let active_scripts = load_active_scripts(&self.paths)
             .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
@@ -92,8 +110,7 @@ impl Sandbox {
             tools.iter().map(|t| t.server.clone()).collect();
 
         let code = code.to_owned();
-        let limits = self.limits.clone();
-        let scrubber = self.scrubber.clone();
+        let scrub_for_worker = scrubber.clone();
         let upstream = Arc::clone(&self.upstream);
         let promotion = Arc::clone(&self.promotion);
         let handle = tokio::runtime::Handle::current();
@@ -110,7 +127,7 @@ impl Sandbox {
                     &active_scripts,
                     &available_servers,
                     upstream,
-                    scrubber,
+                    scrub_for_worker,
                     promotion,
                     gate,
                 )
@@ -122,10 +139,10 @@ impl Sandbox {
 
         match run_result {
             Ok((raw_value, raw_logs, calls)) => {
-                let value = self.scrubber.scrub_json(&raw_value);
+                let value = scrubber.scrub_json(&raw_value);
                 let logs: Vec<String> = raw_logs
                     .into_iter()
-                    .map(|line| self.scrubber.scrub_str(&line))
+                    .map(|line| scrubber.scrub_str(&line))
                     .collect();
 
                 let promotion_hint = self
@@ -144,7 +161,7 @@ impl Sandbox {
             Err(err) => {
                 let scrubbed_err = match err {
                     SandboxError::JsException(msg) => {
-                        SandboxError::JsException(self.scrubber.scrub_str(&msg))
+                        SandboxError::JsException(scrubber.scrub_str(&msg))
                     }
                     other => other,
                 };

@@ -18,8 +18,15 @@ path = "src/main.rs"
 anyhow = "1.0"
 async-trait = "0.1"
 boa_engine = { version = "0.22", features = ["deser"] }
-clap = { version = "4.6", features = ["derive"] }
+bytes = "1.12"
+clap = { version = "4.6", features = ["derive", "env"] }
 dirs = "7.0"
+http = "1.6"
+http-body-util = "0.1"
+hyper = { version = "1.13", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+notify = "9.0"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "system-proxy"] }
 rmcp = { version = "3.16", features = [
     "server",
     "client",
@@ -28,6 +35,8 @@ rmcp = { version = "3.16", features = [
     "transport-io",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
 ] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1.2"

@@ -9,7 +9,9 @@ use thiserror::Error;
 
 use crate::types::{AppPaths, ServerName};
 pub use scrubber::SecretScrubber;
-pub use varlock::{ResolvedSecrets, interpolate_template, load_secrets};
+pub use varlock::{
+    ResolvedSecrets, interpolate_placeholders, interpolate_template, load_secrets,
+};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -35,6 +37,8 @@ pub enum ConfigError {
     MissingSecret { var: String, context: String },
     #[error("malformed ${{VAR}} placeholder in {context}")]
     MalformedPlaceholder { context: String },
+    #[error("varlock mode = \"proxy\" requires varlock.proxy_url to be configured")]
+    MissingProxyUrl,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,12 +83,26 @@ impl Default for SandboxLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VarlockMode {
+    #[default]
+    Direct,
+    Proxy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VarlockConfig {
     #[serde(default = "default_varlock_bin")]
     pub bin: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub mode: VarlockMode,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default = "default_placeholder_prefix")]
+    pub placeholder_prefix: String,
 }
 
 fn default_varlock_bin() -> String {
@@ -93,12 +111,18 @@ fn default_varlock_bin() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_placeholder_prefix() -> String {
+    "__VARLOCK_SECRET_".to_owned()
+}
 
 impl Default for VarlockConfig {
     fn default() -> Self {
         Self {
             bin: default_varlock_bin(),
             enabled: true,
+            mode: VarlockMode::Direct,
+            proxy_url: None,
+            placeholder_prefix: default_placeholder_prefix(),
         }
     }
 }
@@ -156,6 +180,10 @@ pub fn load_resolved_config(
         ToolweirConfig::default()
     };
 
+    if raw_cfg.varlock.mode == VarlockMode::Proxy {
+        return resolve_config_proxy_placeholders(raw_cfg);
+    }
+
     let work_dir = if paths.config_dir.exists() {
         paths.config_dir.as_path()
     } else {
@@ -170,6 +198,82 @@ pub fn load_resolved_config(
     )?;
 
     resolve_config_secrets(raw_cfg, &secrets)
+}
+
+pub fn resolve_config_proxy_placeholders(
+    mut cfg: ToolweirConfig,
+) -> Result<(ToolweirConfig, SecretScrubber), ConfigError> {
+    let proxy_url = cfg
+        .varlock
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ConfigError::MissingProxyUrl)?
+        .to_owned();
+    let prefix = cfg.varlock.placeholder_prefix.clone();
+    let mut placeholders = Vec::new();
+
+    for (server_name, server_cfg) in &mut cfg.servers {
+        match &mut server_cfg.transport {
+            UpstreamTransport::Stdio { command, args, env } => {
+                let (resolved_cmd, subs) = interpolate_placeholders(
+                    command,
+                    &prefix,
+                    &format!("servers.{server_name}.command"),
+                )?;
+                *command = resolved_cmd;
+                placeholders.extend(subs);
+
+                for (idx, arg) in args.iter_mut().enumerate() {
+                    let (resolved_arg, subs) = interpolate_placeholders(
+                        arg,
+                        &prefix,
+                        &format!("servers.{server_name}.args[{idx}]"),
+                    )?;
+                    *arg = resolved_arg;
+                    placeholders.extend(subs);
+                }
+
+                for (k, v) in env.iter_mut() {
+                    let (resolved_val, subs) = interpolate_placeholders(
+                        v,
+                        &prefix,
+                        &format!("servers.{server_name}.env.{k}"),
+                    )?;
+                    *v = resolved_val;
+                    placeholders.extend(subs);
+                }
+
+                env.entry("HTTP_PROXY".to_owned())
+                    .or_insert_with(|| proxy_url.clone());
+                env.entry("HTTPS_PROXY".to_owned())
+                    .or_insert_with(|| proxy_url.clone());
+            }
+            UpstreamTransport::Http { url, headers } => {
+                let (resolved_url, subs) = interpolate_placeholders(
+                    url,
+                    &prefix,
+                    &format!("servers.{server_name}.url"),
+                )?;
+                *url = resolved_url;
+                placeholders.extend(subs);
+
+                for (k, v) in headers.iter_mut() {
+                    let (resolved_val, subs) = interpolate_placeholders(
+                        v,
+                        &prefix,
+                        &format!("servers.{server_name}.headers.{k}"),
+                    )?;
+                    *v = resolved_val;
+                    placeholders.extend(subs);
+                }
+            }
+        }
+    }
+
+    let scrubber = SecretScrubber::new(placeholders);
+    Ok((cfg, scrubber))
 }
 
 pub fn resolve_config_secrets(

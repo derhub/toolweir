@@ -84,10 +84,11 @@ impl RmcpUpstreamPool {
 
     pub async fn connect_all(
         servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
     ) -> Result<Self, UpstreamError> {
         let mut clients = BTreeMap::new();
         for (name, cfg) in servers {
-            let service = connect_one(name, cfg).await?;
+            let service = connect_one(name, cfg, proxy_url).await?;
             clients.insert(name.clone(), Arc::new(service));
         }
         Ok(Self { clients })
@@ -97,6 +98,7 @@ impl RmcpUpstreamPool {
 async fn connect_one(
     name: &ServerName,
     cfg: &UpstreamServerConfig,
+    proxy_url: Option<&str>,
 ) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
     match &cfg.transport {
         UpstreamTransport::Stdio { command, args, env } => {
@@ -135,7 +137,24 @@ async fn connect_one(
                 config = config.auth_header(token.to_owned());
             }
 
-            let transport = StreamableHttpClientTransport::from_config(config);
+            let transport = match proxy_url {
+                Some(proxy) => {
+                    let proxy_cfg =
+                        reqwest::Proxy::all(proxy).map_err(|err| UpstreamError::HttpFailed {
+                            server: name.clone(),
+                            reason: format!("invalid proxy_url {proxy:?}: {err}"),
+                        })?;
+                    let client = reqwest::Client::builder()
+                        .proxy(proxy_cfg)
+                        .build()
+                        .map_err(|err| UpstreamError::HttpFailed {
+                            server: name.clone(),
+                            reason: format!("failed to build proxied HTTP client: {err}"),
+                        })?;
+                    StreamableHttpClientTransport::with_client(client, config)
+                }
+                None => StreamableHttpClientTransport::from_config(config),
+            };
             ().serve(transport)
                 .await
                 .map_err(|err| UpstreamError::HttpFailed {

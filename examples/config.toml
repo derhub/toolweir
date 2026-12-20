@@ -8,6 +8,11 @@ max_log_bytes = 65536
 [varlock]
 bin = "varlock"
 enabled = true
+# mode = "direct" | "proxy"
+mode = "direct"
+# Required when mode = "proxy":
+# proxy_url = "http://127.0.0.1:9999"
+# placeholder_prefix = "__VARLOCK_SECRET_"
 
 [servers.github]
 transport = "stdio"

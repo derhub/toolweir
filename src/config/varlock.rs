@@ -168,3 +168,48 @@ pub fn interpolate_template(
 
     Ok((out, substituted))
 }
+
+/// Replaces `${VAR_NAME}` placeholders with deterministic proxy placeholder tokens
+/// (`{prefix}{VAR_NAME}__`) without reading plaintext secrets into process memory.
+pub fn interpolate_placeholders(
+    input: &str,
+    prefix: &str,
+    context: &str,
+) -> Result<(String, Vec<String>), ConfigError> {
+    let mut out = String::with_capacity(input.len());
+    let mut placeholders = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            let start = i + 2;
+            let Some(rel_end) = input[start..].find('}') else {
+                return Err(ConfigError::MalformedPlaceholder {
+                    context: context.to_owned(),
+                });
+            };
+            let var_name = &input[start..start + rel_end];
+            if var_name.is_empty()
+                || !var_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(ConfigError::MalformedPlaceholder {
+                    context: context.to_owned(),
+                });
+            }
+            let token = format!("{prefix}{var_name}__");
+            out.push_str(&token);
+            placeholders.push(token);
+            i = start + rel_end + 1;
+        } else if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    Ok((out, placeholders))
+}

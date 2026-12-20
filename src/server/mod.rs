@@ -1,4 +1,7 @@
-use std::sync::Arc;
+pub mod http;
+pub mod watcher;
+
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use rmcp::handler::server::ServerHandler;
@@ -12,7 +15,7 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{SandboxLimits, SecretScrubber};
+use crate::config::{SandboxLimits, SecretScrubber, load_resolved_config};
 use crate::promotion::{
     ApprovalDecision, ApprovalGate, NativePromptGate, PromotionError, PromotionService, Proposal,
     ProposalKind,
@@ -142,12 +145,28 @@ impl ApprovalGate for McpElicitationGate {
     }
 }
 
+/// Hot-reloadable runtime snapshot cloned per `execute` call so no lock is held across `.await`.
+#[derive(Clone)]
+pub struct RuntimeSnapshot {
+    pub limits: SandboxLimits,
+    pub scrubber: SecretScrubber,
+    pub tools: Vec<UpstreamTool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub scripts_count: usize,
+    pub skills_count: usize,
+    pub config_reloaded: bool,
+}
+
 /// MCP ServerHandler exposing strictly two tools: `search` and `execute`.
 #[derive(Clone)]
 pub struct ToolweirServer {
+    paths: AppPaths,
     store: Arc<Store>,
     sandbox: Arc<Sandbox>,
-    tools_cache: Arc<Vec<UpstreamTool>>,
+    snapshot: Arc<RwLock<RuntimeSnapshot>>,
     gate_override: Option<Arc<dyn ApprovalGate>>,
 }
 
@@ -175,19 +194,58 @@ impl ToolweirServer {
 
         let promotion = Arc::new(PromotionService::new(paths.clone(), Arc::clone(&store)));
         let sandbox = Arc::new(Sandbox::new(
-            paths,
-            limits,
-            scrubber,
+            paths.clone(),
+            limits.clone(),
+            scrubber.clone(),
             Arc::clone(&store),
             upstream,
             promotion,
         ));
+        let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
+            limits,
+            scrubber,
+            tools: upstream_tools,
+        }));
 
         Ok(Self {
+            paths,
             store,
             sandbox,
-            tools_cache: Arc::new(upstream_tools),
+            snapshot,
             gate_override,
+        })
+    }
+
+    pub fn current_limits(&self) -> SandboxLimits {
+        self.snapshot
+            .read()
+            .map(|s| s.limits.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reloads active `scripts/`, `skills/`, and `config.toml` (sandbox limits + scrubber)
+    /// into SQLite FTS5 and the live `RuntimeSnapshot`. Never reads `staging/`.
+    /// On config parse error, preserves the previous valid snapshot.
+    pub fn reload_from_disk(&self) -> anyhow::Result<ReloadSummary> {
+        let scripts = load_active_scripts(&self.paths)?;
+        let skills = load_active_skills(&self.paths)?;
+        self.store.replace_scripts(&scripts)?;
+        self.store.replace_skills(&skills)?;
+
+        let mut config_reloaded = false;
+        if self.paths.config_file().exists() {
+            let (cfg, scrubber) = load_resolved_config(&self.paths, None)?;
+            if let Ok(mut guard) = self.snapshot.write() {
+                guard.limits = cfg.sandbox;
+                guard.scrubber = scrubber;
+            }
+            config_reloaded = true;
+        }
+
+        Ok(ReloadSummary {
+            scripts_count: scripts.len(),
+            skills_count: skills.len(),
+            config_reloaded,
         })
     }
 
@@ -282,9 +340,15 @@ impl ServerHandler for ToolweirServer {
                     None => Arc::new(McpElicitationGate::new(context.peer.clone())),
                 };
 
+                let snap = self
+                    .snapshot
+                    .read()
+                    .map_err(|_| McpError::internal_error("runtime snapshot poisoned", None))?
+                    .clone();
+
                 match self
                     .sandbox
-                    .execute(&args.code, (*self.tools_cache).clone(), gate)
+                    .execute_with_snapshot(&args.code, snap.limits, snap.scrubber, snap.tools, gate)
                     .await
                 {
                     Ok(output) => {

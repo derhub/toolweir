@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,6 +11,8 @@ use tracing_subscriber::EnvFilter;
 use crate::config::load_resolved_config;
 use crate::promotion::PromotionService;
 use crate::server::ToolweirServer;
+use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
+use crate::server::watcher::start_watcher;
 use crate::store::{
     Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
 };
@@ -37,8 +40,21 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Start the MCP stdio server exposing strictly `search` and `execute`
-    Serve,
+    /// Start the MCP server (stdio by default, or Streamable HTTP/SSE with --http)
+    Serve {
+        /// Serve MCP over Streamable HTTP/SSE at this socket address (e.g. 127.0.0.1:8787)
+        #[arg(long)]
+        http: Option<SocketAddr>,
+        /// Require `Authorization: Bearer <token>` on HTTP requests
+        #[arg(long, env = "TOOLWEIR_HTTP_TOKEN")]
+        bearer_token: Option<String>,
+        /// Explicitly allow binding --http to a non-loopback interface
+        #[arg(long)]
+        allow_non_loopback: bool,
+        /// Disable filesystem hot-reload for config.toml, scripts/, and skills/
+        #[arg(long)]
+        no_watch: bool,
+    },
     /// Review, promote, or discard quarantined proposals in staging/
     Review {
         /// Proposal name to inspect, approve, or discard
@@ -72,7 +88,12 @@ pub async fn run() -> anyhow::Result<()> {
     paths.ensure_dirs()?;
 
     match cli.command {
-        Commands::Serve => cmd_serve(paths).await,
+        Commands::Serve {
+            http,
+            bearer_token,
+            allow_non_loopback,
+            no_watch,
+        } => cmd_serve(paths, http, bearer_token, allow_non_loopback, no_watch).await,
         Commands::Review {
             name,
             approve,
@@ -94,13 +115,43 @@ fn resolve_paths(
     })
 }
 
-async fn cmd_serve(paths: AppPaths) -> anyhow::Result<()> {
+async fn cmd_serve(
+    paths: AppPaths,
+    http_addr: Option<SocketAddr>,
+    bearer_token: Option<String>,
+    allow_non_loopback: bool,
+    no_watch: bool,
+) -> anyhow::Result<()> {
     let (cfg, scrubber) = load_resolved_config(&paths, None)?;
     let store = Arc::new(Store::open(&paths.db_file())?);
-    let upstream = Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers).await?);
+    let proxy_url = (cfg.varlock.mode == crate::config::VarlockMode::Proxy)
+        .then_some(cfg.varlock.proxy_url.as_deref())
+        .flatten();
+    let upstream = Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url).await?);
 
-    let server = ToolweirServer::initialize(paths, cfg.sandbox, scrubber, store, upstream, None)
-        .await?;
+    let server =
+        ToolweirServer::initialize(paths.clone(), cfg.sandbox, scrubber, store, upstream, None)
+            .await?;
+
+    let _watch_guard = if no_watch {
+        None
+    } else {
+        Some(start_watcher(paths, server.clone())?)
+    };
+
+    if let Some(addr) = http_addr {
+        let bind_cfg = HttpBindConfig {
+            addr,
+            allow_non_loopback,
+            bearer_token: bearer_token.clone(),
+        };
+        validate_bind_addr(&bind_cfg)?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind HTTP server on {addr}"))?;
+        tracing::info!(addr = %addr, "toolweir Streamable HTTP MCP server listening on /mcp");
+        return serve_http(listener, server, bearer_token).await;
+    }
 
     let service = server
         .serve(rmcp::transport::stdio())
