@@ -1,0 +1,306 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ElicitRequestParams,
+    ElicitationAction, ElicitationSchema, Implementation, InitializeResult, JsonObject,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool,
+};
+use rmcp::service::{Peer, RequestContext, RoleServer};
+use rmcp::ErrorData as McpError;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::config::{SandboxLimits, SecretScrubber};
+use crate::promotion::{
+    ApprovalDecision, ApprovalGate, NativePromptGate, PromotionError, PromotionService, Proposal,
+    ProposalKind,
+};
+use crate::sandbox::Sandbox;
+use crate::store::{Store, load_active_scripts, load_active_skills};
+use crate::types::AppPaths;
+use crate::upstream::{UpstreamCaller, UpstreamTool};
+
+#[derive(Debug, Deserialize)]
+struct SearchArgs {
+    query: String,
+    #[serde(default = "default_search_limit")]
+    limit: usize,
+}
+
+fn default_search_limit() -> usize {
+    10
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteArgs {
+    code: String,
+}
+
+/// Approval gate that prefers MCP `elicitation/create` on the active client session
+/// and falls back to `NativePromptGate` when the client does not advertise elicitation.
+pub struct McpElicitationGate {
+    peer: Peer<RoleServer>,
+    fallback: NativePromptGate,
+}
+
+impl McpElicitationGate {
+    pub fn new(peer: Peer<RoleServer>) -> Self {
+        Self {
+            peer,
+            fallback: NativePromptGate::new(),
+        }
+    }
+
+    fn format_proposal_message(proposal: &Proposal) -> String {
+        let reqs = if proposal.requires_mcp.is_empty() {
+            "none".to_owned()
+        } else {
+            proposal
+                .requires_mcp
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let preview = match &proposal.kind {
+            ProposalKind::Script { code } => format!("Code:\n{code}"),
+            ProposalKind::Skill { instructions } => format!("Instructions:\n{instructions}"),
+            ProposalKind::Both { code, instructions } => {
+                format!("Code:\n{code}\n\nInstructions:\n{instructions}")
+            }
+        };
+        format!(
+            "Approve promoting {} '{}'?\nDescription: {}\nRequires MCP: {}\n\n{}",
+            proposal.kind.label(),
+            proposal.name,
+            proposal.description,
+            reqs,
+            preview
+        )
+    }
+}
+
+#[async_trait]
+impl ApprovalGate for McpElicitationGate {
+    async fn request(&self, proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
+        let supports_elicitation = self
+            .peer
+            .peer_info()
+            .map(|info| info.capabilities.elicitation.is_some())
+            .unwrap_or(false);
+
+        if !supports_elicitation {
+            return self.fallback.request(proposal).await;
+        }
+
+        let schema = ElicitationSchema::builder()
+            .required_bool("approve")
+            .optional_string("reason")
+            .build()
+            .map_err(|e| PromotionError::GateFailed(e.to_string()))?;
+
+        let params = ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: Self::format_proposal_message(proposal),
+            requested_schema: schema,
+        };
+
+        match self.peer.create_elicitation(params).await {
+            Ok(result) => match result.action {
+                ElicitationAction::Accept => {
+                    let approved = result
+                        .content
+                        .as_ref()
+                        .and_then(|c| c.get("approve"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let reason = result
+                        .content
+                        .as_ref()
+                        .and_then(|c| c.get("reason"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned);
+                    if approved {
+                        Ok(ApprovalDecision::Approved)
+                    } else {
+                        Ok(ApprovalDecision::Declined { reason })
+                    }
+                }
+                ElicitationAction::Decline => Ok(ApprovalDecision::Declined {
+                    reason: Some("declined in MCP client".to_owned()),
+                }),
+                ElicitationAction::Cancel | _ => Ok(ApprovalDecision::Deferred),
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "MCP elicitation failed; falling back to native gate");
+                self.fallback.request(proposal).await
+            }
+        }
+    }
+}
+
+/// MCP ServerHandler exposing strictly two tools: `search` and `execute`.
+#[derive(Clone)]
+pub struct ToolweirServer {
+    store: Arc<Store>,
+    sandbox: Arc<Sandbox>,
+    tools_cache: Arc<Vec<UpstreamTool>>,
+    gate_override: Option<Arc<dyn ApprovalGate>>,
+}
+
+impl ToolweirServer {
+    pub async fn initialize(
+        paths: AppPaths,
+        limits: SandboxLimits,
+        scrubber: SecretScrubber,
+        store: Arc<Store>,
+        upstream: Arc<dyn UpstreamCaller>,
+        gate_override: Option<Arc<dyn ApprovalGate>>,
+    ) -> anyhow::Result<Self> {
+        let scripts = load_active_scripts(&paths)?;
+        store.replace_scripts(&scripts)?;
+
+        let skills = load_active_skills(&paths)?;
+        store.replace_skills(&skills)?;
+
+        let upstream_tools = upstream.list_tools().await?;
+        let index_entries: Vec<_> = upstream_tools
+            .iter()
+            .map(UpstreamTool::to_index_entry)
+            .collect();
+        store.replace_tools(&index_entries)?;
+
+        let promotion = Arc::new(PromotionService::new(paths.clone(), Arc::clone(&store)));
+        let sandbox = Arc::new(Sandbox::new(
+            paths,
+            limits,
+            scrubber,
+            Arc::clone(&store),
+            upstream,
+            promotion,
+        ));
+
+        Ok(Self {
+            store,
+            sandbox,
+            tools_cache: Arc::new(upstream_tools),
+            gate_override,
+        })
+    }
+
+    fn exposed_tools() -> Vec<Tool> {
+        let search_schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query matching saved scripts, skills, or upstream MCP tools"
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "Maximum number of results to return (default 10)"
+                }
+            },
+            "required": ["query"]
+        }))
+        .unwrap_or_default();
+
+        let execute_schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "JavaScript body executed inside an isolated sandbox with async mcp.*, scripts.*, toolweir.propose(...), and console.log"
+                }
+            },
+            "required": ["code"]
+        }))
+        .unwrap_or_default();
+
+        vec![
+            Tool::new(
+                "search",
+                "Search saved scripts, skills, and upstream MCP tool signatures",
+                search_schema,
+            ),
+            Tool::new(
+                "execute",
+                "Execute JavaScript inside an isolated sandbox with mcp.*, scripts.*, toolweir.propose(...), and console.log",
+                execute_schema,
+            ),
+        ]
+    }
+}
+
+impl ServerHandler for ToolweirServer {
+    fn get_info(&self) -> InitializeResult {
+        let mut info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(
+                "Use `search` to discover scripts, skills, and upstream MCP tool signatures, then run JS workflows via `execute`.",
+            );
+        info.server_info = Implementation::new("toolweir", env!("CARGO_PKG_VERSION"));
+        info
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(Self::exposed_tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let args_val = Value::Object(request.arguments.unwrap_or_default());
+
+        match request.name.as_ref() {
+            "search" => {
+                let args: SearchArgs = serde_json::from_value(args_val).map_err(|e| {
+                    McpError::invalid_params(format!("invalid search arguments: {e}"), None)
+                })?;
+                let hits = self.store.search(&args.query, args.limit).map_err(|e| {
+                    McpError::internal_error(format!("search failed: {e}"), None)
+                })?;
+                let payload = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
+                Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
+            }
+            "execute" => {
+                let args: ExecuteArgs = serde_json::from_value(args_val).map_err(|e| {
+                    McpError::invalid_params(format!("invalid execute arguments: {e}"), None)
+                })?;
+                let gate: Arc<dyn ApprovalGate> = match &self.gate_override {
+                    Some(g) => Arc::clone(g),
+                    None => Arc::new(McpElicitationGate::new(context.peer.clone())),
+                };
+
+                match self
+                    .sandbox
+                    .execute(&args.code, (*self.tools_cache).clone(), gate)
+                    .await
+                {
+                    Ok(output) => {
+                        let payload = serde_json::to_string_pretty(&output)
+                            .unwrap_or_else(|_| "{}".to_owned());
+                        Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
+                    }
+                    Err(err) => {
+                        Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into())
+                    }
+                }
+            }
+            other => Err(McpError::invalid_params(
+                format!("unknown tool {other:?}; only 'search' and 'execute' are exposed"),
+                None,
+            )),
+        }
+    }
+}

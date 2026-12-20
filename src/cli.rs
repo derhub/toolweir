@@ -1,0 +1,226 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use rmcp::ServiceExt;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::load_resolved_config;
+use crate::promotion::PromotionService;
+use crate::server::ToolweirServer;
+use crate::store::{
+    Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
+};
+use crate::types::{AppPaths, AssetName};
+use crate::upstream::RmcpUpstreamPool;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "toolweir",
+    version,
+    about = "Single-binary local MCP runtime and sandboxed JS execution layer"
+)]
+pub struct Cli {
+    /// Override config directory (defaults to ~/.config/toolweir)
+    #[arg(long, global = true)]
+    pub config_dir: Option<PathBuf>,
+
+    /// Override data directory (defaults to ~/.local/share/toolweir)
+    #[arg(long, global = true)]
+    pub data_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Start the MCP stdio server exposing strictly `search` and `execute`
+    Serve,
+    /// Review, promote, or discard quarantined proposals in staging/
+    Review {
+        /// Proposal name to inspect, approve, or discard
+        name: Option<String>,
+        /// Approve and commit the named staged proposal to active scripts/skills
+        #[arg(long, conflicts_with = "discard")]
+        approve: bool,
+        /// Discard and delete the named staged proposal
+        #[arg(long, conflicts_with = "approve")]
+        discard: bool,
+    },
+    /// List active scripts, active skills, and quarantined staging proposals
+    List,
+    /// Import an existing script (.toml + .js) or skill (.md) into active storage
+    Import {
+        /// Path to a .toml script manifest or .md skill playbook
+        path: PathBuf,
+    },
+}
+
+pub async fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    // Logs go strictly to stderr so stdio MCP JSON-RPC frames on stdout stay clean.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+
+    let paths = resolve_paths(cli.config_dir, cli.data_dir)?;
+    paths.ensure_dirs()?;
+
+    match cli.command {
+        Commands::Serve => cmd_serve(paths).await,
+        Commands::Review {
+            name,
+            approve,
+            discard,
+        } => cmd_review(&paths, name.as_deref(), approve, discard),
+        Commands::List => cmd_list(&paths),
+        Commands::Import { path } => cmd_import(&paths, &path),
+    }
+}
+
+fn resolve_paths(
+    config_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> anyhow::Result<AppPaths> {
+    let defaults = AppPaths::default_system()?;
+    Ok(AppPaths {
+        config_dir: config_dir.unwrap_or(defaults.config_dir),
+        data_dir: data_dir.unwrap_or(defaults.data_dir),
+    })
+}
+
+async fn cmd_serve(paths: AppPaths) -> anyhow::Result<()> {
+    let (cfg, scrubber) = load_resolved_config(&paths, None)?;
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    let upstream = Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers).await?);
+
+    let server = ToolweirServer::initialize(paths, cfg.sandbox, scrubber, store, upstream, None)
+        .await?;
+
+    let service = server
+        .serve(rmcp::transport::stdio())
+        .await
+        .context("failed to start MCP stdio server")?;
+    service.waiting().await?;
+    Ok(())
+}
+
+fn cmd_review(
+    paths: &AppPaths,
+    name: Option<&str>,
+    approve: bool,
+    discard: bool,
+) -> anyhow::Result<()> {
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    let svc = PromotionService::new(paths.clone(), store);
+
+    if let Some(raw_name) = name {
+        let asset_name = AssetName::parse(raw_name)?;
+        if approve {
+            let files = svc.promote_staged(&asset_name)?;
+            println!("Promoted '{asset_name}':");
+            for f in files {
+                println!("  {}", f.display());
+            }
+            return Ok(());
+        }
+        if discard {
+            svc.discard_staged(&asset_name)?;
+            println!("Discarded staged proposal '{asset_name}'.");
+            return Ok(());
+        }
+        let staged = svc.list_staged()?;
+        let Some(item) = staged.into_iter().find(|s| s.proposal.name == asset_name) else {
+            bail!("staged proposal '{asset_name}' not found");
+        };
+        println!("{}", serde_json::to_string_pretty(&item)?);
+        return Ok(());
+    }
+
+    let staged = svc.list_staged()?;
+    if staged.is_empty() {
+        println!("No staged proposals.");
+        return Ok(());
+    }
+    for item in staged {
+        println!(
+            "{} [{}] - {}",
+            item.proposal.name,
+            item.proposal.kind.label(),
+            item.proposal.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_list(paths: &AppPaths) -> anyhow::Result<()> {
+    let scripts = load_active_scripts(paths)?;
+    let skills = load_active_skills(paths)?;
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    let svc = PromotionService::new(paths.clone(), store);
+    let staged = svc.list_staged()?;
+
+    println!("Scripts ({}):", scripts.len());
+    for s in &scripts {
+        println!("  {} - {}", s.compact_signature(), s.manifest.description);
+    }
+
+    println!("Skills ({}):", skills.len());
+    for sk in &skills {
+        println!("  {} - {}", sk.name, sk.description);
+    }
+
+    println!("Staging ({}):", staged.len());
+    for st in &staged {
+        println!(
+            "  {} [{}] - {}",
+            st.proposal.name,
+            st.proposal.kind.label(),
+            st.proposal.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let store = Store::open(&paths.db_file())?;
+
+    match ext {
+        "toml" => {
+            let toml_text = fs::read_to_string(src)
+                .with_context(|| format!("failed to read {}", src.display()))?;
+            let manifest: crate::store::ScriptManifest = toml::from_str(&toml_text)?;
+            let js_src = src.with_extension("js");
+            let js_code = fs::read_to_string(&js_src)
+                .with_context(|| format!("missing paired JS file {}", js_src.display()))?;
+
+            let dst_toml = paths.scripts_dir().join(format!("{}.toml", manifest.name));
+            let dst_js = paths.scripts_dir().join(format!("{}.js", manifest.name));
+            atomic_write(&dst_toml, toml_text.as_bytes())?;
+            atomic_write(&dst_js, js_code.as_bytes())?;
+
+            let scripts = load_active_scripts(paths)?;
+            store.replace_scripts(&scripts)?;
+            println!("Imported script '{}' into {}", manifest.name, dst_js.display());
+        }
+        "md" => {
+            let raw = fs::read_to_string(src)
+                .with_context(|| format!("failed to read {}", src.display()))?;
+            let skill = parse_skill_markdown(src, &raw)?;
+            let dst_md = paths.skills_dir().join(format!("{}.md", skill.name));
+            atomic_write(&dst_md, raw.as_bytes())?;
+
+            let skills = load_active_skills(paths)?;
+            store.replace_skills(&skills)?;
+            println!("Imported skill '{}' into {}", skill.name, dst_md.display());
+        }
+        other => bail!("unsupported import extension '.{other}' (expected .toml or .md)"),
+    }
+    Ok(())
+}

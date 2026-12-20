@@ -1,0 +1,73 @@
+pub mod assets;
+pub mod index;
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+use thiserror::Error;
+
+pub use assets::{
+    AssetError, InputParamSpec, ScriptAsset, ScriptManifest, SkillAsset, atomic_write,
+    load_active_scripts, load_active_skills, parse_skill_markdown, render_skill_markdown,
+};
+pub use index::{IndexKind, PatternHint, SearchHit, ToolIndexEntry};
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("database lock poisoned")]
+    LockPoisoned,
+    #[error(transparent)]
+    Asset(#[from] AssetError),
+}
+
+/// Embedded SQLite store holding the FTS5 search index and call-pattern telemetry.
+pub struct Store {
+    pub(crate) conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
+                 kind,
+                 name,
+                 server,
+                 summary,
+                 body,
+                 tokenize = 'porter unicode61'
+             );
+             CREATE TABLE IF NOT EXISTS call_sequences (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 sequence_hash TEXT NOT NULL,
+                 steps_json TEXT NOT NULL,
+                 succeeded INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_call_sequences_hash
+                 ON call_sequences(sequence_hash, succeeded);",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}

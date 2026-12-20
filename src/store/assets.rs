@@ -1,0 +1,279 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
+
+#[derive(Debug, Error)]
+pub enum AssetError {
+    #[error("I/O error on {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("invalid TOML in {path}: {source}")]
+    Toml {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    #[error("invalid JSON in {path}: {source}")]
+    Json {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("invalid frontmatter in skill {path}: {reason}")]
+    SkillFrontmatter { path: PathBuf, reason: String },
+    #[error(transparent)]
+    InvalidIdentifier(#[from] IdentifierError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InputParamSpec {
+    #[serde(rename = "type", default = "default_any_type")]
+    pub param_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_any_type() -> String {
+    "any".to_owned()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptManifest {
+    pub name: AssetName,
+    pub description: String,
+    #[serde(default)]
+    pub requires_mcp: Vec<ServerName>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, InputParamSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptAsset {
+    pub manifest: ScriptManifest,
+    pub code: String,
+}
+
+impl ScriptAsset {
+    /// Renders a compact TypeScript-style callable signature for FTS5 search results.
+    pub fn compact_signature(&self) -> String {
+        let params: Vec<String> = self
+            .manifest
+            .inputs
+            .iter()
+            .map(|(k, spec)| {
+                let opt = if spec.required { "" } else { "?" };
+                format!("{k}{opt}: {}", spec.param_type)
+            })
+            .collect();
+        format!(
+            "scripts.{}({{{}}})",
+            self.manifest.name,
+            params.join(", ")
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillAsset {
+    pub name: AssetName,
+    pub description: String,
+    pub requires_mcp: Vec<ServerName>,
+    pub body: String,
+}
+
+/// Writes `content` atomically by writing to a sibling temp file and renaming into place.
+pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| AssetError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+
+    fs::write(&tmp_path, content).map_err(|source| AssetError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    fs::rename(&tmp_path, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        AssetError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    Ok(())
+}
+
+/// Loads all operator-approved scripts strictly from `paths.scripts_dir()` (never `staging/`).
+pub fn load_active_scripts(paths: &AppPaths) -> Result<Vec<ScriptAsset>, AssetError> {
+    let dir = paths.scripts_dir();
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut scripts = Vec::new();
+    let entries = fs::read_dir(&dir).map_err(|source| AssetError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|source| AssetError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let toml_text = fs::read_to_string(&path).map_err(|source| AssetError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let manifest: ScriptManifest =
+            toml::from_str(&toml_text).map_err(|source| AssetError::Toml {
+                path: path.clone(),
+                source,
+            })?;
+        let js_path = path.with_extension("js");
+        let code = fs::read_to_string(&js_path).map_err(|source| AssetError::Io {
+            path: js_path,
+            source,
+        })?;
+        scripts.push(ScriptAsset { manifest, code });
+    }
+
+    scripts.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+    Ok(scripts)
+}
+
+/// Loads all operator-approved skills strictly from `paths.skills_dir()` (never `staging/`).
+pub fn load_active_skills(paths: &AppPaths) -> Result<Vec<SkillAsset>, AssetError> {
+    let dir = paths.skills_dir();
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut skills = Vec::new();
+    let entries = fs::read_dir(&dir).map_err(|source| AssetError::Io {
+        path: dir.clone(),
+        source,
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|source| AssetError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let raw = fs::read_to_string(&path).map_err(|source| AssetError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        skills.push(parse_skill_markdown(&path, &raw)?);
+    }
+
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(skills)
+}
+
+pub fn parse_skill_markdown(path: &Path, raw: &str) -> Result<SkillAsset, AssetError> {
+    let trimmed = raw.trim_start();
+    let rest = trimmed
+        .strip_prefix("---")
+        .ok_or_else(|| AssetError::SkillFrontmatter {
+            path: path.to_path_buf(),
+            reason: "missing opening --- frontmatter delimiter".to_owned(),
+        })?;
+    let Some(end_idx) = rest.find("\n---") else {
+        return Err(AssetError::SkillFrontmatter {
+            path: path.to_path_buf(),
+            reason: "missing closing --- frontmatter delimiter".to_owned(),
+        });
+    };
+    let fm_block = &rest[..end_idx];
+    let body = rest[end_idx + 4..].trim().to_owned();
+
+    let mut name_raw: Option<String> = None;
+    let mut description = String::new();
+    let mut requires_mcp = Vec::new();
+
+    for line in fm_block.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once(':') {
+            let key = key.trim();
+            let val = val.trim().trim_matches('"').trim_matches('\'');
+            match key {
+                "name" => name_raw = Some(val.to_owned()),
+                "description" => description = val.to_owned(),
+                "requires_mcp" => {
+                    let inner = val.trim_start_matches('[').trim_end_matches(']');
+                    for item in inner.split(',') {
+                        let item = item.trim().trim_matches('"').trim_matches('\'');
+                        if !item.is_empty() {
+                            requires_mcp.push(ServerName::parse(item)?);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fallback_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let name = AssetName::parse(name_raw.unwrap_or(fallback_stem))?;
+
+    Ok(SkillAsset {
+        name,
+        description,
+        requires_mcp,
+        body,
+    })
+}
+
+pub fn render_skill_markdown(skill: &SkillAsset) -> String {
+    let reqs: Vec<String> = skill
+        .requires_mcp
+        .iter()
+        .map(|s| format!("\"{}\"", s.as_str()))
+        .collect();
+    let req_line = if reqs.is_empty() {
+        String::new()
+    } else {
+        format!("requires_mcp: [{}]\n", reqs.join(", "))
+    };
+    let desc_escaped = skill.description.replace('"', "\\\"");
+    format!(
+        "---\nname: {}\ndescription: \"{}\"\n{}---\n\n{}\n",
+        skill.name,
+        desc_escaped,
+        req_line,
+        skill.body.trim()
+    )
+}
