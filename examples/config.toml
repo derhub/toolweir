@@ -1,0 +1,21 @@
+[sandbox]
+max_loop_iterations = 100000
+max_recursion_limit = 128
+max_stack_size = 1024
+timeout_ms = 30000
+max_log_bytes = 65536
+
+[varlock]
+bin = "varlock"
+enabled = true
+
+[servers.github]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
+
+# [servers.remote_example]
+# transport = "http"
+# url = "https://mcp.example.com/mcp"
+# headers = { Authorization = "Bearer ${REMOTE_API_TOKEN}" }
