@@ -80,6 +80,12 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Scaffold starter config.toml and .env.schema and print MCP client snippets
+    Init {
+        /// Overwrite existing config.toml and .env.schema files
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -109,6 +115,7 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::List => cmd_list(&paths),
         Commands::Import { path } => cmd_import(&paths, &path),
         Commands::Doctor { json } => cmd_doctor(&paths, json).await,
+        Commands::Init { force } => cmd_init(&paths, force),
     }
 }
 
@@ -308,5 +315,54 @@ async fn cmd_doctor(paths: &AppPaths, json_mode: bool) -> anyhow::Result<()> {
     if !report.ok {
         bail!("doctor reported one or more failed checks");
     }
+    Ok(())
+}
+
+const EXAMPLE_CONFIG_TOML: &str = include_str!("../examples/config.toml");
+const EXAMPLE_ENV_SCHEMA: &str = include_str!("../examples/env.schema.example");
+
+fn cmd_init(paths: &AppPaths, force: bool) -> anyhow::Result<()> {
+    let targets = [
+        (paths.config_file(), EXAMPLE_CONFIG_TOML),
+        (paths.env_schema_file(), EXAMPLE_ENV_SCHEMA),
+    ];
+
+    for (path, content) in targets {
+        if path.exists() && !force {
+            println!("Skipped (exists): {}", path.display());
+            continue;
+        }
+        atomic_write(&path, content.as_bytes())?;
+        println!("Wrote: {}", path.display());
+    }
+
+    println!(
+        "\nNext: edit {} and run `toolweir doctor`.",
+        paths.config_file().display()
+    );
+    println!("\n--- Claude Code / Cursor (.mcp.json or mcp.json) ---");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "toolweir": {
+                    "command": "toolweir",
+                    "args": ["serve"]
+                }
+            }
+        }))?
+    );
+    println!("\n--- OpenCode (opencode.json) ---");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcp": {
+                "toolweir": {
+                    "type": "local",
+                    "command": ["toolweir", "serve"]
+                }
+            }
+        }))?
+    );
     Ok(())
 }

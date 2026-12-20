@@ -19,9 +19,13 @@ Requires a Rust 2024 toolchain (`cargo`) and a system C compiler for bundled [SQ
 cargo install --path .
 ```
 
-### 2. Configure upstream MCP servers
+### 2. Initialize config and secrets
 
-Copy [examples/config.toml](examples/config.toml) to `~/.config/toolweir/config.toml` and reference credentials with `${VAR_NAME}` placeholders instead of plaintext tokens:
+```bash
+toolweir init
+```
+
+This scaffolds `~/.config/toolweir/config.toml` and `~/.config/toolweir/.env.schema` and prints ready-to-paste MCP client snippets. Reference credentials with `${VAR_NAME}` placeholders instead of plaintext tokens:
 
 ```toml
 [servers.github]

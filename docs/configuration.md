@@ -36,6 +36,7 @@ In both modes, resolved secret values or placeholders are replaced with `[REDACT
 
 Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 
+- `toolweir init [--force]`: scaffold `~/.config/toolweir/config.toml` and `~/.config/toolweir/.env.schema` (skipping existing files unless `--force` is passed) and print MCP client snippets for Claude Code, Cursor, and OpenCode.
 - `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, and `skills/` (`--no-watch` disables hot-reload).
 - `toolweir serve --http 127.0.0.1:8787 [--bearer-token <token>] [--allow-non-loopback]`: serve MCP over Streamable HTTP/SSE at `/mcp`. Binds loopback-only by default; `--bearer-token` (or `TOOLWEIR_HTTP_TOKEN`) enforces `Authorization: Bearer <token>`.
 - `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
