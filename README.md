@@ -1,27 +1,17 @@
 # toolweir
 
-Single-binary local Model Context Protocol (MCP) runtime and sandboxed JavaScript execution layer written in Rust.
+Single-binary local [Model Context Protocol (MCP)](https://modelcontextprotocol.io) runtime and sandboxed JavaScript execution layer.
 
-`toolweir` aggregates upstream MCP servers behind strictly two exposed MCP tools (`search` and `execute`), resolves upstream credentials via [Varlock](https://varlock.dev) (or process environment variables), and enforces a human-in-the-loop approval gate before promoting repeated agent workflows into reusable scripts or skills.
+`toolweir` aggregates upstream MCP servers behind strictly two exposed tools (`search` and `execute`), resolves upstream credentials via [Varlock](https://varlock.dev) or process environment variables, and gates promotion of repeated agent workflows into reusable scripts or skills behind explicit operator approval.
 
-## Surface
+## MCP Tool Surface
 
-Connected MCP clients see only two tools:
+Connected MCP clients see only two tools regardless of how many upstream servers, scripts, or skills are configured:
 
-- `search(query: string, limit?: number)`: full-text search over SQLite FTS5 indexing saved scripts (3x boost), saved skills (2x boost), and compact TypeScript-style signatures of upstream MCP tools (1x).
-- `execute(code: string)`: runs JavaScript in a fresh, isolated `boa_engine` context per call with Tokio-backed async `mcp.<server>.<tool>(args)`, `scripts.<name>(args)`, `toolweir.propose(spec)`, and captured `console.log`. No filesystem, `process.env`, or raw network globals are exposed.
+- `search(query: string, limit?: number)`: full-text search returning compact matches ranked with approved scripts first, approved skills second, and compact TypeScript-style signatures for upstream MCP tools third.
+- `execute(code: string)`: runs JavaScript in a fresh, isolated context per call with async `mcp.<server>.<tool>(args)`, `scripts.<name>(args)`, `toolweir.propose(spec)`, and captured `console.log`. Filesystem, `process.env`, raw auth headers, and arbitrary network access are unavailable.
 
-## Build & Install
-
-Requires a Rust toolchain (`rustc` / `cargo`, edition 2024) and a C compiler at build time for `rusqlite` (`bundled` SQLite with FTS5). The compiled binary has zero external runtime dependencies.
-
-```bash
-cargo build --release
-# or install to ~/.cargo/bin/toolweir
-cargo install --path .
-```
-
-## Directory Layout
+## Storage & Contracts
 
 ```text
 ~/.config/toolweir/
@@ -32,27 +22,46 @@ cargo install --path .
 └── staging/             # Quarantined proposals awaiting review (never loaded by execute)
 
 ~/.local/share/toolweir/
-└── toolweir.db          # SQLite database (FTS5 search index + call-sequence telemetry)
+└── toolweir.db          # Local search index and call-sequence telemetry
 ```
 
-Starter templates live in [examples/config.toml](examples/config.toml) and [examples/env.schema.example](examples/env.schema.example) (copy to `~/.config/toolweir/.env.schema`).
+Starter config templates live in [examples/config.toml](examples/config.toml) and [examples/env.schema.example](examples/env.schema.example) (copy to `~/.config/toolweir/.env.schema`).
 
-## CLI Commands
+### Secrets & Scrubbing
 
-- `toolweir serve`: starts the MCP stdio server exposing `search` and `execute`. Logs write to `stderr` so `stdout` carries only JSON-RPC frames.
-- `toolweir list`: prints active scripts, active skills, and quarantined proposals in `staging/`.
-- `toolweir review [name] [--approve | --discard]`: inspects, approves (committing atomically and refreshing FTS5), or discards staged proposals.
-- `toolweir import <path>`: imports an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and updates FTS5.
+`config.toml` references credentials with `${VAR_NAME}` placeholders instead of plaintext values. On startup, `toolweir` loads values via `varlock load --format json` when `varlock` is enabled and available, merged with process environment variables (supporting `varlock run -- toolweir serve`). Resolved secret values are injected only into upstream MCP child processes or HTTP headers and are replaced with `[REDACTED]` if echoed in sandbox return values, logs, or errors.
 
-All commands accept `--config-dir <path>` and `--data-dir <path>` overrides.
+### Promotion Gate
 
-## Secrets & Scrubbing
+Calling `toolweir.propose({ kind, name, description, inputs, requires_mcp, code, instructions })` inside `execute` never writes directly to `scripts/` or `skills/`. It triggers an MCP `elicitation/create` prompt in the client, falling back to a macOS dialog or interactive TTY prompt when the client does not support elicitation, and failing closed to staging when non-interactive:
 
-`config.toml` references credentials using `${VAR_NAME}` placeholders rather than plaintext tokens. On startup, `toolweir` loads values via `varlock load --format json` (when `varlock` is enabled and on `PATH`) and merges process environment variables (supporting `varlock run -- toolweir serve`). Resolved secret values are injected only into upstream MCP child processes or HTTP headers and are redacted (`[REDACTED]`) from sandbox return values, logs, and errors if an upstream server echoes them.
+- Approved proposals commit atomically to `scripts/` and/or `skills/` and re-index immediately.
+- Declined or deferred proposals write only to `staging/<name>.json` for manual inspection via `toolweir review`.
 
-## Promotion Gate
+## Usage
 
-Inside `execute`, calling `toolweir.propose({ kind, name, description, inputs, requires_mcp, code, instructions })` never writes directly to `scripts/` or `skills/`. Instead it triggers an MCP `elicitation/create` prompt in the client (falling back to a macOS dialog or interactive TTY prompt, and failing closed to `Deferred` when non-interactive):
+- `toolweir serve`: start the MCP stdio server exposing `search` and `execute` (logs write to `stderr` so `stdout` carries only JSON-RPC frames).
+- `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
+- `toolweir review [name] [--approve | --discard]`: inspect, promote, or discard staged proposals.
+- `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh the index.
 
-- **Approved**: writes atomically to `scripts/` and/or `skills/` and re-indexes FTS5 immediately.
-- **Declined / Deferred**: writes a draft to `staging/<name>.json` for manual inspection via `toolweir review`.
+Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
+
+## Decisions
+
+- **Strictly two MCP tools (`search`, `execute`)** (vs forwarding every upstream tool directly): keeps verbose JSON Schemas and large intermediate payloads out of the LLM context window.
+- **Fresh JS context per `execute` call** (vs persistent shared runtime): prevents cross-run global state leaks and guarantees every run starts under clean sandbox limits.
+- **Fail-closed promotion gate** (vs auto-saving repeated workflows): ensures agent-generated code never becomes executable in `scripts/` without explicit operator approval.
+- **Bundled [SQLite](https://sqlite.org) FTS5** (vs external search daemon): keeps the runtime a single binary with zero external runtime dependencies.
+
+## Prerequisites & Caveats
+
+- Building from source requires a Rust 2024 toolchain (`rustc` / `cargo`) and a system C compiler for bundled SQLite; the resulting binary has no external runtime dependencies:
+
+```bash
+cargo build --release
+cargo install --path .
+```
+
+- v1 serves MCP over `stdio` only; local HTTP/SSE server transport is not yet implemented.
+- When `varlock` is not installed on `PATH`, `toolweir` falls back to process environment variables and still errors at startup if any `${VAR_NAME}` referenced in `config.toml` is missing.
