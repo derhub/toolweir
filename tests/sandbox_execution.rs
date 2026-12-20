@@ -108,7 +108,14 @@ fn make_sandbox(
             input_schema: json!({ "type": "object" }),
         },
     ];
-    let sandbox = Sandbox::new(paths, limits, scrubber, Arc::clone(&store), upstream, promotion);
+    let sandbox = Sandbox::new(
+        paths,
+        limits,
+        scrubber,
+        Arc::clone(&store),
+        upstream,
+        promotion,
+    );
     (sandbox, store, tools)
 }
 
@@ -138,7 +145,10 @@ async fn async_mcp_calls_logs_secret_scrubbing_and_context_isolation() {
         .await
         .expect("run 1");
 
-    assert_eq!(out1.value, json!({ "sum": 6, "raw": "leaked [REDACTED] here" }));
+    assert_eq!(
+        out1.value,
+        json!({ "sum": 6, "raw": "leaked [REDACTED] here" })
+    );
     assert_eq!(
         out1.logs,
         vec!["has_process: undefined", "echoed: leaked [REDACTED] here"]
@@ -227,10 +237,7 @@ async fn propose_promotes_script_and_next_execute_can_call_it() {
         .expect("propose");
 
     assert_eq!(propose_out.value["status"], json!("promoted"));
-    assert_eq!(
-        store.search("sum_demo_items", 5).expect("search").len(),
-        1
-    );
+    assert_eq!(store.search("sum_demo_items", 5).expect("search").len(), 1);
 
     // Immediately callable via `await scripts.sum_demo_items(...)` on the next execute!
     let script_out = sandbox

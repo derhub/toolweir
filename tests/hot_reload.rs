@@ -96,7 +96,10 @@ async fn watcher_reloads_scripts_skills_and_config_and_ignores_staging() {
         l.max_loop_iterations == 777 && l.timeout_ms == 4321
     })
     .await;
-    assert!(limits_updated, "watcher should reload updated SandboxLimits");
+    assert!(
+        limits_updated,
+        "watcher should reload updated SandboxLimits"
+    );
 
     // 4. Write invalid config.toml -> previous valid limits are preserved.
     fs::write(paths.config_file(), "this is not valid [ toml ===\n").expect("write bad config");

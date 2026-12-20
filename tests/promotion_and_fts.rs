@@ -131,7 +131,12 @@ async fn declined_proposal_is_quarantined_and_never_auto_loaded() {
     }
 
     assert!(load_active_scripts(&paths).expect("scripts").is_empty());
-    assert!(store.search("draft_invoice_macro", 10).expect("search").is_empty());
+    assert!(
+        store
+            .search("draft_invoice_macro", 10)
+            .expect("search")
+            .is_empty()
+    );
 
     // Operator promotes manually via review CLI.
     let staged = svc.list_staged().expect("list staged");
@@ -143,7 +148,10 @@ async fn declined_proposal_is_quarantined_and_never_auto_loaded() {
     assert!(svc.list_staged().expect("list staged").is_empty());
     assert_eq!(load_active_scripts(&paths).expect("scripts").len(), 1);
     assert_eq!(
-        store.search("draft_invoice_macro", 10).expect("search").len(),
+        store
+            .search("draft_invoice_macro", 10)
+            .expect("search")
+            .len(),
         1
     );
 }

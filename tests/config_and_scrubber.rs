@@ -98,7 +98,10 @@ env = { LINEAR_API_KEY = "${LINEAR_API_KEY}" }
     )
     .expect("write config");
 
-    let env = BTreeMap::from([("LINEAR_API_KEY".to_owned(), "lin_api_secret_12345".to_owned())]);
+    let env = BTreeMap::from([(
+        "LINEAR_API_KEY".to_owned(),
+        "lin_api_secret_12345".to_owned(),
+    )]);
     let (cfg, scrubber) = load_resolved_config(&paths, Some(&env)).expect("load config");
 
     let linear = ServerName::parse("linear").unwrap();
@@ -107,7 +110,10 @@ env = { LINEAR_API_KEY = "${LINEAR_API_KEY}" }
         UpstreamTransport::Stdio {
             command: "npx".to_owned(),
             args: vec!["-y".to_owned(), "linear-mcp".to_owned()],
-            env: BTreeMap::from([("LINEAR_API_KEY".to_owned(), "lin_api_secret_12345".to_owned())]),
+            env: BTreeMap::from([(
+                "LINEAR_API_KEY".to_owned(),
+                "lin_api_secret_12345".to_owned()
+            )]),
         }
     );
     assert_eq!(

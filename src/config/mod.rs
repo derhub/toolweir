@@ -9,9 +9,7 @@ use thiserror::Error;
 
 use crate::types::{AppPaths, ServerName};
 pub use scrubber::SecretScrubber;
-pub use varlock::{
-    ResolvedSecrets, interpolate_placeholders, interpolate_template, load_secrets,
-};
+pub use varlock::{ResolvedSecrets, interpolate_placeholders, interpolate_template, load_secrets};
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -251,11 +249,8 @@ pub fn resolve_config_proxy_placeholders(
                     .or_insert_with(|| proxy_url.clone());
             }
             UpstreamTransport::Http { url, headers } => {
-                let (resolved_url, subs) = interpolate_placeholders(
-                    url,
-                    &prefix,
-                    &format!("servers.{server_name}.url"),
-                )?;
+                let (resolved_url, subs) =
+                    interpolate_placeholders(url, &prefix, &format!("servers.{server_name}.url"))?;
                 *url = resolved_url;
                 placeholders.extend(subs);
 

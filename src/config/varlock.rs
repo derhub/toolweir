@@ -69,10 +69,8 @@ pub fn load_secrets(
         });
     }
 
-    let json: Value =
-        serde_json::from_slice(&output.stdout).map_err(|source| ConfigError::VarlockJson {
-            source,
-        })?;
+    let json: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|source| ConfigError::VarlockJson { source })?;
 
     parse_varlock_json(&json, &mut resolved)?;
     Ok(resolved)

@@ -39,16 +39,9 @@ pub enum PromotionError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ProposalKind {
-    Script {
-        code: String,
-    },
-    Skill {
-        instructions: String,
-    },
-    Both {
-        code: String,
-        instructions: String,
-    },
+    Script { code: String },
+    Skill { instructions: String },
+    Both { code: String, instructions: String },
 }
 
 impl ProposalKind {

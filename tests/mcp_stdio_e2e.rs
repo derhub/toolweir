@@ -176,8 +176,7 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
         )
         .await
         .expect("search after");
-    let hits_after: Value =
-        serde_json::from_str(&text_from_result(&search_after.content)).unwrap();
+    let hits_after: Value = serde_json::from_str(&text_from_result(&search_after.content)).unwrap();
     assert_eq!(hits_after[0]["kind"], json!("script"));
     assert_eq!(hits_after[0]["name"], json!("unpaid_invoice_total"));
 

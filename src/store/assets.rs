@@ -72,11 +72,7 @@ impl ScriptAsset {
                 format!("{k}{opt}: {}", spec.param_type)
             })
             .collect();
-        format!(
-            "scripts.{}({{{}}})",
-            self.manifest.name,
-            params.join(", ")
-        )
+        format!("scripts.{}({{{}}})", self.manifest.name, params.join(", "))
     }
 }
 
@@ -96,10 +92,7 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
             source,
         })?;
     }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("asset");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

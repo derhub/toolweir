@@ -55,7 +55,10 @@ headers = { Authorization = "Bearer ${STRIPE_KEY}" }
 
     // Even if plaintext secrets exist in env, proxy mode must NOT load them.
     let env = BTreeMap::from([
-        ("GITHUB_TOKEN".to_owned(), "ghp_real_plaintext_secret".to_owned()),
+        (
+            "GITHUB_TOKEN".to_owned(),
+            "ghp_real_plaintext_secret".to_owned(),
+        ),
         ("STRIPE_KEY".to_owned(), "sk_live_real_secret".to_owned()),
     ]);
     let (cfg, scrubber) = load_resolved_config(&paths, Some(&env)).expect("load proxy config");
@@ -68,7 +71,10 @@ headers = { Authorization = "Bearer ${STRIPE_KEY}" }
             command: "npx".to_owned(),
             args: vec!["-y".to_owned(), "github-mcp".to_owned()],
             env: BTreeMap::from([
-                ("GITHUB_TOKEN".to_owned(), "__VARLOCK_SECRET_GITHUB_TOKEN__".to_owned()),
+                (
+                    "GITHUB_TOKEN".to_owned(),
+                    "__VARLOCK_SECRET_GITHUB_TOKEN__".to_owned()
+                ),
                 ("HTTP_PROXY".to_owned(), "http://127.0.0.1:9999".to_owned()),
                 ("HTTPS_PROXY".to_owned(), "http://127.0.0.1:9999".to_owned()),
             ]),
@@ -89,7 +95,8 @@ headers = { Authorization = "Bearer ${STRIPE_KEY}" }
 
     // Echoed placeholder tokens are still scrubbed before returning to the LLM.
     assert_eq!(
-        scrubber.scrub_str("echo __VARLOCK_SECRET_STRIPE_KEY__ and __VARLOCK_SECRET_GITHUB_TOKEN__"),
+        scrubber
+            .scrub_str("echo __VARLOCK_SECRET_STRIPE_KEY__ and __VARLOCK_SECRET_GITHUB_TOKEN__"),
         "echo [REDACTED] and [REDACTED]"
     );
 }

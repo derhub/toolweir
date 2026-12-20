@@ -87,11 +87,7 @@ impl Store {
                 "INSERT INTO search_index (kind, name, server, summary, body) VALUES ('skill', ?1, '', ?2, ?3)",
             )?;
             for skill in skills {
-                stmt.execute(params![
-                    skill.name.as_str(),
-                    skill.description,
-                    skill.body,
-                ])?;
+                stmt.execute(params![skill.name.as_str(), skill.description, skill.body,])?;
             }
         }
         tx.commit()?;

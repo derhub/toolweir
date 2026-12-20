@@ -7,7 +7,10 @@ use boa_engine::job::NativeAsyncJob;
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::property::Attribute;
-use boa_engine::{Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source, js_string};
+use boa_engine::{
+    Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source,
+    js_string,
+};
 use serde_json::Value;
 
 use crate::config::SecretScrubber;
@@ -70,7 +73,11 @@ pub fn register_console(ctx: &mut Context, logs: Rc<RefCell<LogBuffer>>) -> JsRe
 
     let console = ObjectInitializer::new(ctx)
         .function(make_logger("", Rc::clone(&logs)), js_string!("log"), 0)
-        .function(make_logger("[warn]", Rc::clone(&logs)), js_string!("warn"), 0)
+        .function(
+            make_logger("[warn]", Rc::clone(&logs)),
+            js_string!("warn"),
+            0,
+        )
         .function(make_logger("[error]", logs), js_string!("error"), 0)
         .build();
 
@@ -127,34 +134,37 @@ pub fn register_mcp_bindings(
                         .borrow_mut()
                         .push(format!("mcp.{srv}.{tname}"));
 
-                    ctx.enqueue_job(NativeAsyncJob::new(async move |ctx_cell| {
-                        let outcome = caller.call_tool(&srv, &tname, json_args).await;
-                        let mut ctx_ref = ctx_cell.borrow_mut();
-                        match outcome {
-                            Ok(val) => {
-                                let scrubbed = scrub.scrub_json(&val);
-                                let js_val = JsValue::from_json(&scrubbed, &mut ctx_ref)?;
-                                resolvers.resolve.call(
-                                    &JsValue::undefined(),
-                                    &[js_val],
-                                    &mut ctx_ref,
-                                )?;
+                    ctx.enqueue_job(
+                        NativeAsyncJob::new(async move |ctx_cell| {
+                            let outcome = caller.call_tool(&srv, &tname, json_args).await;
+                            let mut ctx_ref = ctx_cell.borrow_mut();
+                            match outcome {
+                                Ok(val) => {
+                                    let scrubbed = scrub.scrub_json(&val);
+                                    let js_val = JsValue::from_json(&scrubbed, &mut ctx_ref)?;
+                                    resolvers.resolve.call(
+                                        &JsValue::undefined(),
+                                        &[js_val],
+                                        &mut ctx_ref,
+                                    )?;
+                                }
+                                Err(err) => {
+                                    let scrubbed_msg = scrub.scrub_str(&err.to_string());
+                                    let js_err = JsError::from_opaque(JsValue::from(
+                                        JsString::from(scrubbed_msg),
+                                    ))
+                                    .into_opaque(&mut ctx_ref)?;
+                                    resolvers.reject.call(
+                                        &JsValue::undefined(),
+                                        &[js_err],
+                                        &mut ctx_ref,
+                                    )?;
+                                }
                             }
-                            Err(err) => {
-                                let scrubbed_msg = scrub.scrub_str(&err.to_string());
-                                let js_err = JsError::from_opaque(JsValue::from(
-                                    JsString::from(scrubbed_msg),
-                                ))
-                                .into_opaque(&mut ctx_ref)?;
-                                resolvers.reject.call(
-                                    &JsValue::undefined(),
-                                    &[js_err],
-                                    &mut ctx_ref,
-                                )?;
-                            }
-                        }
-                        Ok(JsValue::undefined())
-                    }).into());
+                            Ok(JsValue::undefined())
+                        })
+                        .into(),
+                    );
 
                     Ok(promise.into())
                 })
@@ -206,9 +216,7 @@ pub fn register_script_bindings(
                         .into());
                 }
 
-                call_log_clone
-                    .borrow_mut()
-                    .push(format!("scripts.{name}"));
+                call_log_clone.borrow_mut().push(format!("scripts.{name}"));
 
                 let arg_json = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
                 let arg_literal = serde_json::to_string(&arg_json).map_err(|e| {
@@ -243,7 +251,8 @@ pub fn register_toolweir_bindings(
             let spec_val = args.get_or_undefined(0);
             let spec_json = js_to_json_or_empty_obj(spec_val, ctx)?;
             let proposal = parse_proposal_json(&spec_json).map_err(|msg| {
-                JsNativeError::typ().with_message(format!("invalid toolweir.propose payload: {msg}"))
+                JsNativeError::typ()
+                    .with_message(format!("invalid toolweir.propose payload: {msg}"))
             })?;
 
             call_log
@@ -254,28 +263,36 @@ pub fn register_toolweir_bindings(
             let promo = Arc::clone(&promotion);
             let approval_gate = Arc::clone(&gate);
 
-            ctx.enqueue_job(NativeAsyncJob::new(async move |ctx_cell| {
-                let outcome = promo.submit(proposal, approval_gate.as_ref()).await;
-                let mut ctx_ref = ctx_cell.borrow_mut();
-                match outcome {
-                    Ok(res) => {
-                        let json = serde_json::to_value(&res).unwrap_or(Value::Null);
-                        let js_val = JsValue::from_json(&json, &mut ctx_ref)?;
-                        resolvers
-                            .resolve
-                            .call(&JsValue::undefined(), &[js_val], &mut ctx_ref)?;
+            ctx.enqueue_job(
+                NativeAsyncJob::new(async move |ctx_cell| {
+                    let outcome = promo.submit(proposal, approval_gate.as_ref()).await;
+                    let mut ctx_ref = ctx_cell.borrow_mut();
+                    match outcome {
+                        Ok(res) => {
+                            let json = serde_json::to_value(&res).unwrap_or(Value::Null);
+                            let js_val = JsValue::from_json(&json, &mut ctx_ref)?;
+                            resolvers.resolve.call(
+                                &JsValue::undefined(),
+                                &[js_val],
+                                &mut ctx_ref,
+                            )?;
+                        }
+                        Err(err) => {
+                            let js_err = JsError::from_opaque(JsValue::from(JsString::from(
+                                err.to_string(),
+                            )))
+                            .into_opaque(&mut ctx_ref)?;
+                            resolvers.reject.call(
+                                &JsValue::undefined(),
+                                &[js_err],
+                                &mut ctx_ref,
+                            )?;
+                        }
                     }
-                    Err(err) => {
-                        let js_err =
-                            JsError::from_opaque(JsValue::from(JsString::from(err.to_string())))
-                                .into_opaque(&mut ctx_ref)?;
-                        resolvers
-                            .reject
-                            .call(&JsValue::undefined(), &[js_err], &mut ctx_ref)?;
-                    }
-                }
-                Ok(JsValue::undefined())
-            }).into());
+                    Ok(JsValue::undefined())
+                })
+                .into(),
+            );
 
             Ok(promise.into())
         })
