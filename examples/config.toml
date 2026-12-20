@@ -3,6 +3,8 @@ max_loop_iterations = 100000
 max_recursion_limit = 128
 max_stack_size = 1024
 timeout_ms = 30000
+upstream_timeout_ms = 15000
+max_concurrent_calls = 8
 max_log_bytes = 65536
 
 [varlock]

@@ -128,67 +128,92 @@ async fn connect_one(
 ) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
     match &cfg.transport {
         UpstreamTransport::Stdio { command, args, env } => {
-            let cmd_name = command.clone();
-            let cmd_args = args.clone();
-            let cmd_env = env.clone();
-            let transport = TokioChildProcess::new(Command::new(cmd_name).configure(|cmd| {
-                cmd.args(&cmd_args);
-                for (k, v) in &cmd_env {
-                    cmd.env(k, v);
-                }
-            }))
-            .map_err(|err| UpstreamError::Connect {
-                server: name.clone(),
-                reason: err.to_string(),
-            })?;
-
-            ().serve(transport)
-                .await
-                .map_err(|err| UpstreamError::Connect {
-                    server: name.clone(),
-                    reason: err.to_string(),
-                })
+            connect_stdio(name, command, args, env).await
         }
         UpstreamTransport::Http { url, headers } => {
-            use rmcp::transport::streamable_http_client::{
-                StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
-            };
-
-            let mut config = StreamableHttpClientTransportConfig::with_uri(url.clone());
-            if let Some(auth) = headers
-                .get("Authorization")
-                .or_else(|| headers.get("authorization"))
-            {
-                let token = auth.strip_prefix("Bearer ").unwrap_or(auth);
-                config = config.auth_header(token.to_owned());
-            }
-
-            let transport = match proxy_url {
-                Some(proxy) => {
-                    let proxy_cfg =
-                        reqwest::Proxy::all(proxy).map_err(|err| UpstreamError::HttpFailed {
-                            server: name.clone(),
-                            reason: format!("invalid proxy_url {proxy:?}: {err}"),
-                        })?;
-                    let client = reqwest::Client::builder()
-                        .proxy(proxy_cfg)
-                        .build()
-                        .map_err(|err| UpstreamError::HttpFailed {
-                            server: name.clone(),
-                            reason: format!("failed to build proxied HTTP client: {err}"),
-                        })?;
-                    StreamableHttpClientTransport::with_client(client, config)
-                }
-                None => StreamableHttpClientTransport::from_config(config),
-            };
-            ().serve(transport)
-                .await
-                .map_err(|err| UpstreamError::HttpFailed {
-                    server: name.clone(),
-                    reason: err.to_string(),
-                })
+            connect_http(name, url, headers, proxy_url).await
         }
     }
+}
+
+async fn connect_stdio(
+    name: &ServerName,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
+    let cmd_args = args.to_vec();
+    let cmd_env = env.clone();
+    let transport = TokioChildProcess::new(Command::new(command).configure(|cmd| {
+        cmd.args(&cmd_args);
+        for (k, v) in &cmd_env {
+            cmd.env(k, v);
+        }
+    }))
+    .map_err(|err| UpstreamError::Connect {
+        server: name.clone(),
+        reason: err.to_string(),
+    })?;
+
+    ().serve(transport)
+        .await
+        .map_err(|err| UpstreamError::Connect {
+            server: name.clone(),
+            reason: err.to_string(),
+        })
+}
+
+async fn connect_http(
+    name: &ServerName,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    proxy_url: Option<&str>,
+) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
+    if let Some(auth) = headers
+        .get("Authorization")
+        .or_else(|| headers.get("authorization"))
+    {
+        let token = auth.strip_prefix("Bearer ").unwrap_or(auth);
+        config = config.auth_header(token.to_owned());
+    }
+
+    let transport = build_http_transport(name, config, proxy_url)?;
+    ().serve(transport)
+        .await
+        .map_err(|err| UpstreamError::HttpFailed {
+            server: name.clone(),
+            reason: err.to_string(),
+        })
+}
+
+fn build_http_transport(
+    name: &ServerName,
+    config: rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig,
+    proxy_url: Option<&str>,
+) -> Result<
+    rmcp::transport::streamable_http_client::StreamableHttpClientTransport<reqwest::Client>,
+    UpstreamError,
+> {
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransport;
+
+    let Some(proxy) = proxy_url else {
+        return Ok(StreamableHttpClientTransport::from_config(config));
+    };
+    let proxy_cfg = reqwest::Proxy::all(proxy).map_err(|err| UpstreamError::HttpFailed {
+        server: name.clone(),
+        reason: format!("invalid proxy_url {proxy:?}: {err}"),
+    })?;
+    let client = reqwest::Client::builder()
+        .proxy(proxy_cfg)
+        .build()
+        .map_err(|err| UpstreamError::HttpFailed {
+            server: name.clone(),
+            reason: format!("failed to build proxied HTTP client: {err}"),
+        })?;
+    Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
 #[async_trait]

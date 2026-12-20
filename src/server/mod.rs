@@ -20,7 +20,7 @@ use crate::config::{
     SandboxLimits, SecretScrubber, UpstreamServerConfig, VarlockMode, load_resolved_config,
 };
 use crate::promotion::{
-    ApprovalDecision, ApprovalGate, NativePromptGate, PromotionError, PromotionService, Proposal,
+    ApprovalDecision, ApprovalGate, NativePromptGate, Promoter, PromotionError, Proposal,
     ProposalKind,
 };
 use crate::sandbox::Sandbox;
@@ -227,7 +227,7 @@ impl ToolweirServer {
             .collect();
         store.replace_tools(&index_entries)?;
 
-        let promotion = Arc::new(PromotionService::new(paths.clone(), Arc::clone(&store)));
+        let promotion = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
         let sandbox = Arc::new(Sandbox::new(
             paths.clone(),
             limits.clone(),
@@ -403,59 +403,65 @@ impl ServerHandler for ToolweirServer {
         let args_val = Value::Object(request.arguments.unwrap_or_default());
 
         match request.name.as_ref() {
-            "search" => {
-                let args: SearchArgs = serde_json::from_value(args_val).map_err(|e| {
-                    McpError::invalid_params(format!("invalid search arguments: {e}"), None)
-                })?;
-                let hits = self
-                    .store
-                    .search(&args.query, args.limit)
-                    .map_err(|e| McpError::internal_error(format!("search failed: {e}"), None))?;
-                let payload =
-                    serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
-                Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
-            }
-            "execute" => {
-                let args: ExecuteArgs = serde_json::from_value(args_val).map_err(|e| {
-                    McpError::invalid_params(format!("invalid execute arguments: {e}"), None)
-                })?;
-                let gate: Arc<dyn ApprovalGate> = match &self.gate_override {
-                    Some(g) => Arc::clone(g),
-                    None => Arc::new(McpElicitationGate::new(context.peer.clone())),
-                };
-
-                let snap = self
-                    .snapshot
-                    .read()
-                    .map_err(|_| McpError::internal_error("runtime snapshot poisoned", None))?
-                    .clone();
-
-                match self
-                    .sandbox
-                    .execute_with_snapshot(
-                        &args.code,
-                        snap.limits,
-                        snap.scrubber,
-                        snap.upstream,
-                        snap.tools,
-                        gate,
-                    )
-                    .await
-                {
-                    Ok(output) => {
-                        let payload = serde_json::to_string_pretty(&output)
-                            .unwrap_or_else(|_| "{}".to_owned());
-                        Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
-                    }
-                    Err(err) => {
-                        Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into())
-                    }
-                }
-            }
+            "search" => self.handle_search(args_val),
+            "execute" => self.handle_execute(args_val, &context).await,
             other => Err(McpError::invalid_params(
                 format!("unknown tool {other:?}; only 'search' and 'execute' are exposed"),
                 None,
             )),
+        }
+    }
+}
+
+impl ToolweirServer {
+    fn handle_search(&self, args_val: Value) -> Result<CallToolResponse, McpError> {
+        let args: SearchArgs = serde_json::from_value(args_val).map_err(|e| {
+            McpError::invalid_params(format!("invalid search arguments: {e}"), None)
+        })?;
+        let hits = self
+            .store
+            .search(&args.query, args.limit)
+            .map_err(|e| McpError::internal_error(format!("search failed: {e}"), None))?;
+        let payload = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
+        Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
+    }
+
+    async fn handle_execute(
+        &self,
+        args_val: Value,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let args: ExecuteArgs = serde_json::from_value(args_val).map_err(|e| {
+            McpError::invalid_params(format!("invalid execute arguments: {e}"), None)
+        })?;
+        let gate: Arc<dyn ApprovalGate> = match &self.gate_override {
+            Some(g) => Arc::clone(g),
+            None => Arc::new(McpElicitationGate::new(context.peer.clone())),
+        };
+        let snap = self
+            .snapshot
+            .read()
+            .map_err(|_| McpError::internal_error("runtime snapshot poisoned", None))?
+            .clone();
+
+        match self
+            .sandbox
+            .execute_with_snapshot(
+                &args.code,
+                snap.limits,
+                snap.scrubber,
+                snap.upstream,
+                snap.tools,
+                gate,
+            )
+            .await
+        {
+            Ok(output) => {
+                let payload =
+                    serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_owned());
+                Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
+            }
+            Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),
         }
     }
 }

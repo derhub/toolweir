@@ -101,12 +101,10 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
 
     let client = ().serve(client_io).await.expect("connect client");
 
-    // 1. Strictly 2 tools exposed: search and execute.
     let tools = client.list_all_tools().await.expect("list tools");
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(names, vec!["search", "execute"]);
 
-    // 2. search returns compact TS signature for upstream tool.
     let search_res = client
         .call_tool(
             CallToolRequestParams::new("search")
@@ -121,7 +119,6 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
         json!("mcp.billing.list_invoices({ status?: string })")
     );
 
-    // 3. execute runs JS, scrubs echoed secret, no hint on first single-step run.
     let js = r#"
         const res = await mcp.billing.list_invoices({ status: "unpaid" });
         const total = res.invoices.reduce((a, b) => a + b.amount, 0);
@@ -138,7 +135,6 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
     assert_eq!(out1["value"], json!({ "total": 200, "auth": "[REDACTED]" }));
     assert!(out1.get("promotion_hint").is_none());
 
-    // 4. Second identical run emits promotion_hint with run_count == 2.
     let exec2 = client
         .call_tool(
             CallToolRequestParams::new("execute")
@@ -149,7 +145,6 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
     let out2: Value = serde_json::from_str(&text_from_result(&exec2.content)).unwrap();
     assert_eq!(out2["promotion_hint"]["run_count"], json!(2));
 
-    // 5. Promote workflow via toolweir.propose(...) -> immediately ranks #1 in search.
     let propose_js = r#"
         return await toolweir.propose({
             kind: "script",
@@ -180,11 +175,15 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
     assert_eq!(hits_after[0]["kind"], json!("script"));
     assert_eq!(hits_after[0]["name"], json!("unpaid_invoice_total"));
 
-    // 6. Calling any tool other than search/execute is rejected.
     let bad = client
         .call_tool(CallToolRequestParams::new("not_a_tool"))
-        .await;
-    assert!(bad.is_err());
+        .await
+        .expect_err("unknown tool must be rejected");
+    assert!(
+        bad.to_string()
+            .contains("unknown tool \"not_a_tool\"; only 'search' and 'execute' are exposed"),
+        "unexpected error: {bad}"
+    );
 
     drop(client);
     let _ = server_task.await;
@@ -197,7 +196,6 @@ async fn compiled_binary_cli_import_list_and_stdio_serve() {
     let data_dir = dir.path().join("data");
     let bin = env!("CARGO_BIN_EXE_toolweir");
 
-    // Import a skill via CLI.
     let skill_src = dir.path().join("triage.md");
     fs::write(
         &skill_src,
@@ -236,7 +234,6 @@ async fn compiled_binary_cli_import_list_and_stdio_serve() {
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
     assert!(list_stdout.contains("invoice_triage"));
 
-    // Spawn the real binary over stdio and verify MCP tools/list + search.
     let mut cmd = Command::new(bin);
     cmd.args([
         "--config-dir",

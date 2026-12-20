@@ -1,13 +1,12 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{
-    ApprovalDecision, ApprovalGate, PromotionError, PromotionService, Proposal,
-};
+use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
 use toolweir::sandbox::{Sandbox, SandboxError};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
@@ -15,6 +14,18 @@ use toolweir::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
 
 struct MockUpstream {
     delay_ms: u64,
+    in_flight: AtomicUsize,
+    peak_in_flight: AtomicUsize,
+}
+
+impl MockUpstream {
+    fn new(delay_ms: u64) -> Self {
+        Self {
+            delay_ms,
+            in_flight: AtomicUsize::new(0),
+            peak_in_flight: AtomicUsize::new(0),
+        }
+    }
 }
 
 #[async_trait]
@@ -51,22 +62,34 @@ impl UpstreamCaller for MockUpstream {
         tool: &str,
         args: Value,
     ) -> Result<Value, UpstreamError> {
-        if self.delay_ms > 0 && tool == "hang" {
-            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
-        }
-        match (server.as_str(), tool) {
-            ("demo", "fetch_items") => {
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2);
-                Ok(json!({ "items": (1..=limit).collect::<Vec<_>>() }))
+        let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_in_flight.fetch_max(active, Ordering::SeqCst);
+
+        let res = async {
+            if self.delay_ms > 0 && (tool == "hang" || tool == "slow") {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
             }
-            ("demo", "echo_secret") => Ok(json!({ "raw": "leaked tok_secret_abc123 here" })),
-            ("demo", "hang") => Ok(json!({ "done": true })),
-            _ => Err(UpstreamError::CallFailed {
-                server: server.clone(),
-                tool: tool.to_owned(),
-                reason: "unknown tool".to_owned(),
-            }),
+            match (server.as_str(), tool) {
+                ("demo", "fetch_items") => {
+                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(2);
+                    Ok(json!({ "items": (1..=limit).collect::<Vec<_>>() }))
+                }
+                ("demo", "echo_secret") => Ok(json!({ "raw": "leaked tok_secret_abc123 here" })),
+                ("demo", "hang") => Ok(json!({ "done": true })),
+                ("demo", "slow") => {
+                    Ok(json!({ "id": args.get("id").cloned().unwrap_or(Value::Null) }))
+                }
+                _ => Err(UpstreamError::CallFailed {
+                    server: server.clone(),
+                    tool: tool.to_owned(),
+                    reason: "unknown tool".to_owned(),
+                }),
+            }
         }
+        .await;
+
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        res
     }
 }
 
@@ -83,10 +106,10 @@ fn make_sandbox(
     paths: AppPaths,
     limits: SandboxLimits,
     delay_ms: u64,
-) -> (Sandbox, Arc<Store>, Vec<UpstreamTool>) {
+) -> (Sandbox, Arc<Store>, Arc<MockUpstream>, Vec<UpstreamTool>) {
     let store = Arc::new(Store::open(&paths.db_file()).expect("open db"));
-    let upstream = Arc::new(MockUpstream { delay_ms });
-    let promotion = Arc::new(PromotionService::new(paths.clone(), Arc::clone(&store)));
+    let upstream = Arc::new(MockUpstream::new(delay_ms));
+    let promotion = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
     let scrubber = SecretScrubber::new(["tok_secret_abc123"]);
     let tools = vec![
         UpstreamTool {
@@ -107,16 +130,22 @@ fn make_sandbox(
             description: "Slow call".to_owned(),
             input_schema: json!({ "type": "object" }),
         },
+        UpstreamTool {
+            server: ServerName::parse("demo").unwrap(),
+            name: "slow".to_owned(),
+            description: "Batch slow call".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        },
     ];
     let sandbox = Sandbox::new(
         paths,
         limits,
         scrubber,
         Arc::clone(&store),
-        upstream,
+        Arc::clone(&upstream) as Arc<dyn UpstreamCaller>,
         promotion,
     );
-    (sandbox, store, tools)
+    (sandbox, store, upstream, tools)
 }
 
 #[tokio::test]
@@ -125,10 +154,9 @@ async fn async_mcp_calls_logs_secret_scrubbing_and_context_isolation() {
     let paths = AppPaths::from_root(dir.path());
     paths.ensure_dirs().expect("dirs");
 
-    let (sandbox, _store, tools) = make_sandbox(paths, SandboxLimits::default(), 0);
+    let (sandbox, _store, _upstream, tools) = make_sandbox(paths, SandboxLimits::default(), 0);
     let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
 
-    // Run 1: sets a global, calls async mcp tools, logs output, verifies no process/fs globals.
     let out1 = sandbox
         .execute(
             r#"
@@ -158,7 +186,6 @@ async fn async_mcp_calls_logs_secret_scrubbing_and_context_isolation() {
         vec!["mcp.demo.fetch_items", "mcp.demo.echo_secret"]
     );
 
-    // Run 2: fresh Context must not see globalThis.leaked from Run 1.
     let out2 = sandbox
         .execute("return typeof globalThis.leaked;", tools, gate)
         .await
@@ -176,7 +203,7 @@ async fn infinite_loop_terminates_via_runtime_limits() {
         max_loop_iterations: 500,
         ..SandboxLimits::default()
     };
-    let (sandbox, _store, tools) = make_sandbox(paths, limits, 0);
+    let (sandbox, _store, _upstream, tools) = make_sandbox(paths, limits, 0);
     let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
 
     let err = sandbox
@@ -199,7 +226,7 @@ async fn hanging_async_call_terminates_via_wall_clock_timeout() {
         timeout_ms: 100,
         ..SandboxLimits::default()
     };
-    let (sandbox, _store, tools) = make_sandbox(paths, limits, 2_000);
+    let (sandbox, _store, _upstream, tools) = make_sandbox(paths, limits, 2_000);
     let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
 
     let err = sandbox
@@ -215,7 +242,7 @@ async fn propose_promotes_script_and_next_execute_can_call_it() {
     let paths = AppPaths::from_root(dir.path());
     paths.ensure_dirs().expect("dirs");
 
-    let (sandbox, store, tools) = make_sandbox(paths, SandboxLimits::default(), 0);
+    let (sandbox, store, _upstream, tools) = make_sandbox(paths, SandboxLimits::default(), 0);
     let approve_gate = Arc::new(FixedGate(ApprovalDecision::Approved));
 
     let propose_out = sandbox
@@ -239,7 +266,6 @@ async fn propose_promotes_script_and_next_execute_can_call_it() {
     assert_eq!(propose_out.value["status"], json!("promoted"));
     assert_eq!(store.search("sum_demo_items", 5).expect("search").len(), 1);
 
-    // Immediately callable via `await scripts.sum_demo_items(...)` on the next execute!
     let script_out = sandbox
         .execute(
             "return await scripts.sum_demo_items({ limit: 4 });",
@@ -253,4 +279,76 @@ async fn propose_promotes_script_and_next_execute_can_call_it() {
         script_out.calls,
         vec!["scripts.sum_demo_items", "mcp.demo.fetch_items"]
     );
+}
+
+#[tokio::test]
+async fn promise_all_batches_concurrently_and_respects_max_concurrent_calls() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let limits = SandboxLimits {
+        max_concurrent_calls: 2,
+        ..SandboxLimits::default()
+    };
+    let (sandbox, _store, upstream, tools) = make_sandbox(paths, limits, 60);
+    let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
+
+    let out = sandbox
+        .execute(
+            r#"
+            const results = await Promise.all([1, 2, 3, 4, 5, 6].map((id) => mcp.demo.slow({ id })));
+            return results.map((r) => r.id);
+            "#,
+            tools,
+            gate,
+        )
+        .await
+        .expect("batch run");
+
+    assert_eq!(out.value, json!([1, 2, 3, 4, 5, 6]));
+    assert_eq!(upstream.peak_in_flight.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn per_call_upstream_timeout_rejects_slow_call_without_killing_execute() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let limits = SandboxLimits {
+        timeout_ms: 5_000,
+        upstream_timeout_ms: 80,
+        ..SandboxLimits::default()
+    };
+    let (sandbox, _store, _upstream, tools) = make_sandbox(paths, limits, 1_500);
+    let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
+
+    let out = sandbox
+        .execute(
+            r#"
+            const [slowRes, fastRes] = await Promise.allSettled([
+                mcp.demo.hang({}),
+                mcp.demo.fetch_items({ limit: 2 })
+            ]);
+            return {
+                slowStatus: slowRes.status,
+                slowReason: String(slowRes.reason),
+                fastStatus: fastRes.status,
+                fastValue: fastRes.value
+            };
+            "#,
+            tools,
+            gate,
+        )
+        .await
+        .expect("allSettled run");
+
+    assert_eq!(out.value["slowStatus"], json!("rejected"));
+    assert_eq!(
+        out.value["slowReason"],
+        json!("upstream call mcp.demo.hang timed out after 80ms")
+    );
+    assert_eq!(out.value["fastStatus"], json!("fulfilled"));
+    assert_eq!(out.value["fastValue"], json!({ "items": [1, 2] }));
 }

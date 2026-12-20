@@ -4,14 +4,14 @@
 
 ```text
 ~/.config/toolweir/
-├── .env.schema          # Varlock secret schema
-├── config.toml          # Upstream MCP servers (${VAR} refs) and sandbox limits
-├── scripts/             # Approved deterministic JS macros (<name>.toml + <name>.js)
-├── skills/              # Approved markdown playbooks (<name>.md)
-└── staging/             # Quarantined proposals awaiting review (never loaded by execute)
+|-- .env.schema          # Varlock secret schema
+|-- config.toml          # Upstream MCP servers (${VAR} refs) and sandbox limits
+|-- scripts/             # Approved deterministic JS macros (<name>.toml + <name>.js)
+|-- skills/              # Approved markdown playbooks (<name>.md)
+`-- staging/             # Quarantined proposals awaiting review (never loaded by execute)
 
 ~/.local/share/toolweir/
-└── toolweir.db          # Local search index and call-sequence telemetry
+`-- toolweir.db          # Local search index and call-sequence telemetry
 ```
 
 Starter templates: [examples/config.toml](../examples/config.toml) and [examples/env.schema.example](../examples/env.schema.example) (copy to `~/.config/toolweir/.env.schema`).
@@ -22,6 +22,15 @@ Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server
 
 - `transport = "stdio"`: spawns a local child process with `command`, `args`, and resolved `env`.
 - `transport = "http"`: connects to a Streamable HTTP MCP server at `url` with resolved `headers`.
+
+## Sandbox Limits & Batching
+
+Configure execution bounds under `[sandbox]` in `config.toml`:
+
+- `timeout_ms` (default `30000`): overall wall-clock timeout for a single `execute` call.
+- `upstream_timeout_ms` (default `15000`): per-call timeout for each `mcp.<server>.<tool>(args)` invocation; rejects only that promise so scripts can handle partial failures with `try/catch` or `Promise.allSettled`.
+- `max_concurrent_calls` (default `8`): maximum number of in-flight `mcp.*` calls allowed concurrently during `Promise.all` batching.
+- `max_loop_iterations`, `max_recursion_limit`, `max_stack_size`, `max_log_bytes`: synchronous execution and log-buffer caps.
 
 ## Secrets & Varlock Modes
 

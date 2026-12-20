@@ -57,7 +57,6 @@ fn compiled_binary_doctor_json_exits_0_when_healthy_and_1_on_missing_secret() {
     fs::create_dir_all(&cfg_dir).expect("mkdir");
     let bin = env!("CARGO_BIN_EXE_toolweir");
 
-    // 1. Healthy config -> exit 0 + valid JSON report.
     fs::write(cfg_dir.join("config.toml"), "[varlock]\nenabled = false\n")
         .expect("write healthy config");
 
@@ -76,7 +75,6 @@ fn compiled_binary_doctor_json_exits_0_when_healthy_and_1_on_missing_secret() {
     let parsed_ok: Value = serde_json::from_slice(&ok_out.stdout).expect("json");
     assert_eq!(parsed_ok["ok"], json!(true));
 
-    // 2. Config referencing missing secret -> exit 1 + config check fails.
     fs::write(
         cfg_dir.join("config.toml"),
         r#"

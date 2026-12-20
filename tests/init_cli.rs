@@ -10,7 +10,6 @@ fn init_scaffolds_files_idempotently_and_respects_force() {
     let data_dir = dir.path().join("data");
     let bin = env!("CARGO_BIN_EXE_toolweir");
 
-    // 1. Initial run writes both starter files and prints MCP client snippets.
     let first = Command::new(bin)
         .args([
             "--config-dir",
@@ -35,7 +34,6 @@ fn init_scaffolds_files_idempotently_and_respects_force() {
     assert!(config_path.exists());
     assert!(schema_path.exists());
 
-    // 2. Customize config.toml; re-running init without --force must preserve it.
     fs::write(&config_path, "# custom user config\n").expect("write custom");
     let second = Command::new(bin)
         .args([
@@ -55,7 +53,6 @@ fn init_scaffolds_files_idempotently_and_respects_force() {
         "# custom user config\n"
     );
 
-    // 3. Re-running with --force overwrites with starter template.
     let third = Command::new(bin)
         .args([
             "--config-dir",

@@ -138,7 +138,6 @@ command = "echo"
     .await
     .expect("init server");
 
-    // 1. Sandbox-only edit must NOT reconnect upstreams.
     fs::write(
         paths.config_file(),
         r#"
@@ -158,7 +157,6 @@ command = "echo"
     assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 0);
     assert_eq!(server.current_limits().max_loop_iterations, 9000);
 
-    // 2. Add server `beta` -> reconnects, updates FTS5, and is callable via MCP execute!
     fs::write(
         paths.config_file(),
         r#"
@@ -204,7 +202,6 @@ command = "echo"
     let out: Value = serde_json::from_str(&text_from_result(&exec_beta.content)).unwrap();
     assert_eq!(out["value"], json!({ "pong": "beta" }));
 
-    // 3. Broken upstream fails reload -> previous alpha+beta pool and FTS5 index remain active.
     fs::write(
         paths.config_file(),
         r#"
@@ -229,7 +226,6 @@ command = "echo"
         1
     );
 
-    // 4. Remove `beta` -> reconnects and drops `beta` from FTS5.
     fs::write(
         paths.config_file(),
         r#"

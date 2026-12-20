@@ -4,10 +4,10 @@
 
 Connect as many [Model Context Protocol (MCP)](https://modelcontextprotocol.io) servers as you want behind a single local runtime. Instead of dumping dozens of verbose JSON tool schemas and massive API responses into your LLM's context window, `toolweir` exposes strictly two tools:
 
-- **`search`** — instant local full-text search across your saved scripts, playbooks, and compact TypeScript-style upstream tool signatures.
-- **`execute`** — runs LLM-written JavaScript in a fresh, locked-down sandbox that calls `mcp.<server>.<tool>(args)` and `scripts.<name>(args)` locally and returns only the final result.
+- **`search`**: instant local full-text search across your saved scripts, playbooks, and compact TypeScript-style upstream tool signatures.
+- **`execute`**: runs LLM-written JavaScript in a fresh, locked-down sandbox that calls `mcp.<server>.<tool>(args)` and `scripts.<name>(args)` locally and returns only the final result.
 
-When a workflow proves useful, the agent can propose saving it via `toolweir.propose(...)` — gated behind an explicit human approval prompt so agent-written code never becomes active without your sign-off.
+When a workflow proves useful, the agent can propose saving it via `toolweir.propose(...)`, gated behind an explicit human approval prompt so agent-written code never becomes active without your sign-off.
 
 ## Quick Start
 
@@ -52,13 +52,13 @@ toolweir serve --http 127.0.0.1:8787 --bearer-token "$TOOLWEIR_HTTP_TOKEN"
 ## Why toolweir
 
 - **Minimal context footprint**: upstream schemas stay indexed locally in SQLite FTS5; intermediate payloads stay inside the JS sandbox.
-- **Sandboxed by default**: every `execute` call runs in a fresh isolated JS context with loop, stack, and wall-clock timeout limits — no filesystem, `process.env`, or arbitrary network globals.
+- **Sandboxed by default**: every `execute` call runs in a fresh isolated JS context with loop, stack, and wall-clock timeout limits, with no filesystem, `process.env`, or arbitrary network globals.
 - **No plaintext secrets**: integrates with [Varlock](https://varlock.dev) (`direct` or `proxy` egress mode) and redacts any echoed secret before output reaches the LLM.
 - **Human-gated promotion**: approve repeated workflows into reusable scripts or skills in-chat, or quarantine drafts in `staging/` for `toolweir review`.
 - **Live hot-reload**: edit `config.toml`, `scripts/`, or `skills/` without restarting `toolweir serve`.
 
 ## Documentation
 
-- [Configuration, Secrets & CLI](docs/configuration.md) — config layout, Varlock direct/proxy modes, HTTP transport flags, and CLI commands.
-- [Workflow Promotion & Staging](docs/promotion.md) — `toolweir.propose(...)`, human approval flow, and script/skill asset formats.
-- [Architecture & Decisions](docs/architecture.md) — design invariants, tradeoffs, and caveats.
+- [Configuration, Secrets & CLI](docs/configuration.md): config layout, Varlock direct/proxy modes, HTTP transport flags, and CLI commands.
+- [Workflow Promotion & Staging](docs/promotion.md): `toolweir.propose(...)`, human approval flow, and script/skill asset formats.
+- [Architecture & Decisions](docs/architecture.md): design invariants, tradeoffs, and caveats.

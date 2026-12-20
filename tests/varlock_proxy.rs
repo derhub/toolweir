@@ -53,7 +53,6 @@ headers = { Authorization = "Bearer ${STRIPE_KEY}" }
     )
     .expect("write config");
 
-    // Even if plaintext secrets exist in env, proxy mode must NOT load them.
     let env = BTreeMap::from([
         (
             "GITHUB_TOKEN".to_owned(),
@@ -93,7 +92,6 @@ headers = { Authorization = "Bearer ${STRIPE_KEY}" }
         }
     );
 
-    // Echoed placeholder tokens are still scrubbed before returning to the LLM.
     assert_eq!(
         scrubber
             .scrub_str("echo __VARLOCK_SECRET_STRIPE_KEY__ and __VARLOCK_SECRET_GITHUB_TOKEN__"),

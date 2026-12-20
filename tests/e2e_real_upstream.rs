@@ -109,7 +109,6 @@ env = {{ UPSTREAM_API_KEY = "${{UPSTREAM_API_KEY}}" }}
     let bin = env!("CARGO_BIN_EXE_toolweir");
     let secret = "real_e2e_secret_98765";
 
-    // 1. Real `toolweir doctor --json` verifies upstream connectivity and does not leak secret.
     let doctor_out = StdCommand::new(bin)
         .env("UPSTREAM_API_KEY", secret)
         .args([
@@ -136,8 +135,6 @@ env = {{ UPSTREAM_API_KEY = "${{UPSTREAM_API_KEY}}" }}
         json!("connected to 1 server(s), indexed 1 tool(s)")
     );
 
-    // 2. Real `toolweir serve` binary spawns real Python MCP upstream, indexes tool, executes JS,
-    //    and scrubs echoed secret before returning to MCP client.
     let mut cmd = Command::new(bin);
     cmd.env("UPSTREAM_API_KEY", secret).args([
         "--config-dir",

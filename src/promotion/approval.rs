@@ -48,46 +48,62 @@ impl ApprovalGate for NativePromptGate {
         let summary = Self::summary_text(proposal);
 
         #[cfg(target_os = "macos")]
-        {
-            if std::env::var("TOOLWEIR_DISABLE_OSASCRIPT").is_err() {
-                let escaped = summary.replace('\\', "\\\\").replace('"', "\\\"");
-                let script = format!(
-                    "display dialog \"{escaped}\" with title \"Toolweir Approval\" buttons {{\"Defer\", \"Decline\", \"Approve\"}} default button \"Defer\""
-                );
-                if let Ok(output) = Command::new("osascript").args(["-e", &script]).output() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    if output.status.success() {
-                        if stdout.contains("button returned:Approve") {
-                            return Ok(ApprovalDecision::Approved);
-                        }
-                        if stdout.contains("button returned:Decline") {
-                            return Ok(ApprovalDecision::Declined {
-                                reason: Some("declined via macOS dialog".to_owned()),
-                            });
-                        }
-                        return Ok(ApprovalDecision::Deferred);
-                    }
-                }
-            }
+        if let Some(decision) = prompt_macos_dialog(&summary) {
+            return Ok(decision);
         }
 
-        if io::stdin().is_terminal() {
-            eprintln!("\n--- Toolweir Promotion Request ---\n{summary}");
-            eprint!("Approve? [y/N/d(efer)]: ");
-            let _ = io::stderr().flush();
-            let mut line = String::new();
-            if io::stdin().read_line(&mut line).is_ok() {
-                return match line.trim().to_ascii_lowercase().as_str() {
-                    "y" | "yes" => Ok(ApprovalDecision::Approved),
-                    "n" | "no" => Ok(ApprovalDecision::Declined {
-                        reason: Some("declined via TTY".to_owned()),
-                    }),
-                    _ => Ok(ApprovalDecision::Deferred),
-                };
-            }
+        if let Some(decision) = prompt_tty(&summary) {
+            return Ok(decision);
         }
 
         // Fail-closed: never auto-approve when no interactive operator channel is available.
         Ok(ApprovalDecision::Deferred)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn prompt_macos_dialog(summary: &str) -> Option<ApprovalDecision> {
+    if std::env::var("TOOLWEIR_DISABLE_OSASCRIPT").is_ok() {
+        return None;
+    }
+    let escaped = summary.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display dialog \"{escaped}\" with title \"Toolweir Approval\" buttons {{\"Defer\", \"Decline\", \"Approve\"}} default button \"Defer\""
+    );
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if stdout.contains("button returned:Approve") {
+        return Some(ApprovalDecision::Approved);
+    }
+    if stdout.contains("button returned:Decline") {
+        return Some(ApprovalDecision::Declined {
+            reason: Some("declined via macOS dialog".to_owned()),
+        });
+    }
+    Some(ApprovalDecision::Deferred)
+}
+
+fn prompt_tty(summary: &str) -> Option<ApprovalDecision> {
+    if !io::stdin().is_terminal() {
+        return None;
+    }
+    eprintln!("\n--- Toolweir Promotion Request ---\n{summary}");
+    eprint!("Approve? [y/N/d(efer)]: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).ok()?;
+    let decision = match line.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => ApprovalDecision::Approved,
+        "n" | "no" => ApprovalDecision::Declined {
+            reason: Some("declined via TTY".to_owned()),
+        },
+        _ => ApprovalDecision::Deferred,
+    };
+    Some(decision)
 }

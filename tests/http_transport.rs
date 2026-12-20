@@ -78,7 +78,6 @@ async fn streamable_http_server_enforces_bearer_auth_and_runs_mcp_tools() {
 
     let server_handle = tokio::spawn(serve_http(listener, server, Some(token.clone())));
 
-    // 1. Missing or wrong Bearer token returns 401; unknown path returns 404.
     let http_client = reqwest::Client::new();
     let base_url = format!("http://{addr}");
 
@@ -104,7 +103,6 @@ async fn streamable_http_server_enforces_bearer_auth_and_runs_mcp_tools() {
         .expect("post /mcp wrong auth");
     assert_eq!(wrong_auth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-    // 2. Real rmcp StreamableHttpClientTransport with valid Bearer token connects and runs tools.
     let mcp_url = format!("{base_url}/mcp");
     let cfg = StreamableHttpClientTransportConfig::with_uri(mcp_url).auth_header(token);
     let transport = StreamableHttpClientTransport::from_config(cfg);

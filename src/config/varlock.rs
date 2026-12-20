@@ -88,34 +88,39 @@ fn parse_varlock_json(json: &Value, out: &mut ResolvedSecrets) -> Result<(), Con
         .unwrap_or(obj);
 
     for (key, val) in entries {
-        match val {
-            Value::String(s) => {
-                out.values.insert(key.clone(), s.clone());
-                out.sensitive_keys.insert(key.clone());
-            }
-            Value::Object(item) => {
-                if let Some(s) = item.get("value").and_then(Value::as_str) {
-                    out.values.insert(key.clone(), s.to_owned());
-                    let is_sensitive = item
-                        .get("sensitive")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    if is_sensitive {
-                        out.sensitive_keys.insert(key.clone());
-                    }
-                }
-            }
-            Value::Number(n) => {
-                out.values.insert(key.clone(), n.to_string());
-            }
-            Value::Bool(b) => {
-                out.values.insert(key.clone(), b.to_string());
-            }
-            Value::Null | Value::Array(_) => {}
-        }
+        insert_varlock_entry(key, val, out);
     }
 
     Ok(())
+}
+
+fn insert_varlock_entry(key: &str, val: &Value, out: &mut ResolvedSecrets) {
+    match val {
+        Value::String(s) => {
+            out.values.insert(key.to_owned(), s.clone());
+            out.sensitive_keys.insert(key.to_owned());
+        }
+        Value::Object(item) => {
+            let Some(s) = item.get("value").and_then(Value::as_str) else {
+                return;
+            };
+            out.values.insert(key.to_owned(), s.to_owned());
+            let is_sensitive = item
+                .get("sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if is_sensitive {
+                out.sensitive_keys.insert(key.to_owned());
+            }
+        }
+        Value::Number(n) => {
+            out.values.insert(key.to_owned(), n.to_string());
+        }
+        Value::Bool(b) => {
+            out.values.insert(key.to_owned(), b.to_string());
+        }
+        Value::Null | Value::Array(_) => {}
+    }
 }
 
 /// Replaces `${VAR_NAME}` placeholders using `secrets`, returning the resolved string and every substituted value.
@@ -124,47 +129,15 @@ pub fn interpolate_template(
     secrets: &BTreeMap<String, String>,
     context: &str,
 ) -> Result<(String, Vec<String>), ConfigError> {
-    let mut out = String::with_capacity(input.len());
-    let mut substituted = Vec::new();
-    let bytes = input.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            let start = i + 2;
-            let Some(rel_end) = input[start..].find('}') else {
-                return Err(ConfigError::MalformedPlaceholder {
-                    context: context.to_owned(),
-                });
-            };
-            let var_name = &input[start..start + rel_end];
-            if var_name.is_empty()
-                || !var_name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(ConfigError::MalformedPlaceholder {
-                    context: context.to_owned(),
-                });
-            }
-            let value = secrets
-                .get(var_name)
-                .ok_or_else(|| ConfigError::MissingSecret {
-                    var: var_name.to_owned(),
-                    context: context.to_owned(),
-                })?;
-            out.push_str(value);
-            substituted.push(value.clone());
-            i = start + rel_end + 1;
-        } else if let Some(ch) = input[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-
-    Ok((out, substituted))
+    interpolate_with(input, context, |var_name| {
+        secrets
+            .get(var_name)
+            .cloned()
+            .ok_or_else(|| ConfigError::MissingSecret {
+                var: var_name.to_owned(),
+                context: context.to_owned(),
+            })
+    })
 }
 
 /// Replaces `${VAR_NAME}` placeholders with deterministic proxy placeholder tokens
@@ -174,40 +147,64 @@ pub fn interpolate_placeholders(
     prefix: &str,
     context: &str,
 ) -> Result<(String, Vec<String>), ConfigError> {
+    interpolate_with(input, context, |var_name| {
+        Ok(format!("{prefix}{var_name}__"))
+    })
+}
+
+fn interpolate_with<F>(
+    input: &str,
+    context: &str,
+    mut resolve_var: F,
+) -> Result<(String, Vec<String>), ConfigError>
+where
+    F: FnMut(&str) -> Result<String, ConfigError>,
+{
     let mut out = String::with_capacity(input.len());
-    let mut placeholders = Vec::new();
+    let mut substituted = Vec::new();
     let bytes = input.as_bytes();
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            let start = i + 2;
-            let Some(rel_end) = input[start..].find('}') else {
-                return Err(ConfigError::MalformedPlaceholder {
-                    context: context.to_owned(),
-                });
+        let is_placeholder = bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{');
+        if !is_placeholder {
+            let Some(ch) = input[i..].chars().next() else {
+                break;
             };
-            let var_name = &input[start..start + rel_end];
-            if var_name.is_empty()
-                || !var_name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return Err(ConfigError::MalformedPlaceholder {
-                    context: context.to_owned(),
-                });
-            }
-            let token = format!("{prefix}{var_name}__");
-            out.push_str(&token);
-            placeholders.push(token);
-            i = start + rel_end + 1;
-        } else if let Some(ch) = input[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
-        } else {
-            break;
+            continue;
         }
+
+        let (var_name, next_idx) = parse_placeholder_name(input, i + 2, context)?;
+        let value = resolve_var(var_name)?;
+        out.push_str(&value);
+        substituted.push(value);
+        i = next_idx;
     }
 
-    Ok((out, placeholders))
+    Ok((out, substituted))
+}
+
+fn parse_placeholder_name<'a>(
+    input: &'a str,
+    start: usize,
+    context: &str,
+) -> Result<(&'a str, usize), ConfigError> {
+    let Some(rel_end) = input[start..].find('}') else {
+        return Err(ConfigError::MalformedPlaceholder {
+            context: context.to_owned(),
+        });
+    };
+    let var_name = &input[start..start + rel_end];
+    let is_valid = !var_name.is_empty()
+        && var_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !is_valid {
+        return Err(ConfigError::MalformedPlaceholder {
+            context: context.to_owned(),
+        });
+    }
+    Ok((var_name, start + rel_end + 1))
 }

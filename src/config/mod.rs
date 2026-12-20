@@ -49,6 +49,10 @@ pub struct SandboxLimits {
     pub max_stack_size: usize,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default = "default_upstream_timeout_ms")]
+    pub upstream_timeout_ms: u64,
+    #[serde(default = "default_max_concurrent_calls")]
+    pub max_concurrent_calls: usize,
     #[serde(default = "default_max_log_bytes")]
     pub max_log_bytes: usize,
 }
@@ -65,6 +69,12 @@ fn default_stack_size() -> usize {
 fn default_timeout_ms() -> u64 {
     30_000
 }
+fn default_upstream_timeout_ms() -> u64 {
+    15_000
+}
+fn default_max_concurrent_calls() -> usize {
+    8
+}
 fn default_max_log_bytes() -> usize {
     65_536
 }
@@ -76,6 +86,8 @@ impl Default for SandboxLimits {
             max_recursion_limit: default_recursion_limit(),
             max_stack_size: default_stack_size(),
             timeout_ms: default_timeout_ms(),
+            upstream_timeout_ms: default_upstream_timeout_ms(),
+            max_concurrent_calls: default_max_concurrent_calls(),
             max_log_bytes: default_max_log_bytes(),
         }
     }
@@ -213,57 +225,17 @@ pub fn resolve_config_proxy_placeholders(
     let mut placeholders = Vec::new();
 
     for (server_name, server_cfg) in &mut cfg.servers {
-        match &mut server_cfg.transport {
-            UpstreamTransport::Stdio { command, args, env } => {
-                let (resolved_cmd, subs) = interpolate_placeholders(
-                    command,
-                    &prefix,
-                    &format!("servers.{server_name}.command"),
-                )?;
-                *command = resolved_cmd;
-                placeholders.extend(subs);
-
-                for (idx, arg) in args.iter_mut().enumerate() {
-                    let (resolved_arg, subs) = interpolate_placeholders(
-                        arg,
-                        &prefix,
-                        &format!("servers.{server_name}.args[{idx}]"),
-                    )?;
-                    *arg = resolved_arg;
-                    placeholders.extend(subs);
-                }
-
-                for (k, v) in env.iter_mut() {
-                    let (resolved_val, subs) = interpolate_placeholders(
-                        v,
-                        &prefix,
-                        &format!("servers.{server_name}.env.{k}"),
-                    )?;
-                    *v = resolved_val;
-                    placeholders.extend(subs);
-                }
-
-                env.entry("HTTP_PROXY".to_owned())
-                    .or_insert_with(|| proxy_url.clone());
-                env.entry("HTTPS_PROXY".to_owned())
-                    .or_insert_with(|| proxy_url.clone());
-            }
-            UpstreamTransport::Http { url, headers } => {
-                let (resolved_url, subs) =
-                    interpolate_placeholders(url, &prefix, &format!("servers.{server_name}.url"))?;
-                *url = resolved_url;
-                placeholders.extend(subs);
-
-                for (k, v) in headers.iter_mut() {
-                    let (resolved_val, subs) = interpolate_placeholders(
-                        v,
-                        &prefix,
-                        &format!("servers.{server_name}.headers.{k}"),
-                    )?;
-                    *v = resolved_val;
-                    placeholders.extend(subs);
-                }
-            }
+        resolve_server_transport(
+            server_name,
+            &mut server_cfg.transport,
+            &mut placeholders,
+            |raw, ctx| interpolate_placeholders(raw, &prefix, ctx),
+        )?;
+        if let UpstreamTransport::Stdio { env, .. } = &mut server_cfg.transport {
+            env.entry("HTTP_PROXY".to_owned())
+                .or_insert_with(|| proxy_url.clone());
+            env.entry("HTTPS_PROXY".to_owned())
+                .or_insert_with(|| proxy_url.clone());
         }
     }
 
@@ -282,58 +254,58 @@ pub fn resolve_config_secrets(
         .collect();
 
     for (server_name, server_cfg) in &mut cfg.servers {
-        match &mut server_cfg.transport {
-            UpstreamTransport::Stdio { command, args, env } => {
-                let (resolved_cmd, subs) = interpolate_template(
-                    command,
-                    &secrets.values,
-                    &format!("servers.{server_name}.command"),
-                )?;
-                *command = resolved_cmd;
-                secret_values.extend(subs);
-
-                for (idx, arg) in args.iter_mut().enumerate() {
-                    let (resolved_arg, subs) = interpolate_template(
-                        arg,
-                        &secrets.values,
-                        &format!("servers.{server_name}.args[{idx}]"),
-                    )?;
-                    *arg = resolved_arg;
-                    secret_values.extend(subs);
-                }
-
-                for (k, v) in env.iter_mut() {
-                    let (resolved_val, subs) = interpolate_template(
-                        v,
-                        &secrets.values,
-                        &format!("servers.{server_name}.env.{k}"),
-                    )?;
-                    *v = resolved_val;
-                    secret_values.extend(subs);
-                }
-            }
-            UpstreamTransport::Http { url, headers } => {
-                let (resolved_url, subs) = interpolate_template(
-                    url,
-                    &secrets.values,
-                    &format!("servers.{server_name}.url"),
-                )?;
-                *url = resolved_url;
-                secret_values.extend(subs);
-
-                for (k, v) in headers.iter_mut() {
-                    let (resolved_val, subs) = interpolate_template(
-                        v,
-                        &secrets.values,
-                        &format!("servers.{server_name}.headers.{k}"),
-                    )?;
-                    *v = resolved_val;
-                    secret_values.extend(subs);
-                }
-            }
-        }
+        resolve_server_transport(
+            server_name,
+            &mut server_cfg.transport,
+            &mut secret_values,
+            |raw, ctx| interpolate_template(raw, &secrets.values, ctx),
+        )?;
     }
 
     let scrubber = SecretScrubber::new(secret_values);
     Ok((cfg, scrubber))
+}
+
+fn resolve_server_transport<F>(
+    server_name: &ServerName,
+    transport: &mut UpstreamTransport,
+    collected: &mut Vec<String>,
+    mut resolve: F,
+) -> Result<(), ConfigError>
+where
+    F: FnMut(&str, &str) -> Result<(String, Vec<String>), ConfigError>,
+{
+    match transport {
+        UpstreamTransport::Stdio { command, args, env } => {
+            let (resolved_cmd, subs) = resolve(command, &format!("servers.{server_name}.command"))?;
+            *command = resolved_cmd;
+            collected.extend(subs);
+
+            for (idx, arg) in args.iter_mut().enumerate() {
+                let (resolved_arg, subs) =
+                    resolve(arg, &format!("servers.{server_name}.args[{idx}]"))?;
+                *arg = resolved_arg;
+                collected.extend(subs);
+            }
+
+            for (k, v) in env.iter_mut() {
+                let (resolved_val, subs) = resolve(v, &format!("servers.{server_name}.env.{k}"))?;
+                *v = resolved_val;
+                collected.extend(subs);
+            }
+        }
+        UpstreamTransport::Http { url, headers } => {
+            let (resolved_url, subs) = resolve(url, &format!("servers.{server_name}.url"))?;
+            *url = resolved_url;
+            collected.extend(subs);
+
+            for (k, v) in headers.iter_mut() {
+                let (resolved_val, subs) =
+                    resolve(v, &format!("servers.{server_name}.headers.{k}"))?;
+                *v = resolved_val;
+                collected.extend(subs);
+            }
+        }
+    }
+    Ok(())
 }

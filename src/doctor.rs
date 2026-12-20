@@ -57,46 +57,15 @@ pub async fn run_doctor(
     env_override: Option<&BTreeMap<String, String>>,
 ) -> DoctorReport {
     let mut checks = Vec::new();
+    let (config_check, loaded) = check_config(paths, env_override);
+    checks.push(config_check);
 
-    // 1. Config & secret resolution.
-    let loaded: Option<(ToolweirConfig, SecretScrubber)> =
-        match load_resolved_config(paths, env_override) {
-            Ok((cfg, scrubber)) => {
-                let source = if paths.config_file().exists() {
-                    paths.config_file().display().to_string()
-                } else {
-                    "defaults (no config.toml)".to_owned()
-                };
-                checks.push(CheckResult {
-                    name: "config".to_owned(),
-                    status: CheckStatus::Ok,
-                    detail: format!(
-                        "loaded {source} ({} upstream server(s), {} scrubbed secret(s))",
-                        cfg.servers.len(),
-                        scrubber.len()
-                    ),
-                });
-                Some((cfg, scrubber))
-            }
-            Err(err) => {
-                checks.push(CheckResult {
-                    name: "config".to_owned(),
-                    status: CheckStatus::Fail,
-                    detail: err.to_string(),
-                });
-                None
-            }
-        };
-
-    // 2. Varlock / proxy check.
     if let Some((cfg, _)) = &loaded {
         checks.push(check_varlock(cfg));
     }
 
-    // 3. SQLite FTS5 & active assets.
     checks.push(check_database_and_assets(paths));
 
-    // 4. Upstream MCP server reachability.
     if let Some((cfg, scrubber)) = &loaded {
         checks.push(check_upstreams(cfg, scrubber, connector).await);
     }
@@ -105,40 +74,71 @@ pub async fn run_doctor(
     DoctorReport { ok, checks }
 }
 
-fn check_varlock(cfg: &ToolweirConfig) -> CheckResult {
-    match cfg.varlock.mode {
-        VarlockMode::Proxy => {
-            let proxy = cfg.varlock.proxy_url.as_deref().unwrap_or("<missing>");
-            CheckResult {
-                name: "varlock".to_owned(),
+fn check_config(
+    paths: &AppPaths,
+    env_override: Option<&BTreeMap<String, String>>,
+) -> (CheckResult, Option<(ToolweirConfig, SecretScrubber)>) {
+    match load_resolved_config(paths, env_override) {
+        Ok((cfg, scrubber)) => {
+            let source = if paths.config_file().exists() {
+                paths.config_file().display().to_string()
+            } else {
+                "defaults (no config.toml)".to_owned()
+            };
+            let check = CheckResult {
+                name: "config".to_owned(),
                 status: CheckStatus::Ok,
-                detail: format!("proxy mode configured ({proxy})"),
-            }
+                detail: format!(
+                    "loaded {source} ({} upstream server(s), {} scrubbed secret(s))",
+                    cfg.servers.len(),
+                    scrubber.len()
+                ),
+            };
+            (check, Some((cfg, scrubber)))
         }
-        VarlockMode::Direct => {
-            if !cfg.varlock.enabled {
-                return CheckResult {
-                    name: "varlock".to_owned(),
-                    status: CheckStatus::Ok,
-                    detail: "disabled in config (using process environment)".to_owned(),
-                };
-            }
-            match Command::new(&cfg.varlock.bin).arg("--version").output() {
-                Ok(out) if out.status.success() => CheckResult {
-                    name: "varlock".to_owned(),
-                    status: CheckStatus::Ok,
-                    detail: format!("binary {:?} available", cfg.varlock.bin),
-                },
-                Ok(_) | Err(_) => CheckResult {
-                    name: "varlock".to_owned(),
-                    status: CheckStatus::Warn,
-                    detail: format!(
-                        "binary {:?} not found on PATH; falling back to process environment",
-                        cfg.varlock.bin
-                    ),
-                },
-            }
-        }
+        Err(err) => (
+            CheckResult {
+                name: "config".to_owned(),
+                status: CheckStatus::Fail,
+                detail: err.to_string(),
+            },
+            None,
+        ),
+    }
+}
+
+fn check_varlock(cfg: &ToolweirConfig) -> CheckResult {
+    if cfg.varlock.mode == VarlockMode::Proxy {
+        let proxy = cfg.varlock.proxy_url.as_deref().unwrap_or("<missing>");
+        return CheckResult {
+            name: "varlock".to_owned(),
+            status: CheckStatus::Ok,
+            detail: format!("proxy mode configured ({proxy})"),
+        };
+    }
+
+    if !cfg.varlock.enabled {
+        return CheckResult {
+            name: "varlock".to_owned(),
+            status: CheckStatus::Ok,
+            detail: "disabled in config (using process environment)".to_owned(),
+        };
+    }
+
+    match Command::new(&cfg.varlock.bin).arg("--version").output() {
+        Ok(out) if out.status.success() => CheckResult {
+            name: "varlock".to_owned(),
+            status: CheckStatus::Ok,
+            detail: format!("binary {:?} available", cfg.varlock.bin),
+        },
+        Ok(_) | Err(_) => CheckResult {
+            name: "varlock".to_owned(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "binary {:?} not found on PATH; falling back to process environment",
+                cfg.varlock.bin
+            ),
+        },
     }
 }
 
@@ -212,22 +212,26 @@ async fn check_upstreams(
         .then_some(cfg.varlock.proxy_url.as_deref())
         .flatten();
 
-    match connector.connect(&cfg.servers, proxy_url).await {
-        Ok(pool) => match pool.list_tools().await {
-            Ok(tools) => CheckResult {
-                name: "upstreams".to_owned(),
-                status: CheckStatus::Ok,
-                detail: format!(
-                    "connected to {} server(s), indexed {} tool(s)",
-                    cfg.servers.len(),
-                    tools.len()
-                ),
-            },
-            Err(err) => CheckResult {
+    let pool = match connector.connect(&cfg.servers, proxy_url).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            return CheckResult {
                 name: "upstreams".to_owned(),
                 status: CheckStatus::Fail,
                 detail: scrubber.scrub_str(&err.to_string()),
-            },
+            };
+        }
+    };
+
+    match pool.list_tools().await {
+        Ok(tools) => CheckResult {
+            name: "upstreams".to_owned(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "connected to {} server(s), indexed {} tool(s)",
+                cfg.servers.len(),
+                tools.len()
+            ),
         },
         Err(err) => CheckResult {
             name: "upstreams".to_owned(),

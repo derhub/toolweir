@@ -215,23 +215,15 @@ pub fn parse_skill_markdown(path: &Path, raw: &str) -> Result<SkillAsset, AssetE
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some((key, val)) = line.split_once(':') {
-            let key = key.trim();
-            let val = val.trim().trim_matches('"').trim_matches('\'');
-            match key {
-                "name" => name_raw = Some(val.to_owned()),
-                "description" => description = val.to_owned(),
-                "requires_mcp" => {
-                    let inner = val.trim_start_matches('[').trim_end_matches(']');
-                    for item in inner.split(',') {
-                        let item = item.trim().trim_matches('"').trim_matches('\'');
-                        if !item.is_empty() {
-                            requires_mcp.push(ServerName::parse(item)?);
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let val = val.trim().trim_matches('"').trim_matches('\'');
+        match key.trim() {
+            "name" => name_raw = Some(val.to_owned()),
+            "description" => description = val.to_owned(),
+            "requires_mcp" => requires_mcp.extend(parse_requires_mcp_list(val)?),
+            _ => {}
         }
     }
 
@@ -248,6 +240,16 @@ pub fn parse_skill_markdown(path: &Path, raw: &str) -> Result<SkillAsset, AssetE
         requires_mcp,
         body,
     })
+}
+
+fn parse_requires_mcp_list(val: &str) -> Result<Vec<ServerName>, AssetError> {
+    let inner = val.trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(|item| item.trim().trim_matches('"').trim_matches('\''))
+        .filter(|item| !item.is_empty())
+        .map(|item| ServerName::parse(item).map_err(AssetError::from))
+        .collect()
 }
 
 pub fn render_skill_markdown(skill: &SkillAsset) -> String {

@@ -19,12 +19,12 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::config::{SandboxLimits, SecretScrubber};
-use crate::promotion::{ApprovalGate, PromotionService};
+use crate::promotion::{ApprovalGate, Promoter};
 use crate::store::{PatternHint, Store, load_active_scripts};
 use crate::types::{AppPaths, ServerName};
 use crate::upstream::{UpstreamCaller, UpstreamTool};
 use bridge::{
-    LogBuffer, register_console, register_mcp_bindings, register_script_bindings,
+    LogBuffer, McpBindingConfig, register_console, register_mcp_bindings, register_script_bindings,
     register_toolweir_bindings,
 };
 use executor::TokioJobExecutor;
@@ -57,7 +57,7 @@ pub struct Sandbox {
     scrubber: SecretScrubber,
     store: Arc<Store>,
     upstream: Arc<dyn UpstreamCaller>,
-    promotion: Arc<PromotionService>,
+    promotion: Arc<Promoter>,
 }
 
 impl Sandbox {
@@ -67,7 +67,7 @@ impl Sandbox {
         scrubber: SecretScrubber,
         store: Arc<Store>,
         upstream: Arc<dyn UpstreamCaller>,
-        promotion: Arc<PromotionService>,
+        promotion: Arc<Promoter>,
     ) -> Self {
         Self {
             paths,
@@ -111,29 +111,24 @@ impl Sandbox {
         let available_servers: BTreeSet<ServerName> =
             tools.iter().map(|t| t.server.clone()).collect();
 
-        let code = code.to_owned();
-        let scrub_for_worker = scrubber.clone();
-        let promotion = Arc::clone(&self.promotion);
+        let run_input = IsolatedRunInput {
+            code: code.to_owned(),
+            limits,
+            tools,
+            active_scripts,
+            available_servers,
+            upstream,
+            scrubber: scrubber.clone(),
+            promotion: Arc::clone(&self.promotion),
+            gate,
+        };
         let handle = tokio::runtime::Handle::current();
 
         // `boa_engine::Context` is `!Send`; run each isolated context on a dedicated blocking
         // worker with a `LocalSet` driven by the caller's Tokio runtime handle.
         let run_result = tokio::task::spawn_blocking(move || {
             let local = tokio::task::LocalSet::new();
-            handle.block_on(local.run_until(async move {
-                run_isolated_js(
-                    &code,
-                    &limits,
-                    &tools,
-                    &active_scripts,
-                    &available_servers,
-                    upstream,
-                    scrub_for_worker,
-                    promotion,
-                    gate,
-                )
-                .await
-            }))
+            handle.block_on(local.run_until(run_isolated_js(run_input)))
         })
         .await
         .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
@@ -155,64 +150,43 @@ impl Sandbox {
                     promotion_hint,
                 })
             }
-            Err(err) => {
-                let scrubbed_err = match err {
-                    SandboxError::JsException(msg) => {
-                        SandboxError::JsException(scrubber.scrub_str(&msg))
-                    }
-                    other => other,
-                };
-                Err(scrubbed_err)
+            Err(SandboxError::JsException(msg)) => {
+                Err(SandboxError::JsException(scrubber.scrub_str(&msg)))
             }
+            Err(other) => Err(other),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_isolated_js(
-    code: &str,
-    limits: &SandboxLimits,
-    tools: &[UpstreamTool],
-    active_scripts: &[crate::store::ScriptAsset],
-    available_servers: &BTreeSet<ServerName>,
+struct IsolatedRunInput {
+    code: String,
+    limits: SandboxLimits,
+    tools: Vec<UpstreamTool>,
+    active_scripts: Vec<crate::store::ScriptAsset>,
+    available_servers: BTreeSet<ServerName>,
     upstream: Arc<dyn UpstreamCaller>,
     scrubber: SecretScrubber,
-    promotion: Arc<PromotionService>,
+    promotion: Arc<Promoter>,
     gate: Arc<dyn ApprovalGate>,
+}
+
+async fn run_isolated_js(
+    input: IsolatedRunInput,
 ) -> Result<(Value, Vec<String>, Vec<String>), SandboxError> {
     let executor = Rc::new(TokioJobExecutor::new());
     let cancel_token = executor.cancellation_token();
-
-    let mut ctx = ContextBuilder::new()
-        .job_executor(Rc::clone(&executor))
-        .build()
-        .map_err(|e| SandboxError::JsException(e.to_string()))?;
-
-    let mut rt_limits = RuntimeLimits::default();
-    rt_limits.set_loop_iteration_limit(limits.max_loop_iterations);
-    rt_limits.set_recursion_limit(limits.max_recursion_limit);
-    rt_limits.set_stack_size_limit(limits.max_stack_size);
-    ctx.set_runtime_limits(rt_limits);
-
-    let logs = Rc::new(RefCell::new(LogBuffer::new(limits.max_log_bytes)));
+    let logs = Rc::new(RefCell::new(LogBuffer::new(input.limits.max_log_bytes)));
     let calls = Rc::new(RefCell::new(Vec::new()));
 
-    register_console(&mut ctx, Rc::clone(&logs))
-        .map_err(|e| SandboxError::JsException(e.to_string()))?;
-    register_mcp_bindings(&mut ctx, tools, upstream, scrubber, Rc::clone(&calls))
-        .map_err(|e| SandboxError::JsException(e.to_string()))?;
-    register_script_bindings(
-        &mut ctx,
-        active_scripts,
-        available_servers,
+    let mut ctx = build_sandbox_context(
+        &input,
+        Rc::clone(&executor),
+        Rc::clone(&logs),
         Rc::clone(&calls),
-    )
-    .map_err(|e| SandboxError::JsException(e.to_string()))?;
-    register_toolweir_bindings(&mut ctx, promotion, gate, Rc::clone(&calls))
-        .map_err(|e| SandboxError::JsException(e.to_string()))?;
+    )?;
 
     // Wrap user code in an async IIFE so top-level `await` and `return` both work.
-    let wrapped = format!("(async () => {{\n{code}\n}})()");
+    let wrapped = format!("(async () => {{\n{}\n}})()", input.code);
     let eval_val = ctx
         .eval(Source::from_bytes(wrapped.as_bytes()))
         .map_err(|e| SandboxError::JsException(e.to_string()))?;
@@ -224,7 +198,7 @@ async fn run_isolated_js(
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
 
-    let timeout_dur = Duration::from_millis(limits.timeout_ms);
+    let timeout_dur = Duration::from_millis(input.limits.timeout_ms);
     let drive_res = {
         let ctx_cell = RefCell::new(&mut ctx);
         tokio::time::timeout(timeout_dur, Rc::clone(&executor).run_jobs_async(&ctx_cell)).await
@@ -234,28 +208,88 @@ async fn run_isolated_js(
         Err(_) => {
             cancel_token.store(true, Ordering::Relaxed);
             return Err(SandboxError::Timeout {
-                timeout_ms: limits.timeout_ms,
+                timeout_ms: input.limits.timeout_ms,
             });
         }
         Ok(Err(e)) => return Err(SandboxError::JsException(e.to_string())),
         Ok(Ok(())) => {}
     }
 
-    let final_val = match promise.state() {
-        PromiseState::Fulfilled(v) => js_value_to_json(&v, &mut ctx)?,
+    let final_val = extract_promise_value(&promise, &mut ctx)?;
+    Ok((
+        final_val,
+        logs.borrow().lines.clone(),
+        calls.borrow().clone(),
+    ))
+}
+
+fn build_sandbox_context(
+    input: &IsolatedRunInput,
+    executor: Rc<TokioJobExecutor>,
+    logs: Rc<RefCell<LogBuffer>>,
+    calls: Rc<RefCell<Vec<String>>>,
+) -> Result<boa_engine::Context, SandboxError> {
+    let mut ctx = ContextBuilder::new()
+        .job_executor(executor)
+        .build()
+        .map_err(|e| SandboxError::JsException(e.to_string()))?;
+
+    let mut rt_limits = RuntimeLimits::default();
+    rt_limits.set_loop_iteration_limit(input.limits.max_loop_iterations);
+    rt_limits.set_recursion_limit(input.limits.max_recursion_limit);
+    rt_limits.set_stack_size_limit(input.limits.max_stack_size);
+    ctx.set_runtime_limits(rt_limits);
+
+    let concurrency = Arc::new(tokio::sync::Semaphore::new(
+        input.limits.max_concurrent_calls.max(1),
+    ));
+
+    register_console(&mut ctx, logs).map_err(|e| SandboxError::JsException(e.to_string()))?;
+    register_mcp_bindings(
+        &mut ctx,
+        &input.tools,
+        McpBindingConfig {
+            upstream: Arc::clone(&input.upstream),
+            scrubber: input.scrubber.clone(),
+            upstream_timeout_ms: input.limits.upstream_timeout_ms,
+            concurrency,
+            call_log: Rc::clone(&calls),
+        },
+    )
+    .map_err(|e| SandboxError::JsException(e.to_string()))?;
+    register_script_bindings(
+        &mut ctx,
+        &input.active_scripts,
+        &input.available_servers,
+        Rc::clone(&calls),
+    )
+    .map_err(|e| SandboxError::JsException(e.to_string()))?;
+    register_toolweir_bindings(
+        &mut ctx,
+        Arc::clone(&input.promotion),
+        Arc::clone(&input.gate),
+        calls,
+    )
+    .map_err(|e| SandboxError::JsException(e.to_string()))?;
+
+    Ok(ctx)
+}
+
+fn extract_promise_value(
+    promise: &JsPromise,
+    ctx: &mut boa_engine::Context,
+) -> Result<Value, SandboxError> {
+    match promise.state() {
+        PromiseState::Fulfilled(v) => js_value_to_json(&v, ctx),
         PromiseState::Rejected(reason) => {
             let msg = reason
-                .to_string(&mut ctx)
+                .to_string(ctx)
                 .map(|s| s.to_std_string_escaped())
                 .unwrap_or_else(|_| "unhandled promise rejection".to_owned());
-            return Err(SandboxError::JsException(msg));
+            Err(SandboxError::JsException(msg))
         }
-        PromiseState::Pending => return Err(SandboxError::UnresolvedPromise),
-    };
-
-    let captured_logs = logs.borrow().lines.clone();
-    let captured_calls = calls.borrow().clone();
-    Ok((final_val, captured_logs, captured_calls))
+        PromiseState::Pending => Err(SandboxError::UnresolvedPromise),
+    }
 }
 
 fn js_value_to_json(val: &JsValue, ctx: &mut boa_engine::Context) -> Result<Value, SandboxError> {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tempfile::tempdir;
 use toolweir::promotion::{
-    ApprovalDecision, ApprovalGate, PromotionError, PromotionOutcome, PromotionService, Proposal,
+    ApprovalDecision, ApprovalGate, Promoter, PromotionError, PromotionOutcome, Proposal,
     ProposalKind,
 };
 use toolweir::store::{
@@ -57,7 +57,7 @@ async fn approved_proposal_commits_atomically_and_ranks_above_upstream_tools() {
         }])
         .expect("index tool");
 
-    let svc = PromotionService::new(paths.clone(), Arc::clone(&store));
+    let svc = Promoter::new(paths.clone(), Arc::clone(&store));
     let proposal = sample_proposal(
         "sync_invoices",
         ProposalKind::Both {
@@ -99,7 +99,7 @@ async fn declined_proposal_is_quarantined_and_never_auto_loaded() {
     paths.ensure_dirs().expect("dirs");
 
     let store = Arc::new(Store::open(&paths.db_file()).expect("open db"));
-    let svc = PromotionService::new(paths.clone(), Arc::clone(&store));
+    let svc = Promoter::new(paths.clone(), Arc::clone(&store));
     let proposal = sample_proposal(
         "draft_invoice_macro",
         ProposalKind::Script {
@@ -138,7 +138,6 @@ async fn declined_proposal_is_quarantined_and_never_auto_loaded() {
             .is_empty()
     );
 
-    // Operator promotes manually via review CLI.
     let staged = svc.list_staged().expect("list staged");
     assert_eq!(staged.len(), 1);
     let promoted_files = svc
@@ -160,20 +159,17 @@ async fn declined_proposal_is_quarantined_and_never_auto_loaded() {
 fn call_sequence_telemetry_emits_hint_on_repeat_or_multi_step_chain() {
     let store = Store::open_in_memory().expect("in memory store");
 
-    // First single-step run: no hint yet.
     let first = store
         .record_call_sequence(&["mcp.github.list_prs".to_owned()], true)
         .expect("record 1");
     assert!(first.is_none());
 
-    // Second identical successful run: emits hint with run_count = 2.
     let second = store
         .record_call_sequence(&["mcp.github.list_prs".to_owned()], true)
         .expect("record 2")
         .expect("expected repeat hint");
     assert_eq!(second.run_count, 2);
 
-    // Single run with 3 chained calls: emits hint immediately.
     let chain = store
         .record_call_sequence(
             &[

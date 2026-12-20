@@ -2,6 +2,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::Semaphore;
 
 use boa_engine::job::NativeAsyncJob;
 use boa_engine::object::ObjectInitializer;
@@ -14,7 +17,7 @@ use boa_engine::{
 use serde_json::Value;
 
 use crate::config::SecretScrubber;
-use crate::promotion::{ApprovalGate, PromotionService, Proposal, ProposalKind};
+use crate::promotion::{ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset};
 use crate::types::{AssetName, ServerName};
 use crate::upstream::{UpstreamCaller, UpstreamTool};
@@ -97,12 +100,18 @@ fn format_js_arg(val: &JsValue, ctx: &mut Context) -> JsResult<String> {
     Ok(val.to_string(ctx)?.to_std_string_escaped())
 }
 
+pub struct McpBindingConfig {
+    pub upstream: Arc<dyn UpstreamCaller>,
+    pub scrubber: SecretScrubber,
+    pub upstream_timeout_ms: u64,
+    pub concurrency: Arc<Semaphore>,
+    pub call_log: Rc<RefCell<Vec<String>>>,
+}
+
 pub fn register_mcp_bindings(
     ctx: &mut Context,
     tools: &[UpstreamTool],
-    upstream: Arc<dyn UpstreamCaller>,
-    scrubber: SecretScrubber,
-    call_log: Rc<RefCell<Vec<String>>>,
+    cfg: McpBindingConfig,
 ) -> JsResult<()> {
     let mut by_server: BTreeMap<ServerName, Vec<&UpstreamTool>> = BTreeMap::new();
     for tool in tools {
@@ -113,63 +122,7 @@ pub fn register_mcp_bindings(
     for (server, server_tools) in by_server {
         let mut server_init = ObjectInitializer::new(root_init.context());
         for tool in server_tools {
-            let server_clone = server.clone();
-            let tool_name = tool.name.clone();
-            let upstream_clone = Arc::clone(&upstream);
-            let scrubber_clone = scrubber.clone();
-            let call_log_clone = Rc::clone(&call_log);
-
-            // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
-            let func = unsafe {
-                NativeFunction::from_closure(move |_this, args, ctx| {
-                    let arg_val = args.get_or_undefined(0);
-                    let json_args = js_to_json_or_empty_obj(arg_val, ctx)?;
-
-                    let (promise, resolvers) = JsPromise::new_pending(ctx);
-                    let srv = server_clone.clone();
-                    let tname = tool_name.clone();
-                    let caller = Arc::clone(&upstream_clone);
-                    let scrub = scrubber_clone.clone();
-                    call_log_clone
-                        .borrow_mut()
-                        .push(format!("mcp.{srv}.{tname}"));
-
-                    ctx.enqueue_job(
-                        NativeAsyncJob::new(async move |ctx_cell| {
-                            let outcome = caller.call_tool(&srv, &tname, json_args).await;
-                            let mut ctx_ref = ctx_cell.borrow_mut();
-                            match outcome {
-                                Ok(val) => {
-                                    let scrubbed = scrub.scrub_json(&val);
-                                    let js_val = JsValue::from_json(&scrubbed, &mut ctx_ref)?;
-                                    resolvers.resolve.call(
-                                        &JsValue::undefined(),
-                                        &[js_val],
-                                        &mut ctx_ref,
-                                    )?;
-                                }
-                                Err(err) => {
-                                    let scrubbed_msg = scrub.scrub_str(&err.to_string());
-                                    let js_err = JsError::from_opaque(JsValue::from(
-                                        JsString::from(scrubbed_msg),
-                                    ))
-                                    .into_opaque(&mut ctx_ref)?;
-                                    resolvers.reject.call(
-                                        &JsValue::undefined(),
-                                        &[js_err],
-                                        &mut ctx_ref,
-                                    )?;
-                                }
-                            }
-                            Ok(JsValue::undefined())
-                        })
-                        .into(),
-                    );
-
-                    Ok(promise.into())
-                })
-            };
-
+            let func = build_mcp_tool_fn(server.clone(), tool.name.clone(), &cfg);
             server_init.function(func, JsString::from(tool.name.as_str()), 1);
         }
         let server_obj = server_init.build();
@@ -184,6 +137,98 @@ pub fn register_mcp_bindings(
     ctx.register_global_property(js_string!("mcp"), mcp_obj, Attribute::READONLY)
 }
 
+fn build_mcp_tool_fn(
+    server: ServerName,
+    tool_name: String,
+    cfg: &McpBindingConfig,
+) -> NativeFunction {
+    let upstream = Arc::clone(&cfg.upstream);
+    let scrubber = cfg.scrubber.clone();
+    let timeout_ms = cfg.upstream_timeout_ms;
+    let concurrency = Arc::clone(&cfg.concurrency);
+    let call_log = Rc::clone(&cfg.call_log);
+
+    // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
+    unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let json_args = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
+            call_log
+                .borrow_mut()
+                .push(format!("mcp.{server}.{tool_name}"));
+
+            let (promise, resolvers) = JsPromise::new_pending(ctx);
+            let srv = server.clone();
+            let tname = tool_name.clone();
+            let caller = Arc::clone(&upstream);
+            let scrub = scrubber.clone();
+            let sem = Arc::clone(&concurrency);
+
+            ctx.enqueue_job(
+                NativeAsyncJob::new(async move |ctx_cell| {
+                    let result = invoke_upstream_tool(
+                        caller, sem, timeout_ms, &srv, &tname, json_args, &scrub,
+                    )
+                    .await;
+                    let mut ctx_ref = ctx_cell.borrow_mut();
+                    settle_js_result(&resolvers, result, &mut ctx_ref)?;
+                    Ok(JsValue::undefined())
+                })
+                .into(),
+            );
+
+            Ok(promise.into())
+        })
+    }
+}
+
+async fn invoke_upstream_tool(
+    caller: Arc<dyn UpstreamCaller>,
+    semaphore: Arc<Semaphore>,
+    timeout_ms: u64,
+    server: &ServerName,
+    tool_name: &str,
+    args: Value,
+    scrubber: &SecretScrubber,
+) -> Result<Value, String> {
+    let _permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
+
+    let timeout_dur = Duration::from_millis(timeout_ms);
+    let timed = tokio::time::timeout(timeout_dur, caller.call_tool(server, tool_name, args)).await;
+    match timed {
+        Ok(Ok(val)) => Ok(scrubber.scrub_json(&val)),
+        Ok(Err(err)) => Err(scrubber.scrub_str(&err.to_string())),
+        Err(_) => Err(format!(
+            "upstream call mcp.{server}.{tool_name} timed out after {timeout_ms}ms"
+        )),
+    }
+}
+
+fn settle_js_result(
+    resolvers: &boa_engine::builtins::promise::ResolvingFunctions,
+    result: Result<Value, String>,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    match result {
+        Ok(val) => {
+            let js_val = JsValue::from_json(&val, ctx)?;
+            resolvers
+                .resolve
+                .call(&JsValue::undefined(), &[js_val], ctx)?;
+        }
+        Err(msg) => {
+            let js_err =
+                JsError::from_opaque(JsValue::from(JsString::from(msg))).into_opaque(ctx)?;
+            resolvers
+                .reject
+                .call(&JsValue::undefined(), &[js_err], ctx)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn register_script_bindings(
     ctx: &mut Context,
     active_scripts: &[ScriptAsset],
@@ -193,45 +238,7 @@ pub fn register_script_bindings(
     let mut scripts_init = ObjectInitializer::new(ctx);
 
     for script in active_scripts {
-        let name = script.manifest.name.clone();
-        let code = script.code.clone();
-        let missing: Vec<String> = script
-            .manifest
-            .requires_mcp
-            .iter()
-            .filter(|s| !available_servers.contains(*s))
-            .map(|s| s.to_string())
-            .collect();
-        let call_log_clone = Rc::clone(&call_log);
-
-        // SAFETY: captured Rust Strings and Rc<RefCell<Vec<String>>> hold no Boa GC-traceable values.
-        let func = unsafe {
-            NativeFunction::from_closure(move |_this, args, ctx| {
-                if !missing.is_empty() {
-                    return Err(JsNativeError::error()
-                        .with_message(format!(
-                            "scripts.{name} requires unavailable MCP server(s): {}",
-                            missing.join(", ")
-                        ))
-                        .into());
-                }
-
-                call_log_clone.borrow_mut().push(format!("scripts.{name}"));
-
-                let arg_json = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
-                let arg_literal = serde_json::to_string(&arg_json).map_err(|e| {
-                    JsNativeError::error().with_message(format!("serialize script args: {e}"))
-                })?;
-
-                // Execute script inside an async IIFE receiving `args`; supports both
-                // `async function run(args) { ... }` and direct body returning a value.
-                let wrapped = format!(
-                    "(async (args) => {{\n{code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})({arg_literal})"
-                );
-                ctx.eval(Source::from_bytes(wrapped.as_bytes()))
-            })
-        };
-
+        let func = build_script_fn(script, available_servers, Rc::clone(&call_log));
         scripts_init.function(func, JsString::from(script.manifest.name.as_str()), 1);
     }
 
@@ -239,17 +246,60 @@ pub fn register_script_bindings(
     ctx.register_global_property(js_string!("scripts"), scripts_obj, Attribute::READONLY)
 }
 
+fn build_script_fn(
+    script: &ScriptAsset,
+    available_servers: &BTreeSet<ServerName>,
+    call_log: Rc<RefCell<Vec<String>>>,
+) -> NativeFunction {
+    let name = script.manifest.name.clone();
+    let code = script.code.clone();
+    let missing: Vec<String> = script
+        .manifest
+        .requires_mcp
+        .iter()
+        .filter(|s| !available_servers.contains(*s))
+        .map(ToString::to_string)
+        .collect();
+
+    // SAFETY: captured Rust Strings and Rc<RefCell<Vec<String>>> hold no Boa GC-traceable values.
+    unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            if !missing.is_empty() {
+                return Err(JsNativeError::error()
+                    .with_message(format!(
+                        "scripts.{name} requires unavailable MCP server(s): {}",
+                        missing.join(", ")
+                    ))
+                    .into());
+            }
+
+            call_log.borrow_mut().push(format!("scripts.{name}"));
+
+            let arg_json = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
+            let arg_literal = serde_json::to_string(&arg_json).map_err(|e| {
+                JsNativeError::error().with_message(format!("serialize script args: {e}"))
+            })?;
+
+            // Execute script inside an async IIFE receiving `args`; supports both
+            // `async function run(args) { ... }` and direct body returning a value.
+            let wrapped = format!(
+                "(async (args) => {{\n{code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})({arg_literal})"
+            );
+            ctx.eval(Source::from_bytes(wrapped.as_bytes()))
+        })
+    }
+}
+
 pub fn register_toolweir_bindings(
     ctx: &mut Context,
-    promotion: Arc<PromotionService>,
+    promotion: Arc<Promoter>,
     gate: Arc<dyn ApprovalGate>,
     call_log: Rc<RefCell<Vec<String>>>,
 ) -> JsResult<()> {
     // SAFETY: captured Rust Arcs and Rc hold no Boa GC-traceable values.
     let propose_fn = unsafe {
         NativeFunction::from_closure(move |_this, args, ctx| {
-            let spec_val = args.get_or_undefined(0);
-            let spec_json = js_to_json_or_empty_obj(spec_val, ctx)?;
+            let spec_json = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
             let proposal = parse_proposal_json(&spec_json).map_err(|msg| {
                 JsNativeError::typ()
                     .with_message(format!("invalid toolweir.propose payload: {msg}"))
@@ -265,30 +315,13 @@ pub fn register_toolweir_bindings(
 
             ctx.enqueue_job(
                 NativeAsyncJob::new(async move |ctx_cell| {
-                    let outcome = promo.submit(proposal, approval_gate.as_ref()).await;
+                    let result = promo
+                        .submit(proposal, approval_gate.as_ref())
+                        .await
+                        .map(|res| serde_json::to_value(&res).unwrap_or(Value::Null))
+                        .map_err(|err| err.to_string());
                     let mut ctx_ref = ctx_cell.borrow_mut();
-                    match outcome {
-                        Ok(res) => {
-                            let json = serde_json::to_value(&res).unwrap_or(Value::Null);
-                            let js_val = JsValue::from_json(&json, &mut ctx_ref)?;
-                            resolvers.resolve.call(
-                                &JsValue::undefined(),
-                                &[js_val],
-                                &mut ctx_ref,
-                            )?;
-                        }
-                        Err(err) => {
-                            let js_err = JsError::from_opaque(JsValue::from(JsString::from(
-                                err.to_string(),
-                            )))
-                            .into_opaque(&mut ctx_ref)?;
-                            resolvers.reject.call(
-                                &JsValue::undefined(),
-                                &[js_err],
-                                &mut ctx_ref,
-                            )?;
-                        }
-                    }
+                    settle_js_result(&resolvers, result, &mut ctx_ref)?;
                     Ok(JsValue::undefined())
                 })
                 .into(),
@@ -317,80 +350,12 @@ fn parse_proposal_json(spec: &Value) -> Result<Proposal, String> {
         .as_object()
         .ok_or_else(|| "expected an object argument".to_owned())?;
 
-    let name_raw = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing string field 'name'".to_owned())?;
+    let name_raw = required_str(obj, "name")?;
     let name = AssetName::parse(name_raw).map_err(|e| e.to_string())?;
-
-    let description = obj
-        .get("description")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing string field 'description'".to_owned())?
-        .to_owned();
-
-    let kind_str = obj
-        .get("kind")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing string field 'kind' (script | skill | both)".to_owned())?;
-
-    let kind = match kind_str {
-        "script" => {
-            let code = obj
-                .get("code")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "kind 'script' requires string field 'code'".to_owned())?
-                .to_owned();
-            ProposalKind::Script { code }
-        }
-        "skill" => {
-            let instructions = obj
-                .get("instructions")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "kind 'skill' requires string field 'instructions'".to_owned())?
-                .to_owned();
-            ProposalKind::Skill { instructions }
-        }
-        "both" => {
-            let code = obj
-                .get("code")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "kind 'both' requires string field 'code'".to_owned())?
-                .to_owned();
-            let instructions = obj
-                .get("instructions")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "kind 'both' requires string field 'instructions'".to_owned())?
-                .to_owned();
-            ProposalKind::Both { code, instructions }
-        }
-        other => {
-            return Err(format!(
-                "invalid kind {other:?}; expected 'script', 'skill', or 'both'"
-            ));
-        }
-    };
-
-    let inputs: BTreeMap<String, InputParamSpec> = match obj.get("inputs") {
-        Some(v) => serde_json::from_value(v.clone())
-            .map_err(|e| format!("invalid 'inputs' schema: {e}"))?,
-        None => BTreeMap::new(),
-    };
-
-    let requires_mcp: Vec<ServerName> = match obj.get("requires_mcp") {
-        Some(Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| "requires_mcp entries must be strings".to_owned())?;
-                out.push(ServerName::parse(s).map_err(|e| e.to_string())?);
-            }
-            out
-        }
-        None => Vec::new(),
-        Some(_) => return Err("requires_mcp must be an array of server names".to_owned()),
-    };
+    let description = required_str(obj, "description")?.to_owned();
+    let kind = parse_proposal_kind(obj)?;
+    let inputs = parse_proposal_inputs(obj)?;
+    let requires_mcp = parse_requires_mcp(obj)?;
 
     Ok(Proposal {
         name,
@@ -399,4 +364,73 @@ fn parse_proposal_json(spec: &Value) -> Result<Proposal, String> {
         requires_mcp,
         kind,
     })
+}
+
+fn required_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<&'a str, String> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing string field '{field}'"))
+}
+
+fn parse_proposal_kind(obj: &serde_json::Map<String, Value>) -> Result<ProposalKind, String> {
+    let kind_str = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string field 'kind' (script | skill | both)".to_owned())?;
+
+    match kind_str {
+        "script" => Ok(ProposalKind::Script {
+            code: required_str(obj, "code")
+                .map_err(|_| "kind 'script' requires string field 'code'".to_owned())?
+                .to_owned(),
+        }),
+        "skill" => Ok(ProposalKind::Skill {
+            instructions: required_str(obj, "instructions")
+                .map_err(|_| "kind 'skill' requires string field 'instructions'".to_owned())?
+                .to_owned(),
+        }),
+        "both" => Ok(ProposalKind::Both {
+            code: required_str(obj, "code")
+                .map_err(|_| "kind 'both' requires string field 'code'".to_owned())?
+                .to_owned(),
+            instructions: required_str(obj, "instructions")
+                .map_err(|_| "kind 'both' requires string field 'instructions'".to_owned())?
+                .to_owned(),
+        }),
+        other => Err(format!(
+            "invalid kind {other:?}; expected 'script', 'skill', or 'both'"
+        )),
+    }
+}
+
+fn parse_proposal_inputs(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<BTreeMap<String, InputParamSpec>, String> {
+    match obj.get("inputs") {
+        Some(v) => {
+            serde_json::from_value(v.clone()).map_err(|e| format!("invalid 'inputs' schema: {e}"))
+        }
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn parse_requires_mcp(obj: &serde_json::Map<String, Value>) -> Result<Vec<ServerName>, String> {
+    let Some(raw) = obj.get("requires_mcp") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err("requires_mcp must be an array of server names".to_owned());
+    };
+    items
+        .iter()
+        .map(|item| {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "requires_mcp entries must be strings".to_owned())?;
+            ServerName::parse(s).map_err(|e| e.to_string())
+        })
+        .collect()
 }

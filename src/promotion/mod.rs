@@ -96,12 +96,12 @@ pub enum PromotionOutcome {
 }
 
 /// Validates proposals, enforces the human approval gate, writes atomically, and updates FTS5.
-pub struct PromotionService {
+pub struct Promoter {
     paths: AppPaths,
     store: Arc<Store>,
 }
 
-impl PromotionService {
+impl Promoter {
     pub fn new(paths: AppPaths, store: Arc<Store>) -> Self {
         Self { paths, store }
     }

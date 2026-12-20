@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::config::load_resolved_config;
 use crate::doctor::run_doctor;
-use crate::promotion::PromotionService;
+use crate::promotion::Promoter;
 use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
@@ -193,7 +193,7 @@ fn cmd_review(
     discard: bool,
 ) -> anyhow::Result<()> {
     let store = Arc::new(Store::open(&paths.db_file())?);
-    let svc = PromotionService::new(paths.clone(), store);
+    let svc = Promoter::new(paths.clone(), store);
 
     if let Some(raw_name) = name {
         let asset_name = AssetName::parse(raw_name)?;
@@ -238,7 +238,7 @@ fn cmd_list(paths: &AppPaths) -> anyhow::Result<()> {
     let scripts = load_active_scripts(paths)?;
     let skills = load_active_skills(paths)?;
     let store = Arc::new(Store::open(&paths.db_file())?);
-    let svc = PromotionService::new(paths.clone(), store);
+    let svc = Promoter::new(paths.clone(), store);
     let staged = svc.list_staged()?;
 
     println!("Scripts ({}):", scripts.len());

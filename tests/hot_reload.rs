@@ -54,7 +54,6 @@ async fn watcher_reloads_scripts_skills_and_config_and_ignores_staging() {
 
     let _guard = start_watcher(paths.clone(), server.clone()).expect("start watcher");
 
-    // 1. Add a new skill file -> FTS5 picks it up live.
     fs::write(
         paths.skills_dir().join("deploy_playbook.md"),
         "---\nname: deploy_playbook\ndescription: \"Zero-downtime deploy checklist\"\n---\n\nRun migrations first.\n",
@@ -70,7 +69,6 @@ async fn watcher_reloads_scripts_skills_and_config_and_ignores_staging() {
     .await;
     assert!(found_skill, "watcher should index new skill into FTS5");
 
-    // 2. Write to staging/ -> must never appear in FTS5.
     fs::write(
         paths.staging_dir().join("unapproved_draft.json"),
         r#"{"proposal":{"name":"unapproved_draft"}}"#,
@@ -84,7 +82,6 @@ async fn watcher_reloads_scripts_skills_and_config_and_ignores_staging() {
             .is_empty()
     );
 
-    // 3. Edit config.toml -> SandboxLimits update live.
     fs::write(
         paths.config_file(),
         "[sandbox]\nmax_loop_iterations = 777\ntimeout_ms = 4321\n",
@@ -101,7 +98,6 @@ async fn watcher_reloads_scripts_skills_and_config_and_ignores_staging() {
         "watcher should reload updated SandboxLimits"
     );
 
-    // 4. Write invalid config.toml -> previous valid limits are preserved.
     fs::write(paths.config_file(), "this is not valid [ toml ===\n").expect("write bad config");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let preserved = server.current_limits();
