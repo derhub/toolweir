@@ -693,15 +693,26 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-pub fn register_toolweir_bindings(
-    ctx: &mut Context,
-    promotion: Arc<Promoter>,
-    store: Arc<Store>,
-    upstream: Arc<dyn UpstreamCaller>,
-    scrubber: SecretScrubber,
-    gate: Arc<dyn ApprovalGate>,
-    call_log: Rc<RefCell<Vec<String>>>,
-) -> JsResult<()> {
+pub struct ToolweirBindingConfig {
+    pub promotion: Arc<Promoter>,
+    pub store: Arc<Store>,
+    pub upstream: Arc<dyn UpstreamCaller>,
+    pub tools: Arc<Vec<UpstreamTool>>,
+    pub scrubber: SecretScrubber,
+    pub gate: Arc<dyn ApprovalGate>,
+    pub call_log: Rc<RefCell<Vec<String>>>,
+}
+
+pub fn register_toolweir_bindings(ctx: &mut Context, cfg: ToolweirBindingConfig) -> JsResult<()> {
+    let ToolweirBindingConfig {
+        promotion,
+        store,
+        upstream,
+        tools,
+        scrubber,
+        gate,
+        call_log,
+    } = cfg;
     // SAFETY: captured Rust Arcs and Rc hold no Boa GC-traceable values.
     let propose_fn = unsafe {
         NativeFunction::from_closure(move |_this, args, ctx| {
@@ -811,11 +822,50 @@ pub fn register_toolweir_bindings(
         Ok(promise.into())
     });
 
+    let describe_store = Arc::clone(&store);
+    // SAFETY: captured Rust Arcs hold no Boa GC-traceable values.
+    let describe_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let full = args
+                .get_or_undefined(0)
+                .to_string(ctx)?
+                .to_std_string_escaped();
+            let Some((srv, tool_name)) = full.split_once('.') else {
+                return Err(JsNativeError::typ()
+                    .with_message("toolweir.describe expects '<server>.<tool>'")
+                    .into());
+            };
+            if let Some(found) = tools
+                .iter()
+                .find(|t| t.server.as_str() == srv && t.name == tool_name)
+            {
+                let json = serde_json::json!({
+                    "server": found.server.as_str(),
+                    "name": found.name,
+                    "description": found.description,
+                    "input_schema": found.input_schema,
+                });
+                return JsValue::from_json(&json, ctx);
+            }
+            match describe_store.describe_tool(srv, tool_name) {
+                Ok(Some(rec)) => {
+                    let json = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                    JsValue::from_json(&json, ctx)
+                }
+                Ok(None) => Ok(JsValue::null()),
+                Err(e) => Err(JsNativeError::error()
+                    .with_message(format!("describe failed: {e}"))
+                    .into()),
+            }
+        })
+    };
+
     let kv_obj = build_kv_object(ctx, store, scrubber);
 
     let toolweir_obj = ObjectInitializer::new(ctx)
         .function(propose_fn, js_string!("propose"), 1)
         .function(search_fn, js_string!("search"), 2)
+        .function(describe_fn, js_string!("describe"), 1)
         .function(status_fn, js_string!("status"), 0)
         .function(sleep_fn, js_string!("sleep"), 1)
         .property(js_string!("kv"), kv_obj, Attribute::READONLY)

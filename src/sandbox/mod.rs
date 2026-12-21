@@ -24,8 +24,8 @@ use crate::store::{PatternHint, Store, load_active_scripts};
 use crate::types::{AppPaths, ServerName};
 use crate::upstream::{CircuitBreaker, UpstreamCaller, UpstreamTool};
 use bridge::{
-    LogBuffer, McpBindingConfig, register_console, register_mcp_bindings, register_script_bindings,
-    register_toolweir_bindings,
+    LogBuffer, McpBindingConfig, ToolweirBindingConfig, register_console, register_mcp_bindings,
+    register_script_bindings, register_toolweir_bindings,
 };
 use executor::TokioJobExecutor;
 
@@ -340,12 +340,15 @@ fn build_sandbox_context(
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
     register_toolweir_bindings(
         &mut ctx,
-        Arc::clone(&input.promotion),
-        Arc::clone(&input.store),
-        Arc::clone(&input.upstream),
-        input.scrubber.clone(),
-        Arc::clone(&input.gate),
-        calls,
+        ToolweirBindingConfig {
+            promotion: Arc::clone(&input.promotion),
+            store: Arc::clone(&input.store),
+            upstream: Arc::clone(&input.upstream),
+            tools: Arc::new(input.tools.clone()),
+            scrubber: input.scrubber.clone(),
+            gate: Arc::clone(&input.gate),
+            call_log: calls,
+        },
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
     bridge::register_web_helpers(&mut ctx).map_err(|e| SandboxError::JsException(e.to_string()))?;

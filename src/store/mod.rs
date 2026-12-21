@@ -13,8 +13,8 @@ pub use assets::{
     load_active_scripts, load_active_skills, parse_skill_markdown, render_skill_markdown,
 };
 pub use index::{
-    CachedToolRecord, ExecutionRecord, IndexKind, PatternHint, SearchHit, SequenceStat,
-    TelemetryStats, ToolCallStat, ToolIndexEntry,
+    CachedToolRecord, ContextSavingsSummary, ExecutionRecord, IndexKind, PatternHint, SearchHit,
+    SequenceStat, TelemetryStats, ToolCallStat, ToolIndexEntry,
 };
 pub use versions::{
     AssetKind, RollbackResult, detect_versioned_kind, diff_asset, list_versions, rollback_asset,
@@ -102,6 +102,13 @@ impl Store {
                  value_json TEXT NOT NULL,
                  expires_at INTEGER,
                  updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS context_savings (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 event_type TEXT NOT NULL,
+                 raw_bytes INTEGER NOT NULL,
+                 returned_bytes INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL
              );",
         )?;
         Ok(Self {

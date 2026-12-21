@@ -669,6 +669,14 @@ fn cmd_stats(paths: &AppPaths, json_mode: bool, limit: usize) -> anyhow::Result<
         "Runs: {} total ({} succeeded, {} failed)",
         telemetry.total_runs, telemetry.succeeded_runs, telemetry.failed_runs
     );
+    if telemetry.context_savings.events > 0 {
+        println!(
+            "Context saved: ~{} tokens ({:.1}% across {} search call(s))",
+            telemetry.context_savings.estimated_tokens_saved,
+            telemetry.context_savings.savings_percent,
+            telemetry.context_savings.events
+        );
+    }
 
     println!("\nTop calls:");
     if telemetry.top_calls.is_empty() {

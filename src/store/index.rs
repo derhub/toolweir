@@ -117,21 +117,25 @@ impl Store {
 
     /// Searches scripts, skills, and upstream tools via FTS5 with priority boosts:
     /// script (3.0x) > skill (2.0x) > tool (1.0x).
+    /// Supports optional `server:<name>` and `kind:script|skill|tool` filter tokens.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StoreError> {
         let limit = limit.clamp(1, 50) as i64;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let (server_filter, kind_filter, text_query) = parse_search_filters(query);
+        let fts_query = sanitize_fts_query(&text_query);
 
-        let fts_query = sanitize_fts_query(query);
         if fts_query.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT kind, name, server, summary, body,
                         CASE kind WHEN 'script' THEN 3.0 WHEN 'skill' THEN 2.0 ELSE 1.0 END AS boost
                  FROM search_index
+                 WHERE (?1 IS NULL OR server = ?1)
+                   AND (?2 IS NULL OR kind = ?2)
                  ORDER BY boost DESC, name ASC
-                 LIMIT ?1",
+                 LIMIT ?3",
             )?;
             let rows = stmt
-                .query_map(params![limit], row_to_hit)?
+                .query_map(params![server_filter, kind_filter, limit], row_to_hit)?
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(rows);
         }
@@ -144,11 +148,16 @@ impl Store {
                     (CASE kind WHEN 'script' THEN 3.0 WHEN 'skill' THEN 2.0 ELSE 1.0 END) AS score
              FROM search_index
              WHERE search_index MATCH ?1
+               AND (?2 IS NULL OR server = ?2)
+               AND (?3 IS NULL OR kind = ?3)
              ORDER BY score DESC, name ASC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
         let rows = stmt
-            .query_map(params![fts_query, limit], row_to_hit)?
+            .query_map(
+                params![fts_query, server_filter, kind_filter, limit],
+                row_to_hit,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -281,12 +290,15 @@ impl Store {
         });
         top_sequences.truncate(cap);
 
+        let context_savings = query_context_savings(&conn)?;
+
         Ok(TelemetryStats {
             total_runs,
             succeeded_runs,
             failed_runs,
             top_calls,
             top_sequences,
+            context_savings,
         })
     }
 
@@ -486,6 +498,97 @@ impl Store {
         }
         Ok(out)
     }
+
+    pub fn describe_tool(
+        &self,
+        server: &str,
+        name: &str,
+    ) -> Result<Option<CachedToolRecord>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT description, input_schema_json FROM cached_tools WHERE server = ?1 AND name = ?2",
+                params![server, name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((description, schema_json)) = row else {
+            return Ok(None);
+        };
+        let input_schema = serde_json::from_str(&schema_json).unwrap_or(serde_json::Value::Null);
+        Ok(Some(CachedToolRecord {
+            server: server.to_owned(),
+            name: name.to_owned(),
+            description,
+            input_schema,
+        }))
+    }
+
+    pub fn record_context_saving(
+        &self,
+        event_type: &str,
+        raw_bytes: usize,
+        returned_bytes: usize,
+    ) -> Result<(), StoreError> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO context_savings (event_type, raw_bytes, returned_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![event_type, raw_bytes as i64, returned_bytes as i64, now],
+        )?;
+        Ok(())
+    }
+}
+
+fn parse_search_filters(query: &str) -> (Option<String>, Option<String>, String) {
+    let mut server_filter = None;
+    let mut kind_filter = None;
+    let mut remaining = Vec::new();
+
+    for token in query.split_whitespace() {
+        if let Some(srv) = token.strip_prefix("server:")
+            && !srv.is_empty()
+        {
+            server_filter = Some(srv.to_ascii_lowercase());
+            continue;
+        }
+        if let Some(kind) = token.strip_prefix("kind:")
+            && matches!(kind, "script" | "skill" | "tool")
+        {
+            kind_filter = Some(kind.to_owned());
+            continue;
+        }
+        remaining.push(token);
+    }
+
+    (server_filter, kind_filter, remaining.join(" "))
+}
+
+fn query_context_savings(conn: &rusqlite::Connection) -> Result<ContextSavingsSummary, StoreError> {
+    let (events, raw_bytes, returned_bytes): (i64, i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(raw_bytes), 0), COALESCE(SUM(returned_bytes), 0)
+         FROM context_savings",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let events = events.max(0) as u64;
+    let raw = raw_bytes.max(0) as u64;
+    let returned = returned_bytes.max(0) as u64;
+    let saved_bytes = raw.saturating_sub(returned);
+    let estimated_tokens_saved = saved_bytes / 4;
+    let savings_percent = if raw > 0 {
+        ((saved_bytes as f64 / raw as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    Ok(ContextSavingsSummary {
+        events,
+        raw_bytes: raw,
+        returned_bytes: returned,
+        estimated_tokens_saved,
+        savings_percent,
+    })
 }
 
 fn now_unix_secs() -> i64 {
@@ -527,13 +630,23 @@ pub struct SequenceStat {
     pub promotion_candidate: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextSavingsSummary {
+    pub events: u64,
+    pub raw_bytes: u64,
+    pub returned_bytes: u64,
+    pub estimated_tokens_saved: u64,
+    pub savings_percent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryStats {
     pub total_runs: u64,
     pub succeeded_runs: u64,
     pub failed_runs: u64,
     pub top_calls: Vec<ToolCallStat>,
     pub top_sequences: Vec<SequenceStat>,
+    pub context_savings: ContextSavingsSummary,
 }
 
 fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {

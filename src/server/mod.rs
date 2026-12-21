@@ -623,6 +623,16 @@ impl ToolweirServer {
             .search(&args.query, args.limit)
             .map_err(|e| McpError::internal_error(format!("search failed: {e}"), None))?;
         let payload = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
+        if let Ok(snap) = self.snapshot.read() {
+            let raw_bytes = serde_json::to_vec(&snap.tools)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            if raw_bytes > 0 {
+                let _ = self
+                    .store
+                    .record_context_saving("search", raw_bytes, payload.len());
+            }
+        }
         Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
     }
 
