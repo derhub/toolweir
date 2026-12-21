@@ -45,6 +45,8 @@ pub enum AuthError {
     StateMismatch,
     #[error("OAuth token endpoint request failed: {0}")]
     TokenEndpoint(String),
+    #[error("OAuth metadata discovery failed: {0}")]
+    Discovery(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct StoredOAuthToken {
     pub expires_at_unix: Option<u64>,
     #[serde(default = "default_token_type")]
     pub token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_oauth: Option<OAuthConfig>,
 }
 
 fn default_token_type() -> String {
@@ -200,11 +204,11 @@ pub fn collect_stored_token_secrets(paths: &AppPaths) -> Vec<String> {
 }
 
 /// Loads a valid OAuth access token for `server`, refreshing and persisting it automatically
-/// if expired and a `refresh_token` is present.
+/// if expired and a `refresh_token` is present (using either configured or discovered OAuth metadata).
 pub async fn load_valid_access_token(
     paths: &AppPaths,
     server: &ServerName,
-    oauth_cfg: &OAuthConfig,
+    oauth_cfg: Option<&OAuthConfig>,
 ) -> Result<Option<String>, AuthError> {
     let Some(token) = load_token(paths, server)? else {
         return Ok(None);
@@ -215,12 +219,146 @@ pub async fn load_valid_access_token(
     let Some(refresh_tok) = token.refresh_token.as_deref() else {
         return Ok(None);
     };
-    let mut refreshed = refresh_access_token(oauth_cfg, refresh_tok).await?;
+    let effective_cfg = oauth_cfg.or(token.discovered_oauth.as_ref());
+    let Some(cfg) = effective_cfg else {
+        return Ok(None);
+    };
+    let mut refreshed = refresh_access_token(cfg, refresh_tok).await?;
     if refreshed.refresh_token.is_none() {
         refreshed.refresh_token = token.refresh_token;
     }
+    if refreshed.discovered_oauth.is_none() {
+        refreshed.discovered_oauth = token.discovered_oauth;
+    }
     save_token(paths, server, &refreshed)?;
     Ok(Some(refreshed.access_token))
+}
+
+#[derive(Debug, Deserialize)]
+struct ProtectedResourceMetadata {
+    #[serde(default)]
+    authorization_servers: Vec<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthServerMetadata {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    registration_endpoint: Option<String>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DynamicRegistrationResponse {
+    client_id: String,
+}
+
+/// Discovers OAuth 2.1 endpoints for an HTTP MCP server via RFC 9728 protected-resource
+/// metadata, RFC 8414 authorization-server metadata, and RFC 7591 dynamic client registration.
+pub async fn discover_oauth_config(
+    mcp_url: &str,
+    redirect_uri: &str,
+) -> Result<OAuthConfig, AuthError> {
+    let origin = url_origin(mcp_url)?;
+    let client = reqwest::Client::new();
+
+    let prm_url = format!("{origin}/.well-known/oauth-protected-resource");
+    let mut auth_server_base = origin.clone();
+    let mut discovered_scopes = Vec::new();
+
+    if let Ok(resp) = client.get(&prm_url).send().await
+        && resp.status().is_success()
+        && let Ok(prm) = resp.json::<ProtectedResourceMetadata>().await
+    {
+        if let Some(first) = prm.authorization_servers.into_iter().next() {
+            auth_server_base = first.trim_end_matches('/').to_owned();
+        }
+        discovered_scopes = prm.scopes_supported;
+    }
+
+    let asm_url = format!("{auth_server_base}/.well-known/oauth-authorization-server");
+    let asm_resp = client
+        .get(&asm_url)
+        .send()
+        .await
+        .map_err(|e| AuthError::Discovery(format!("GET {asm_url}: {e}")))?;
+    if !asm_resp.status().is_success() {
+        return Err(AuthError::Discovery(format!(
+            "GET {asm_url} returned HTTP {}",
+            asm_resp.status()
+        )));
+    }
+    let asm: AuthServerMetadata = asm_resp
+        .json()
+        .await
+        .map_err(|e| AuthError::Discovery(format!("invalid metadata JSON from {asm_url}: {e}")))?;
+
+    let client_id = if let Some(reg_url) = &asm.registration_endpoint {
+        register_dynamic_client(&client, reg_url, redirect_uri).await?
+    } else {
+        "toolweir".to_owned()
+    };
+
+    let scopes = if !discovered_scopes.is_empty() {
+        discovered_scopes
+    } else {
+        asm.scopes_supported
+    };
+
+    Ok(OAuthConfig {
+        authorization_url: asm.authorization_endpoint,
+        token_url: asm.token_endpoint,
+        client_id,
+        scopes,
+        redirect_port: None,
+    })
+}
+
+async fn register_dynamic_client(
+    client: &reqwest::Client,
+    registration_url: &str,
+    redirect_uri: &str,
+) -> Result<String, AuthError> {
+    let payload = serde_json::json!({
+        "client_name": "toolweir",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none"
+    });
+    let resp = client
+        .post(registration_url)
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await
+        .map_err(|e| AuthError::Discovery(format!("POST {registration_url}: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AuthError::Discovery(format!(
+            "dynamic client registration at {registration_url} failed with HTTP {}",
+            resp.status()
+        )));
+    }
+    let parsed: DynamicRegistrationResponse = resp
+        .json()
+        .await
+        .map_err(|e| AuthError::Discovery(format!("invalid registration JSON: {e}")))?;
+    Ok(parsed.client_id)
+}
+
+fn url_origin(url: &str) -> Result<String, AuthError> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(AuthError::Discovery(format!("invalid URL {url:?}")));
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.is_empty() {
+        return Err(AuthError::Discovery(format!("missing host in URL {url:?}")));
+    }
+    Ok(format!("{scheme}://{authority}"))
 }
 
 pub async fn exchange_authorization_code(
@@ -299,17 +437,20 @@ async fn post_token_endpoint(
         refresh_token: parsed.refresh_token,
         expires_at_unix,
         token_type: parsed.token_type.unwrap_or_else(default_token_type),
+        discovered_oauth: None,
     })
 }
 
 /// Runs an interactive OAuth 2.1 PKCE login using a local loopback callback server.
+/// When `explicit_cfg` is `None`, auto-discovers OAuth metadata from `mcp_url`.
 pub async fn run_pkce_login(
     paths: &AppPaths,
     server: &ServerName,
-    cfg: &OAuthConfig,
+    explicit_cfg: Option<&OAuthConfig>,
+    mcp_url: Option<&str>,
     open_browser: bool,
 ) -> Result<StoredOAuthToken, AuthError> {
-    let port = cfg.redirect_port.unwrap_or(0);
+    let port = explicit_cfg.and_then(|c| c.redirect_port).unwrap_or(0);
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
         .await
         .map_err(|e| AuthError::CallbackListener(e.to_string()))?;
@@ -319,9 +460,17 @@ pub async fn run_pkce_login(
         .port();
     let redirect_uri = format!("http://127.0.0.1:{actual_port}/callback");
 
+    let (cfg, was_discovered) = match explicit_cfg {
+        Some(c) => (c.clone(), false),
+        None => {
+            let url = mcp_url.ok_or_else(|| AuthError::OAuthNotConfigured(server.clone()))?;
+            (discover_oauth_config(url, &redirect_uri).await?, true)
+        }
+    };
+
     let pkce = generate_pkce_pair();
     let expected_state = base64url_encode(&random_bytes(16));
-    let auth_url = build_authorization_url(cfg, &redirect_uri, &pkce.challenge, &expected_state);
+    let auth_url = build_authorization_url(&cfg, &redirect_uri, &pkce.challenge, &expected_state);
 
     eprintln!("Open this URL to authorize '{server}':\n{auth_url}");
     if open_browser {
@@ -333,7 +482,10 @@ pub async fn run_pkce_login(
         return Err(AuthError::StateMismatch);
     }
 
-    let token = exchange_authorization_code(cfg, &code, &redirect_uri, &pkce.verifier).await?;
+    let mut token = exchange_authorization_code(&cfg, &code, &redirect_uri, &pkce.verifier).await?;
+    if was_discovered {
+        token.discovered_oauth = Some(cfg);
+    }
     save_token(paths, server, &token)?;
     Ok(token)
 }

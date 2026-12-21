@@ -172,6 +172,7 @@ fn stored_oauth_tokens_are_registered_in_secret_scrubber() {
             refresh_token: Some("oauth_refresh_secret_54321".to_owned()),
             expires_at_unix: None,
             token_type: "Bearer".to_owned(),
+            discovered_oauth: None,
         },
     )
     .expect("save token");

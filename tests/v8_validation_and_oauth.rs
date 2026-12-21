@@ -286,10 +286,11 @@ async fn oauth_pkce_exchange_auto_refresh_and_auth_status_cli() {
         refresh_token: initial.refresh_token.clone(),
         expires_at_unix: Some(1),
         token_type: "Bearer".to_owned(),
+        discovered_oauth: None,
     };
     save_token(&paths, &srv, &expired).expect("save expired");
 
-    let refreshed_token = load_valid_access_token(&paths, &srv, &oauth_cfg)
+    let refreshed_token = load_valid_access_token(&paths, &srv, Some(&oauth_cfg))
         .await
         .expect("refresh")
         .expect("token present");

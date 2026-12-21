@@ -18,9 +18,9 @@ use serde_json::Value;
 
 use crate::config::{CircuitBreakerConfig, RetryPolicy, SecretScrubber, ToolFilter};
 use crate::promotion::{ApprovalDecision, ApprovalGate, Promoter, Proposal, ProposalKind};
-use crate::store::{InputParamSpec, ScriptAsset};
+use crate::store::{InputParamSpec, ScriptAsset, Store};
 use crate::types::{AssetName, ServerName};
-use crate::upstream::{CircuitBreaker, UpstreamCaller, UpstreamError, UpstreamTool};
+use crate::upstream::{CircuitBreaker, ServerStatus, UpstreamCaller, UpstreamError, UpstreamTool};
 
 /// Bounded in-memory log buffer for `console.log`/`warn`/`error`.
 pub struct LogBuffer {
@@ -130,6 +130,11 @@ pub fn register_mcp_bindings(
             let func = build_mcp_tool_fn(server.clone(), tool.name.clone(), &cfg);
             server_init.function(func, JsString::from(tool.name.as_str()), 1);
         }
+        let resources_obj = build_resources_object(server_init.context(), &server, &cfg);
+        server_init.property(js_string!("$resources"), resources_obj, Attribute::READONLY);
+        let prompts_obj = build_prompts_object(server_init.context(), &server, &cfg);
+        server_init.property(js_string!("$prompts"), prompts_obj, Attribute::READONLY);
+
         let server_obj = server_init.build();
         root_init.property(
             JsString::from(server.as_str()),
@@ -140,6 +145,210 @@ pub fn register_mcp_bindings(
 
     let mcp_obj = root_init.build();
     ctx.register_global_property(js_string!("mcp"), mcp_obj, Attribute::READONLY)
+}
+
+fn build_resources_object(
+    ctx: &mut Context,
+    server: &ServerName,
+    cfg: &McpBindingConfig,
+) -> boa_engine::JsObject {
+    let list_fn = {
+        let srv = server.clone();
+        let caller = Arc::clone(&cfg.upstream);
+        let scrubber = cfg.scrubber.clone();
+        let timeout_ms = cfg.upstream_timeout_ms;
+        let sem = Arc::clone(&cfg.concurrency);
+        let call_log = Rc::clone(&cfg.call_log);
+        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
+        unsafe {
+            NativeFunction::from_closure(move |_this, _args, ctx| {
+                call_log
+                    .borrow_mut()
+                    .push(format!("mcp.{srv}.$resources.list"));
+                let (promise, resolvers) = JsPromise::new_pending(ctx);
+                let srv = srv.clone();
+                let caller = Arc::clone(&caller);
+                let scrub = scrubber.clone();
+                let sem = Arc::clone(&sem);
+                ctx.enqueue_job(
+                    NativeAsyncJob::new(async move |ctx_cell| {
+                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
+                            caller.list_resources(&srv).await
+                        })
+                        .await;
+                        let mut ctx_ref = ctx_cell.borrow_mut();
+                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
+                        Ok(JsValue::undefined())
+                    })
+                    .into(),
+                );
+                Ok(promise.into())
+            })
+        }
+    };
+
+    let read_fn = {
+        let srv = server.clone();
+        let caller = Arc::clone(&cfg.upstream);
+        let scrubber = cfg.scrubber.clone();
+        let timeout_ms = cfg.upstream_timeout_ms;
+        let sem = Arc::clone(&cfg.concurrency);
+        let call_log = Rc::clone(&cfg.call_log);
+        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
+        unsafe {
+            NativeFunction::from_closure(move |_this, args, ctx| {
+                let uri = args
+                    .get_or_undefined(0)
+                    .to_string(ctx)?
+                    .to_std_string_escaped();
+                if uri.trim().is_empty() {
+                    return Err(JsNativeError::typ()
+                        .with_message("mcp.<server>.$resources.read(uri) requires a non-empty URI")
+                        .into());
+                }
+                call_log
+                    .borrow_mut()
+                    .push(format!("mcp.{srv}.$resources.read"));
+                let (promise, resolvers) = JsPromise::new_pending(ctx);
+                let srv = srv.clone();
+                let caller = Arc::clone(&caller);
+                let scrub = scrubber.clone();
+                let sem = Arc::clone(&sem);
+                ctx.enqueue_job(
+                    NativeAsyncJob::new(async move |ctx_cell| {
+                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
+                            caller.read_resource(&srv, &uri).await
+                        })
+                        .await;
+                        let mut ctx_ref = ctx_cell.borrow_mut();
+                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
+                        Ok(JsValue::undefined())
+                    })
+                    .into(),
+                );
+                Ok(promise.into())
+            })
+        }
+    };
+
+    ObjectInitializer::new(ctx)
+        .function(list_fn, js_string!("list"), 0)
+        .function(read_fn, js_string!("read"), 1)
+        .build()
+}
+
+fn build_prompts_object(
+    ctx: &mut Context,
+    server: &ServerName,
+    cfg: &McpBindingConfig,
+) -> boa_engine::JsObject {
+    let list_fn = {
+        let srv = server.clone();
+        let caller = Arc::clone(&cfg.upstream);
+        let scrubber = cfg.scrubber.clone();
+        let timeout_ms = cfg.upstream_timeout_ms;
+        let sem = Arc::clone(&cfg.concurrency);
+        let call_log = Rc::clone(&cfg.call_log);
+        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
+        unsafe {
+            NativeFunction::from_closure(move |_this, _args, ctx| {
+                call_log
+                    .borrow_mut()
+                    .push(format!("mcp.{srv}.$prompts.list"));
+                let (promise, resolvers) = JsPromise::new_pending(ctx);
+                let srv = srv.clone();
+                let caller = Arc::clone(&caller);
+                let scrub = scrubber.clone();
+                let sem = Arc::clone(&sem);
+                ctx.enqueue_job(
+                    NativeAsyncJob::new(async move |ctx_cell| {
+                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
+                            caller.list_prompts(&srv).await
+                        })
+                        .await;
+                        let mut ctx_ref = ctx_cell.borrow_mut();
+                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
+                        Ok(JsValue::undefined())
+                    })
+                    .into(),
+                );
+                Ok(promise.into())
+            })
+        }
+    };
+
+    let get_fn = {
+        let srv = server.clone();
+        let caller = Arc::clone(&cfg.upstream);
+        let scrubber = cfg.scrubber.clone();
+        let timeout_ms = cfg.upstream_timeout_ms;
+        let sem = Arc::clone(&cfg.concurrency);
+        let call_log = Rc::clone(&cfg.call_log);
+        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
+        unsafe {
+            NativeFunction::from_closure(move |_this, args, ctx| {
+                let prompt_name = args
+                    .get_or_undefined(0)
+                    .to_string(ctx)?
+                    .to_std_string_escaped();
+                if prompt_name.trim().is_empty() {
+                    return Err(JsNativeError::typ()
+                        .with_message(
+                            "mcp.<server>.$prompts.get(name, args?) requires a prompt name",
+                        )
+                        .into());
+                }
+                let prompt_args = js_to_json_or_empty_obj(args.get_or_undefined(1), ctx)?;
+                call_log
+                    .borrow_mut()
+                    .push(format!("mcp.{srv}.$prompts.get"));
+                let (promise, resolvers) = JsPromise::new_pending(ctx);
+                let srv = srv.clone();
+                let caller = Arc::clone(&caller);
+                let scrub = scrubber.clone();
+                let sem = Arc::clone(&sem);
+                ctx.enqueue_job(
+                    NativeAsyncJob::new(async move |ctx_cell| {
+                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
+                            caller.get_prompt(&srv, &prompt_name, prompt_args).await
+                        })
+                        .await;
+                        let mut ctx_ref = ctx_cell.borrow_mut();
+                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
+                        Ok(JsValue::undefined())
+                    })
+                    .into(),
+                );
+                Ok(promise.into())
+            })
+        }
+    };
+
+    ObjectInitializer::new(ctx)
+        .function(list_fn, js_string!("list"), 0)
+        .function(get_fn, js_string!("get"), 2)
+        .build()
+}
+
+async fn run_bounded_upstream<F>(
+    semaphore: Arc<Semaphore>,
+    timeout_ms: u64,
+    scrubber: &SecretScrubber,
+    fut: F,
+) -> Result<Value, String>
+where
+    F: std::future::Future<Output = Result<Value, UpstreamError>>,
+{
+    let _permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
+    let timed = tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await;
+    match timed {
+        Ok(Ok(val)) => Ok(scrubber.scrub_json(&val)),
+        Ok(Err(err)) => Err(scrubber.scrub_str(&err.to_string())),
+        Err(_) => Err(format!("upstream request timed out after {timeout_ms}ms")),
+    }
 }
 
 fn build_mcp_tool_fn(
@@ -474,6 +683,8 @@ fn json_type_name(value: &Value) -> &'static str {
 pub fn register_toolweir_bindings(
     ctx: &mut Context,
     promotion: Arc<Promoter>,
+    store: Arc<Store>,
+    upstream: Arc<dyn UpstreamCaller>,
     gate: Arc<dyn ApprovalGate>,
     call_log: Rc<RefCell<Vec<String>>>,
 ) -> JsResult<()> {
@@ -512,8 +723,58 @@ pub fn register_toolweir_bindings(
         })
     };
 
+    // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
+    let search_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let query = args
+                .get_or_undefined(0)
+                .to_string(ctx)?
+                .to_std_string_escaped();
+            let limit = args
+                .get_or_undefined(1)
+                .as_number()
+                .map(|n| n.max(1.0) as usize)
+                .unwrap_or(10);
+            let hits = store
+                .search(&query, limit)
+                .map_err(|e| JsNativeError::error().with_message(format!("search failed: {e}")))?;
+            let json = serde_json::to_value(&hits).unwrap_or(Value::Array(Vec::new()));
+            JsValue::from_json(&json, ctx)
+        })
+    };
+
+    // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
+    let status_fn = unsafe {
+        NativeFunction::from_closure(move |_this, _args, ctx| {
+            let (promise, resolvers) = JsPromise::new_pending(ctx);
+            let caller = Arc::clone(&upstream);
+            ctx.enqueue_job(
+                NativeAsyncJob::new(async move |ctx_cell| {
+                    let map = caller.statuses().await;
+                    let mut servers = serde_json::Map::new();
+                    for (name, st) in map {
+                        let label = match st {
+                            ServerStatus::Connected => "connected".to_owned(),
+                            ServerStatus::Lazy => "lazy".to_owned(),
+                            ServerStatus::Degraded(err) => format!("degraded: {err}"),
+                        };
+                        servers.insert(name.to_string(), Value::String(label));
+                    }
+                    let payload = serde_json::json!({ "servers": servers });
+                    let mut ctx_ref = ctx_cell.borrow_mut();
+                    settle_js_result(&resolvers, Ok(payload), &mut ctx_ref)?;
+                    Ok(JsValue::undefined())
+                })
+                .into(),
+            );
+            Ok(promise.into())
+        })
+    };
+
     let toolweir_obj = ObjectInitializer::new(ctx)
         .function(propose_fn, js_string!("propose"), 1)
+        .function(search_fn, js_string!("search"), 2)
+        .function(status_fn, js_string!("status"), 0)
         .build();
 
     ctx.register_global_property(js_string!("toolweir"), toolweir_obj, Attribute::READONLY)

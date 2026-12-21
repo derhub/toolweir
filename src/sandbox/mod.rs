@@ -142,6 +142,7 @@ impl Sandbox {
             circuit_breaker: policies.circuit_breaker,
             tool_filters: Arc::new(policies.tool_filters),
             scrubber: scrubber.clone(),
+            store: Arc::clone(&self.store),
             promotion: Arc::clone(&self.promotion),
             gate,
         };
@@ -229,6 +230,7 @@ struct IsolatedRunInput {
     circuit_breaker: Arc<CircuitBreaker>,
     tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
     scrubber: SecretScrubber,
+    store: Arc<Store>,
     promotion: Arc<Promoter>,
     gate: Arc<dyn ApprovalGate>,
 }
@@ -335,6 +337,8 @@ fn build_sandbox_context(
     register_toolweir_bindings(
         &mut ctx,
         Arc::clone(&input.promotion),
+        Arc::clone(&input.store),
+        Arc::clone(&input.upstream),
         Arc::clone(&input.gate),
         calls,
     )

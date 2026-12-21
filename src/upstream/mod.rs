@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::model::{
+    CallToolRequestParams, ContentBlock, GetPromptRequestParams, ReadResourceRequestParams,
+};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use serde::{Deserialize, Serialize};
@@ -105,6 +107,42 @@ pub trait UpstreamCaller: Send + Sync {
         tool: &str,
         args: Value,
     ) -> Result<Value, UpstreamError>;
+    async fn list_resources(&self, server: &ServerName) -> Result<Value, UpstreamError> {
+        Err(UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "resources/list".to_owned(),
+            reason: "resources not supported by this upstream caller".to_owned(),
+        })
+    }
+    async fn read_resource(&self, server: &ServerName, _uri: &str) -> Result<Value, UpstreamError> {
+        Err(UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "resources/read".to_owned(),
+            reason: "resources not supported by this upstream caller".to_owned(),
+        })
+    }
+    async fn list_prompts(&self, server: &ServerName) -> Result<Value, UpstreamError> {
+        Err(UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "prompts/list".to_owned(),
+            reason: "prompts not supported by this upstream caller".to_owned(),
+        })
+    }
+    async fn get_prompt(
+        &self,
+        server: &ServerName,
+        _name: &str,
+        _args: Value,
+    ) -> Result<Value, UpstreamError> {
+        Err(UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "prompts/get".to_owned(),
+            reason: "prompts not supported by this upstream caller".to_owned(),
+        })
+    }
+    async fn statuses(&self) -> BTreeMap<ServerName, ServerStatus> {
+        BTreeMap::new()
+    }
     async fn shutdown(&self) {}
 }
 
@@ -446,8 +484,8 @@ async fn connect_http(
         extra_headers.insert(header_name, header_val);
     }
 
-    if !has_explicit_auth && let (Some(oauth_cfg), Some(app_paths)) = (oauth, paths) {
-        match load_valid_access_token(app_paths, name, oauth_cfg).await {
+    if !has_explicit_auth && let Some(app_paths) = paths {
+        match load_valid_access_token(app_paths, name, oauth).await {
             Ok(Some(access_token)) => {
                 config = config.auth_header(access_token);
             }
@@ -629,6 +667,106 @@ impl UpstreamCaller for RmcpUpstreamPool {
                 }
             }
         }
+    }
+
+    async fn list_resources(&self, server: &ServerName) -> Result<Value, UpstreamError> {
+        let entry = self
+            .entries
+            .get(server)
+            .ok_or_else(|| UpstreamError::UnknownServer(server.clone()))?;
+        let client = self.ensure_connected(server, entry).await?;
+        let resources =
+            client
+                .list_all_resources()
+                .await
+                .map_err(|err| UpstreamError::CallFailed {
+                    server: server.clone(),
+                    tool: "resources/list".to_owned(),
+                    reason: err.to_string(),
+                })?;
+        serde_json::to_value(&resources).map_err(|err| UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "resources/list".to_owned(),
+            reason: err.to_string(),
+        })
+    }
+
+    async fn read_resource(&self, server: &ServerName, uri: &str) -> Result<Value, UpstreamError> {
+        let entry = self
+            .entries
+            .get(server)
+            .ok_or_else(|| UpstreamError::UnknownServer(server.clone()))?;
+        let client = self.ensure_connected(server, entry).await?;
+        let params = ReadResourceRequestParams::new(uri.to_owned());
+        let result =
+            client
+                .read_resource(params)
+                .await
+                .map_err(|err| UpstreamError::CallFailed {
+                    server: server.clone(),
+                    tool: "resources/read".to_owned(),
+                    reason: err.to_string(),
+                })?;
+        serde_json::to_value(&result).map_err(|err| UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "resources/read".to_owned(),
+            reason: err.to_string(),
+        })
+    }
+
+    async fn list_prompts(&self, server: &ServerName) -> Result<Value, UpstreamError> {
+        let entry = self
+            .entries
+            .get(server)
+            .ok_or_else(|| UpstreamError::UnknownServer(server.clone()))?;
+        let client = self.ensure_connected(server, entry).await?;
+        let prompts = client
+            .list_all_prompts()
+            .await
+            .map_err(|err| UpstreamError::CallFailed {
+                server: server.clone(),
+                tool: "prompts/list".to_owned(),
+                reason: err.to_string(),
+            })?;
+        serde_json::to_value(&prompts).map_err(|err| UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "prompts/list".to_owned(),
+            reason: err.to_string(),
+        })
+    }
+
+    async fn get_prompt(
+        &self,
+        server: &ServerName,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, UpstreamError> {
+        let entry = self
+            .entries
+            .get(server)
+            .ok_or_else(|| UpstreamError::UnknownServer(server.clone()))?;
+        let client = self.ensure_connected(server, entry).await?;
+        let mut params = GetPromptRequestParams::new(name.to_owned());
+        if let Value::Object(map) = args {
+            params = params.with_arguments(map);
+        }
+        let result = client
+            .get_prompt(params)
+            .await
+            .map_err(|err| UpstreamError::CallFailed {
+                server: server.clone(),
+                tool: "prompts/get".to_owned(),
+                reason: err.to_string(),
+            })?;
+        serde_json::to_value(&result).map_err(|err| UpstreamError::CallFailed {
+            server: server.clone(),
+            tool: "prompts/get".to_owned(),
+            reason: err.to_string(),
+        })
+    }
+
+    async fn statuses(&self) -> BTreeMap<ServerName, ServerStatus> {
+        self.server_statuses().await
     }
 
     async fn shutdown(&self) {

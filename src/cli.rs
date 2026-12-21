@@ -9,7 +9,7 @@ use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::auth::{auth_statuses, delete_token, run_pkce_login};
-use crate::config::{ToolweirConfig, VarlockMode, load_resolved_config};
+use crate::config::{ToolweirConfig, UpstreamTransport, VarlockMode, load_resolved_config};
 use crate::doctor::run_doctor;
 use crate::migrate::{apply_migration, parse_mcp_client_config};
 use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
@@ -747,14 +747,22 @@ async fn cmd_auth(paths: &AppPaths, command: AuthCommands) -> anyhow::Result<()>
     match command {
         AuthCommands::Login { server, no_browser } => {
             let name = ServerName::parse(&server)?;
-            let oauth_cfg = cfg
+            let server_cfg = cfg
                 .servers
                 .get(&name)
-                .and_then(|s| s.oauth.as_ref())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("server '{name}' has no [servers.{name}.oauth] section")
-                })?;
-            let token = run_pkce_login(paths, &name, oauth_cfg, !no_browser).await?;
+                .ok_or_else(|| anyhow::anyhow!("server '{name}' not found in config.toml"))?;
+            let mcp_url = match &server_cfg.transport {
+                UpstreamTransport::Http { url, .. } => Some(url.as_str()),
+                UpstreamTransport::Stdio { .. } => None,
+            };
+            let token = run_pkce_login(
+                paths,
+                &name,
+                server_cfg.oauth.as_ref(),
+                mcp_url,
+                !no_browser,
+            )
+            .await?;
             println!(
                 "Authenticated '{name}' (refresh_token: {}).",
                 if token.refresh_token.is_some() {
