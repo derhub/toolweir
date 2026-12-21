@@ -287,3 +287,71 @@ pub fn render_skill_markdown(skill: &SkillAsset) -> String {
         skill.body.trim()
     )
 }
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn script_hashes_file(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("script_hashes.json")
+}
+
+/// Records the approved SHA-256 digest of a script's JS source in `data_dir/script_hashes.json`.
+pub fn record_script_hash(
+    paths: &AppPaths,
+    name: &AssetName,
+    code: &str,
+) -> Result<(), AssetError> {
+    let path = script_hashes_file(paths);
+    let mut map: BTreeMap<String, String> = if path.exists() {
+        let raw = fs::read_to_string(&path).map_err(|source| AssetError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        serde_json::from_str(&raw).map_err(|source| AssetError::Json {
+            path: path.clone(),
+            source,
+        })?
+    } else {
+        BTreeMap::new()
+    };
+    map.insert(name.to_string(), sha256_hex(code.as_bytes()));
+    let bytes = serde_json::to_vec_pretty(&map).map_err(|source| AssetError::Json {
+        path: path.clone(),
+        source,
+    })?;
+    atomic_write(&path, &bytes)
+}
+
+/// Verifies a script's JS source against the recorded approved SHA-256 digest.
+pub fn verify_script_hash(paths: &AppPaths, name: &AssetName, code: &str) -> Result<(), String> {
+    let path = script_hashes_file(paths);
+    if !path.exists() {
+        return Err(format!(
+            "script '{name}' has no recorded integrity hash (re-promote or import it)"
+        ));
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read script integrity manifest: {e}"))?;
+    let map: BTreeMap<String, String> = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid script integrity manifest JSON: {e}"))?;
+    let Some(expected) = map.get(name.as_str()) else {
+        return Err(format!(
+            "script '{name}' is not recorded in script integrity manifest"
+        ));
+    };
+    let actual = sha256_hex(code.as_bytes());
+    if &actual != expected {
+        return Err(format!(
+            "script '{name}' failed integrity check (expected sha256 {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}

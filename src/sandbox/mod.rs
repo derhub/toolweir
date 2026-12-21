@@ -20,9 +20,9 @@ use thiserror::Error;
 
 use crate::config::{CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber, ToolFilter};
 use crate::promotion::{ApprovalGate, Promoter};
-use crate::store::{PatternHint, Store, load_active_scripts};
+use crate::store::{PatternHint, Store, load_active_scripts, verify_script_hash};
 use crate::types::{AppPaths, ServerName};
-use crate::upstream::{CircuitBreaker, UpstreamCaller, UpstreamTool};
+use crate::upstream::{CircuitBreaker, RateLimiter, UpstreamCaller, UpstreamTool};
 use bridge::{
     LogBuffer, McpBindingConfig, ToolweirBindingConfig, register_console, register_mcp_bindings,
     register_script_bindings, register_toolweir_bindings,
@@ -62,6 +62,8 @@ pub struct ExecutionPolicies {
     pub retry_policies: BTreeMap<ServerName, RetryPolicy>,
     pub circuit_breakers: BTreeMap<ServerName, CircuitBreakerConfig>,
     pub circuit_breaker: Arc<CircuitBreaker>,
+    pub rate_limits: BTreeMap<ServerName, u32>,
+    pub rate_limiter: Arc<RateLimiter>,
     pub tool_filters: BTreeMap<ServerName, ToolFilter>,
     pub dry_run: bool,
 }
@@ -127,6 +129,12 @@ impl Sandbox {
         // Load active scripts fresh from `scripts/` only (never `staging/`).
         let active_scripts = load_active_scripts(&self.paths)
             .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
+        if limits.verify_script_integrity {
+            for script in &active_scripts {
+                verify_script_hash(&self.paths, &script.manifest.name, &script.code)
+                    .map_err(SandboxError::WorkerFailed)?;
+            }
+        }
         let available_servers: BTreeSet<ServerName> =
             tools.iter().map(|t| t.server.clone()).collect();
         let max_result_bytes = limits.max_result_bytes;
@@ -141,6 +149,8 @@ impl Sandbox {
             retry_policies: Arc::new(policies.retry_policies),
             circuit_breakers: Arc::new(policies.circuit_breakers),
             circuit_breaker: policies.circuit_breaker,
+            rate_limits: Arc::new(policies.rate_limits),
+            rate_limiter: policies.rate_limiter,
             tool_filters: Arc::new(policies.tool_filters),
             dry_run: policies.dry_run,
             scrubber: scrubber.clone(),
@@ -230,6 +240,8 @@ struct IsolatedRunInput {
     retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
     circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
     circuit_breaker: Arc<CircuitBreaker>,
+    rate_limits: Arc<BTreeMap<ServerName, u32>>,
+    rate_limiter: Arc<RateLimiter>,
     tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
     dry_run: bool,
     scrubber: SecretScrubber,
@@ -324,6 +336,8 @@ fn build_sandbox_context(
             retry_policies: Arc::clone(&input.retry_policies),
             circuit_breakers: Arc::clone(&input.circuit_breakers),
             circuit_breaker: Arc::clone(&input.circuit_breaker),
+            rate_limits: Arc::clone(&input.rate_limits),
+            rate_limiter: Arc::clone(&input.rate_limiter),
             tool_filters: Arc::clone(&input.tool_filters),
             dry_run: input.dry_run,
             gate: Arc::clone(&input.gate),

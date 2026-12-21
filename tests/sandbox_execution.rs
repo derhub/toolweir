@@ -532,6 +532,8 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
             },
         )]),
         circuit_breaker: Arc::clone(&breaker),
+        rate_limits: BTreeMap::new(),
+        rate_limiter: Arc::new(toolweir::upstream::RateLimiter::new()),
         tool_filters: BTreeMap::new(),
         dry_run: false,
     };
@@ -616,6 +618,7 @@ fn tool_filter_applies_allow_and_deny_globs_with_deny_precedence() {
             required: false,
             lazy: false,
             oauth: None,
+            max_calls_per_minute: 0,
         },
     )]);
 

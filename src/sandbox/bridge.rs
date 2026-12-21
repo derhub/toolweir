@@ -20,7 +20,9 @@ use crate::config::{CircuitBreakerConfig, RetryPolicy, SecretScrubber, ToolFilte
 use crate::promotion::{ApprovalDecision, ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset, Store};
 use crate::types::{AssetName, ServerName};
-use crate::upstream::{CircuitBreaker, ServerStatus, UpstreamCaller, UpstreamError, UpstreamTool};
+use crate::upstream::{
+    CircuitBreaker, RateLimiter, ServerStatus, UpstreamCaller, UpstreamError, UpstreamTool,
+};
 
 /// Bounded in-memory log buffer for `console.log`/`warn`/`error`.
 pub struct LogBuffer {
@@ -108,6 +110,8 @@ pub struct McpBindingConfig {
     pub retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
     pub circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
     pub circuit_breaker: Arc<CircuitBreaker>,
+    pub rate_limits: Arc<BTreeMap<ServerName, u32>>,
+    pub rate_limiter: Arc<RateLimiter>,
     pub tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
     pub dry_run: bool,
     pub gate: Arc<dyn ApprovalGate>,
@@ -368,6 +372,8 @@ fn build_mcp_tool_fn(
         .copied()
         .unwrap_or_default();
     let breaker = Arc::clone(&cfg.circuit_breaker);
+    let max_per_min = cfg.rate_limits.get(&server).copied().unwrap_or(0);
+    let rate_limiter = Arc::clone(&cfg.rate_limiter);
     let requires_confirmation = cfg
         .tool_filters
         .get(&server)
@@ -392,6 +398,8 @@ fn build_mcp_tool_fn(
                 retry_policy,
                 breaker_cfg,
                 breaker: Arc::clone(&breaker),
+                max_per_min,
+                rate_limiter: Arc::clone(&rate_limiter),
                 requires_confirmation,
                 dry_run,
                 gate: Arc::clone(&gate),
@@ -423,6 +431,8 @@ struct UpstreamCallSpec {
     retry_policy: RetryPolicy,
     breaker_cfg: CircuitBreakerConfig,
     breaker: Arc<CircuitBreaker>,
+    max_per_min: u32,
+    rate_limiter: Arc<RateLimiter>,
     requires_confirmation: bool,
     dry_run: bool,
     gate: Arc<dyn ApprovalGate>,
@@ -475,6 +485,16 @@ async fn invoke_upstream_tool(spec: UpstreamCallSpec) -> Result<Value, String> {
     if let Err(remaining_ms) = spec.breaker.check_allowed(&spec.server, spec.breaker_cfg) {
         return Err(format!(
             "circuit breaker open for server '{}'; retry after {remaining_ms}ms",
+            spec.server
+        ));
+    }
+
+    if let Err(limit) = spec
+        .rate_limiter
+        .check_and_record(&spec.server, spec.max_per_min)
+    {
+        return Err(format!(
+            "rate limit exceeded for server '{}' (max {limit} calls/min)",
             spec.server
         ));
     }

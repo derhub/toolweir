@@ -20,7 +20,7 @@ use crate::auth::load_valid_access_token;
 use crate::config::{OAuthConfig, UpstreamServerConfig, UpstreamTransport};
 use crate::store::{CachedToolRecord, ToolIndexEntry};
 use crate::types::{AppPaths, ServerName};
-pub use circuit::CircuitBreaker;
+pub use circuit::{CircuitBreaker, RateLimiter};
 pub use signature::format_compact_signature;
 
 /// Filters discovered upstream tools against each server's `allow_tools`/`deny_tools` rules.

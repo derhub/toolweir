@@ -10,7 +10,8 @@ use thiserror::Error;
 
 pub use assets::{
     AssetError, InputParamSpec, ScriptAsset, ScriptManifest, SkillAsset, atomic_write,
-    load_active_scripts, load_active_skills, parse_skill_markdown, render_skill_markdown,
+    load_active_scripts, load_active_skills, parse_skill_markdown, record_script_hash,
+    render_skill_markdown, sha256_hex, verify_script_hash,
 };
 pub use index::{
     CachedToolRecord, ContextSavingsSummary, ExecutionRecord, IndexKind, PatternHint, SearchHit,

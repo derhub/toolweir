@@ -293,6 +293,7 @@ fn default_server_cfg(transport: UpstreamTransport) -> UpstreamServerConfig {
         required: false,
         lazy: false,
         oauth: None,
+        max_calls_per_minute: 0,
     }
 }
 

@@ -103,6 +103,7 @@ async fn upstream_hot_reload_adds_removes_skips_unchanged_and_preserves_on_error
             required: false,
             lazy: false,
             oauth: None,
+            max_calls_per_minute: 0,
         },
     )]);
 

@@ -59,6 +59,8 @@ pub struct SandboxLimits {
     pub max_log_bytes: usize,
     #[serde(default = "default_max_result_bytes")]
     pub max_result_bytes: usize,
+    #[serde(default)]
+    pub verify_script_integrity: bool,
 }
 
 fn default_loop_iterations() -> u64 {
@@ -97,6 +99,7 @@ impl Default for SandboxLimits {
             max_concurrent_calls: default_max_concurrent_calls(),
             max_log_bytes: default_max_log_bytes(),
             max_result_bytes: default_max_result_bytes(),
+            verify_script_integrity: false,
         }
     }
 }
@@ -302,6 +305,8 @@ pub struct UpstreamServerConfig {
     pub lazy: bool,
     #[serde(default)]
     pub oauth: Option<OAuthConfig>,
+    #[serde(default)]
+    pub max_calls_per_minute: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -345,6 +350,13 @@ impl ToolweirConfig {
         self.servers
             .iter()
             .map(|(name, cfg)| (name.clone(), cfg.tool_filter.clone()))
+            .collect()
+    }
+
+    pub fn rate_limits(&self) -> BTreeMap<ServerName, u32> {
+        self.servers
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.max_calls_per_minute))
             .collect()
     }
 }

@@ -25,6 +25,7 @@ Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server
 - Startup resilience: `required` (default `false`) allows `toolweir serve` to start with a failing server marked degraded instead of aborting startup; `lazy` (default `false`) defers spawning/connecting until the first `mcp.<server>.*` call while keeping previously cached tool schemas searchable in SQLite. Dead stdio or HTTP connections reconnect transparently on the next call.
 - Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s) for transient upstream failures and per-call timeouts.
 - Optional per-server circuit breaker: `circuit_breaker_threshold` (default `0`, disabled) trips the circuit after that many consecutive failures and fast-fails subsequent calls for `circuit_breaker_cooldown_ms` (default `30000`) before allowing a half-open probe.
+- Optional per-server rate limit: `max_calls_per_minute` (default `0`, unlimited) caps upstream calls in a 60-second sliding window.
 - Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`. `confirm_tools` accepts globs for tools that require explicit human approval (MCP `elicitation/create` or native prompt, fail-closed) before `execute` invokes them.
 - Optional OAuth 2.1 PKCE (`[servers.<name>.oauth]`): configure `authorization_url`, `token_url`, `client_id`, optional `scopes`, and optional `redirect_port`, or omit `[servers.<name>.oauth]` on any HTTP MCP server and let `toolweir auth login <server>` auto-discover endpoints via RFC 9728, RFC 8414, and RFC 7591 dynamic client registration. Tokens are stored with `0600` permissions under `~/.local/share/toolweir/tokens/<server>.json` (never in `config.toml`), scrubbed automatically, and refreshed when expired.
 
@@ -36,6 +37,7 @@ Configure execution bounds under `[sandbox]` in `config.toml`:
 - `upstream_timeout_ms` (default `15000`): per-call timeout for each `mcp.<server>.<tool>(args)` invocation; rejects only that promise so scripts can handle partial failures with `try/catch` or `Promise.allSettled`.
 - `max_concurrent_calls` (default `8`): maximum number of in-flight `mcp.*` calls allowed concurrently during `Promise.all` batching.
 - `max_result_bytes` (default `65536`): maximum serialized byte size of the JSON value returned by `execute`; oversized returns fail with an error instructing the script to filter or summarize in JS.
+- `verify_script_integrity` (default `false`): when `true`, verifies every active script's SHA-256 against `~/.local/share/toolweir/script_hashes.json` (recorded on promotion, import, and rollback) before execution.
 - `max_loop_iterations`, `max_recursion_limit`, `max_stack_size`, `max_log_bytes`: synchronous execution and log-buffer caps.
 
 ## Secrets & Varlock Modes
@@ -62,7 +64,8 @@ Every command accepts `--config-dir <path>`, `--data-dir <path>`, `--project-dir
 - `toolweir stats [--json] [--limit <n>]`: display execution counts, top called tools, top call sequences, and workflow promotion candidates recorded in `toolweir.db`.
 - `toolweir import-mcp <path> [--apply]`: import upstream servers from a Claude Code / Cursor (`mcpServers`) or OpenCode (`mcp`) JSON config into `config.toml` and `.env.schema`, replacing literal secrets with `${VAR_NAME}` placeholders (dry-run by default; `--apply` merges without overwriting existing servers).
 - `toolweir search <query> [--limit <n>] [--json]`: query the local FTS5 index across active scripts, skills, and cached upstream tool signatures directly from the terminal.
-- `toolweir history [--limit <n>] [--json]`: show recent sandbox execution records (status, duration, call chain, and scrubbed error summaries).
+- `toolweir history [--limit <n>] [--json] [--export <path>]`: show recent sandbox execution records (with p50/p95 latency) or export scrubbed records as JSONL.
+- `toolweir daemon <start [--addr 127.0.0.1:8787] | status [--json] | stop>`: manage a shared background daemon so multiple editors can attach via `toolweir serve --attach` without duplicating upstream servers.
 - `toolweir validate [--json]`: statically validate `config.toml`, all active scripts (manifest + JS syntax), all active skills, and all staged proposals (exits 0 when valid, 1 on any issue).
 - `toolweir auth <login <server> [--no-browser] | status [--json] | logout <server>>`: manage OAuth 2.1 PKCE login and stored tokens for remote HTTP MCP servers.
 - `toolweir rollback <name> [--kind script|skill] [--version vNNNN] [--list]`: list saved asset snapshots or roll back an active script/skill to a previous version (snapshotting current active files first and refreshing FTS5).

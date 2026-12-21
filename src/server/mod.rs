@@ -27,7 +27,8 @@ use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::store::{Store, load_active_scripts, load_active_skills};
 use crate::types::{AppPaths, ServerName};
 use crate::upstream::{
-    CircuitBreaker, RmcpUpstreamPool, UpstreamCaller, UpstreamConnector, UpstreamTool, filter_tools,
+    CircuitBreaker, RateLimiter, RmcpUpstreamPool, UpstreamCaller, UpstreamConnector, UpstreamTool,
+    filter_tools,
 };
 
 fn load_filtered_cached_tools(
@@ -234,7 +235,11 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
-    pub fn execution_policies(&self, circuit_breaker: Arc<CircuitBreaker>) -> ExecutionPolicies {
+    pub fn execution_policies(
+        &self,
+        circuit_breaker: Arc<CircuitBreaker>,
+        rate_limiter: Arc<RateLimiter>,
+    ) -> ExecutionPolicies {
         ExecutionPolicies {
             retry_policies: self
                 .servers_cfg
@@ -247,6 +252,12 @@ impl RuntimeSnapshot {
                 .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
                 .collect(),
             circuit_breaker,
+            rate_limits: self
+                .servers_cfg
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.max_calls_per_minute))
+                .collect(),
+            rate_limiter,
             tool_filters: self
                 .servers_cfg
                 .iter()
@@ -274,6 +285,7 @@ pub struct ToolweirServer {
     sandbox: Arc<Sandbox>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
     circuit_breaker: Arc<CircuitBreaker>,
+    rate_limiter: Arc<RateLimiter>,
     connector: Option<Arc<dyn UpstreamConnector>>,
     gate_override: Option<Arc<dyn ApprovalGate>>,
 }
@@ -351,6 +363,7 @@ impl ToolweirServer {
             sandbox,
             snapshot,
             circuit_breaker: Arc::new(CircuitBreaker::new()),
+            rate_limiter: Arc::new(RateLimiter::new()),
             connector,
             gate_override,
         })
@@ -410,6 +423,7 @@ impl ToolweirServer {
             sandbox,
             snapshot,
             circuit_breaker: Arc::new(CircuitBreaker::new()),
+            rate_limiter: Arc::new(RateLimiter::new()),
             connector: Some(connector),
             gate_override,
         })
@@ -654,7 +668,10 @@ impl ToolweirServer {
             .map_err(|_| McpError::internal_error("runtime snapshot poisoned", None))?
             .clone();
 
-        let policies = snap.execution_policies(Arc::clone(&self.circuit_breaker));
+        let policies = snap.execution_policies(
+            Arc::clone(&self.circuit_breaker),
+            Arc::clone(&self.rate_limiter),
+        );
         match self
             .sandbox
             .execute_with_snapshot(

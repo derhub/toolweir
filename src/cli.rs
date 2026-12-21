@@ -22,13 +22,13 @@ use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
 use crate::store::{
     AssetKind, Store, atomic_write, detect_versioned_kind, diff_asset, list_versions,
-    load_active_scripts, load_active_skills, parse_skill_markdown, rollback_asset, snapshot_script,
-    snapshot_skill,
+    load_active_scripts, load_active_skills, parse_skill_markdown, record_script_hash,
+    rollback_asset, snapshot_script, snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, ServerName};
 use crate::upstream::{
-    CircuitBreaker, ResilientUpstreamConnector, RmcpUpstreamConnector, RmcpUpstreamPool,
-    UpstreamCaller, filter_tools,
+    CircuitBreaker, RateLimiter, ResilientUpstreamConnector, RmcpUpstreamConnector,
+    RmcpUpstreamPool, UpstreamCaller, filter_tools,
 };
 use crate::validate::validate_workspace;
 
@@ -159,6 +159,9 @@ pub enum Commands {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+        /// Export scrubbed execution records as JSONL to a file path
+        #[arg(long)]
+        export: Option<PathBuf>,
     },
     /// Statically validate config.toml, active scripts (including JS syntax), skills, and staging
     Validate {
@@ -292,7 +295,11 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Stats { json, limit } => cmd_stats(&paths, json, limit),
         Commands::ImportMcp { path, apply } => cmd_import_mcp(&paths, &path, apply),
         Commands::Search { query, limit, json } => cmd_search(&paths, &query, limit, json),
-        Commands::History { limit, json } => cmd_history(&paths, limit, json),
+        Commands::History {
+            limit,
+            json,
+            export,
+        } => cmd_history(&paths, limit, json, export.as_deref()),
         Commands::Validate { json } => cmd_validate(&paths, json),
         Commands::Auth { command } => cmd_auth(&paths, command).await,
         Commands::Rollback {
@@ -510,6 +517,7 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
             snapshot_script(paths, &manifest.name)?;
             atomic_write(&dst_toml, toml_text.as_bytes())?;
             atomic_write(&dst_js, js_code.as_bytes())?;
+            record_script_hash(paths, &manifest.name, &js_code)?;
 
             let scripts = load_active_scripts(paths)?;
             store.replace_scripts(&scripts)?;
@@ -644,6 +652,8 @@ async fn cmd_run(
         retry_policies: cfg.retry_policies(),
         circuit_breakers: cfg.circuit_breakers(),
         circuit_breaker: Arc::new(CircuitBreaker::new()),
+        rate_limits: cfg.rate_limits(),
+        rate_limiter: Arc::new(RateLimiter::new()),
         tool_filters: cfg.tool_filters(),
         dry_run,
     };
@@ -839,9 +849,34 @@ fn cmd_search(paths: &AppPaths, query: &str, limit: usize, json_mode: bool) -> a
     Ok(())
 }
 
-fn cmd_history(paths: &AppPaths, limit: usize, json_mode: bool) -> anyhow::Result<()> {
+fn cmd_history(
+    paths: &AppPaths,
+    limit: usize,
+    json_mode: bool,
+    export_path: Option<&Path>,
+) -> anyhow::Result<()> {
     let store = Store::open(&paths.db_file())?;
     let records = store.recent_executions(limit)?;
+
+    if let Some(dst) = export_path {
+        let mut lines = Vec::with_capacity(records.len());
+        for rec in &records {
+            lines.push(serde_json::to_string(rec)?);
+        }
+        let body = if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        };
+        atomic_write(dst, body.as_bytes())?;
+        println!(
+            "Exported {} execution record(s) to {}",
+            records.len(),
+            dst.display()
+        );
+        return Ok(());
+    }
+
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&records)?);
         return Ok(());
@@ -850,6 +885,18 @@ fn cmd_history(paths: &AppPaths, limit: usize, json_mode: bool) -> anyhow::Resul
         println!("No executions recorded yet.");
         return Ok(());
     }
+
+    let mut durations: Vec<u64> = records.iter().map(|r| r.duration_ms).collect();
+    durations.sort_unstable();
+    let p50 = durations[durations.len() / 2];
+    let p95 = durations[((durations.len() - 1) * 95) / 100];
+    println!(
+        "Latency (last {} runs): p50={}ms, p95={}ms",
+        records.len(),
+        p50,
+        p95
+    );
+
     for rec in &records {
         let status = if rec.succeeded { "OK " } else { "ERR" };
         let calls = if rec.calls.is_empty() {
@@ -983,7 +1030,13 @@ fn cmd_rollback(
     let result = rollback_asset(paths, kind, &name, version)?;
     let store = Store::open(&paths.db_file())?;
     match kind {
-        AssetKind::Script => store.replace_scripts(&load_active_scripts(paths)?)?,
+        AssetKind::Script => {
+            let scripts = load_active_scripts(paths)?;
+            if let Some(restored) = scripts.iter().find(|s| s.manifest.name == name) {
+                record_script_hash(paths, &name, &restored.code)?;
+            }
+            store.replace_scripts(&scripts)?;
+        }
         AssetKind::Skill => store.replace_skills(&load_active_skills(paths)?)?,
     }
     let backup = result.backup_version.as_deref().unwrap_or("none");

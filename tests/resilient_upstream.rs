@@ -106,6 +106,7 @@ fn stdio_server_cfg(
         required,
         lazy,
         oauth: None,
+        max_calls_per_minute: 0,
     }
 }
 
@@ -166,6 +167,7 @@ async fn http_upstream_forwards_custom_headers_and_bearer_auth() {
             required: true,
             lazy: false,
             oauth: None,
+            max_calls_per_minute: 0,
         },
     )]);
 
@@ -212,6 +214,7 @@ async fn resilient_pool_degrades_optional_failures_and_rejects_required_failures
             required: false,
             lazy: false,
             oauth: None,
+            max_calls_per_minute: 0,
         },
     );
 

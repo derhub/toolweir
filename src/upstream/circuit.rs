@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -103,5 +103,41 @@ impl CircuitBreaker {
             }
         };
         states.insert(server.clone(), next);
+    }
+}
+
+/// Sliding-window (60s) per-server rate limiter shared across `execute` runs.
+#[derive(Debug, Default)]
+pub struct RateLimiter {
+    windows: Mutex<BTreeMap<ServerName, VecDeque<Instant>>>,
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn check_and_record(&self, server: &ServerName, max_per_min: u32) -> Result<(), u32> {
+        if max_per_min == 0 {
+            return Ok(());
+        }
+        let Ok(mut map) = self.windows.lock() else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let deque = map.entry(server.clone()).or_default();
+        while let Some(&front) = deque.front() {
+            if now.duration_since(front) >= window {
+                deque.pop_front();
+            } else {
+                break;
+            }
+        }
+        if deque.len() >= max_per_min as usize {
+            return Err(max_per_min);
+        }
+        deque.push_back(now);
+        Ok(())
     }
 }

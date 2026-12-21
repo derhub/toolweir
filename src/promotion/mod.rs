@@ -12,8 +12,8 @@ pub use approval::{ApprovalGate, NativePromptGate};
 
 use crate::store::{
     AssetError, InputParamSpec, ScriptManifest, SkillAsset, Store, StoreError, atomic_write,
-    load_active_scripts, load_active_skills, render_skill_markdown, snapshot_script,
-    snapshot_skill,
+    load_active_scripts, load_active_skills, record_script_hash, render_skill_markdown,
+    snapshot_script, snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
 
@@ -232,6 +232,7 @@ impl Promoter {
         snapshot_script(&self.paths, &proposal.name)?;
         atomic_write(&toml_path, toml_body.as_bytes())?;
         atomic_write(&js_path, code.as_bytes())?;
+        record_script_hash(&self.paths, &proposal.name, code)?;
         Ok(vec![toml_path, js_path])
     }
 
