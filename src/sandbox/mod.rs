@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boa_engine::builtins::promise::PromiseState;
 use boa_engine::context::ContextBuilder;
@@ -143,6 +143,7 @@ impl Sandbox {
             promotion: Arc::clone(&self.promotion),
             gate,
         };
+        let started = Instant::now();
         let handle = tokio::runtime::Handle::current();
 
         // `boa_engine::Context` is `!Send`; run each isolated context on a dedicated blocking
@@ -154,16 +155,25 @@ impl Sandbox {
         .await
         .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
 
+        let duration_ms = started.elapsed().as_millis() as u64;
+
         match run_result {
             Ok((raw_value, raw_logs, calls)) => {
                 let value = scrubber.scrub_json(&raw_value);
-                enforce_result_size_cap(&value, max_result_bytes)?;
+                if let Err(err) = enforce_result_size_cap(&value, max_result_bytes) {
+                    let msg = err.to_string();
+                    let _ = self
+                        .store
+                        .record_execution(duration_ms, false, &calls, Some(&msg));
+                    return Err(err);
+                }
                 let logs: Vec<String> = raw_logs
                     .into_iter()
                     .map(|line| scrubber.scrub_str(&line))
                     .collect();
 
                 let promotion_hint = self.store.record_call_sequence(&calls, true).ok().flatten();
+                let _ = self.store.record_execution(duration_ms, true, &calls, None);
 
                 Ok(ExecuteOutput {
                     value,
@@ -173,9 +183,21 @@ impl Sandbox {
                 })
             }
             Err(SandboxError::JsException(msg)) => {
-                Err(SandboxError::JsException(scrubber.scrub_str(&msg)))
+                let scrubbed = scrubber.scrub_str(&msg);
+                let err = SandboxError::JsException(scrubbed);
+                let summary = err.to_string();
+                let _ = self
+                    .store
+                    .record_execution(duration_ms, false, &[], Some(&summary));
+                Err(err)
             }
-            Err(other) => Err(other),
+            Err(other) => {
+                let summary = scrubber.scrub_str(&other.to_string());
+                let _ = self
+                    .store
+                    .record_execution(duration_ms, false, &[], Some(&summary));
+                Err(other)
+            }
         }
     }
 }

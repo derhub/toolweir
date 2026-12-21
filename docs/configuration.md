@@ -59,3 +59,6 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 - `toolweir doctor [--json]`: verify config and secret resolution, Varlock/proxy setup, SQLite FTS5 + active assets, and live upstream MCP server reachability (exits 0 on pass/warn, 1 on any error, never prints secret values).
 - `toolweir run <script> [--args '<json>'] [--staged]`: execute an active script from `scripts/` (or a quarantined draft from `staging/` with `--staged`) directly from the terminal against configured upstreams and print JSON output to stdout.
 - `toolweir stats [--json] [--limit <n>]`: display execution counts, top called tools, top call sequences, and workflow promotion candidates recorded in `toolweir.db`.
+- `toolweir import-mcp <path> [--apply]`: import upstream servers from a Claude Code / Cursor (`mcpServers`) or OpenCode (`mcp`) JSON config into `config.toml` and `.env.schema`, replacing literal secrets with `${VAR_NAME}` placeholders (dry-run by default; `--apply` merges without overwriting existing servers).
+- `toolweir search <query> [--limit <n>] [--json]`: query the local FTS5 index across active scripts, skills, and cached upstream tool signatures directly from the terminal.
+- `toolweir history [--limit <n>] [--json]`: show recent sandbox execution records (status, duration, call chain, and scrubbed error summaries).

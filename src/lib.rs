@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod config;
 pub mod doctor;
+pub mod migrate;
 pub mod promotion;
 pub mod sandbox;
 pub mod server;

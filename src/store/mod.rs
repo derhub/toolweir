@@ -12,8 +12,8 @@ pub use assets::{
     load_active_scripts, load_active_skills, parse_skill_markdown, render_skill_markdown,
 };
 pub use index::{
-    CachedToolRecord, IndexKind, PatternHint, SearchHit, SequenceStat, TelemetryStats,
-    ToolCallStat, ToolIndexEntry,
+    CachedToolRecord, ExecutionRecord, IndexKind, PatternHint, SearchHit, SequenceStat,
+    TelemetryStats, ToolCallStat, ToolIndexEntry,
 };
 
 #[derive(Debug, Error)]
@@ -83,6 +83,14 @@ impl Store {
                  input_schema_json TEXT NOT NULL,
                  updated_at INTEGER NOT NULL,
                  PRIMARY KEY (server, name)
+             );
+             CREATE TABLE IF NOT EXISTS execution_log (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 started_at INTEGER NOT NULL,
+                 duration_ms INTEGER NOT NULL,
+                 succeeded INTEGER NOT NULL,
+                 calls_json TEXT NOT NULL,
+                 error_summary TEXT
              );",
         )?;
         Ok(Self {

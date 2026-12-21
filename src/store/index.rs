@@ -367,6 +367,72 @@ impl Store {
         }
         Ok(out)
     }
+
+    pub fn record_execution(
+        &self,
+        duration_ms: u64,
+        succeeded: bool,
+        calls: &[String],
+        error_summary: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let calls_json = serde_json::to_string(calls)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO execution_log (started_at, duration_ms, succeeded, calls_json, error_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                started_at,
+                duration_ms as i64,
+                i32::from(succeeded),
+                calls_json,
+                error_summary
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_executions(&self, limit: usize) -> Result<Vec<ExecutionRecord>, StoreError> {
+        let cap = limit.clamp(1, 200) as i64;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, started_at, duration_ms, succeeded, calls_json, error_summary
+             FROM execution_log
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], |row| {
+            let calls_json: String = row.get(4)?;
+            let calls: Vec<String> = serde_json::from_str(&calls_json).unwrap_or_default();
+            Ok(ExecutionRecord {
+                id: row.get(0)?,
+                started_at: row.get(1)?,
+                duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                succeeded: row.get::<_, i32>(3)? != 0,
+                calls,
+                error_summary: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionRecord {
+    pub id: i64,
+    pub started_at: i64,
+    pub duration_ms: u64,
+    pub succeeded: bool,
+    pub calls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

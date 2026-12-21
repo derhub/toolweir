@@ -8,8 +8,9 @@ use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{VarlockMode, load_resolved_config};
+use crate::config::{ToolweirConfig, VarlockMode, load_resolved_config};
 use crate::doctor::run_doctor;
+use crate::migrate::{apply_migration, parse_mcp_client_config};
 use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
 use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::server::ToolweirServer;
@@ -110,6 +111,34 @@ pub enum Commands {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Import upstream MCP servers from a Claude Code, Cursor, or OpenCode JSON config
+    ImportMcp {
+        /// Path to a JSON config file containing `mcpServers` or `mcp`
+        path: PathBuf,
+        /// Write merged servers into config.toml and secret keys into .env.schema (dry-run by default)
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Search local scripts, skills, and cached upstream tool signatures via FTS5
+    Search {
+        /// Full-text search query
+        query: String,
+        /// Maximum number of results to return
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show recent sandbox execution history (status, duration, calls, scrubbed errors)
+    History {
+        /// Maximum number of recent runs to display
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -144,6 +173,9 @@ pub async fn run() -> anyhow::Result<()> {
             cmd_run(&paths, &name, args.as_deref(), staged).await
         }
         Commands::Stats { json, limit } => cmd_stats(&paths, json, limit),
+        Commands::ImportMcp { path, apply } => cmd_import_mcp(&paths, &path, apply),
+        Commands::Search { query, limit, json } => cmd_search(&paths, &query, limit, json),
+        Commands::History { limit, json } => cmd_history(&paths, limit, json),
     }
 }
 
@@ -542,6 +574,112 @@ fn cmd_stats(paths: &AppPaths, json_mode: bool, limit: usize) -> anyhow::Result<
                 ""
             };
             println!("  {:>4}x  {}{}", seq.run_count, seq.steps.join(" -> "), tag);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_import_mcp(paths: &AppPaths, src_path: &Path, apply: bool) -> anyhow::Result<()> {
+    let raw = fs::read_to_string(src_path)
+        .with_context(|| format!("failed to read {}", src_path.display()))?;
+    let plan = parse_mcp_client_config(&raw)?;
+
+    if !apply {
+        let preview_cfg = ToolweirConfig {
+            servers: plan.servers.clone(),
+            ..ToolweirConfig::default()
+        };
+        println!("# Preview (pass --apply to write to config.toml and .env.schema)");
+        println!("{}", toml::to_string_pretty(&preview_cfg)?);
+        if !plan.env_schema_keys.is_empty() {
+            println!("# Secret keys to add to .env.schema:");
+            for key in &plan.env_schema_keys {
+                println!("{key}=");
+            }
+        }
+        for note in &plan.skipped {
+            eprintln!("Skipped: {note}");
+        }
+        return Ok(());
+    }
+
+    let summary = apply_migration(paths, &plan)?;
+    println!(
+        "Added {} server(s) to {} (skipped {} existing).",
+        summary.added_servers.len(),
+        paths.config_file().display(),
+        summary.skipped_existing.len()
+    );
+    if !summary.added_env_keys.is_empty() {
+        println!(
+            "Added {} secret key(s) to {}: {}",
+            summary.added_env_keys.len(),
+            paths.env_schema_file().display(),
+            summary.added_env_keys.join(", ")
+        );
+    }
+    for note in &plan.skipped {
+        eprintln!("Skipped: {note}");
+    }
+    Ok(())
+}
+
+fn cmd_search(paths: &AppPaths, query: &str, limit: usize, json_mode: bool) -> anyhow::Result<()> {
+    let store = Store::open(&paths.db_file())?;
+    store.replace_scripts(&load_active_scripts(paths)?)?;
+    store.replace_skills(&load_active_skills(paths)?)?;
+
+    let hits = store.search(query, limit)?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&hits)?);
+        return Ok(());
+    }
+    if hits.is_empty() {
+        println!("No matches for {query:?}.");
+        return Ok(());
+    }
+    for hit in &hits {
+        let origin = hit
+            .server
+            .as_deref()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        println!(
+            "[{}] {}{} - {}",
+            hit.kind.as_str(),
+            hit.name,
+            origin,
+            hit.summary
+        );
+        let first_line = hit.body.lines().next().unwrap_or_default();
+        if !first_line.is_empty() {
+            println!("  {first_line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_history(paths: &AppPaths, limit: usize, json_mode: bool) -> anyhow::Result<()> {
+    let store = Store::open(&paths.db_file())?;
+    let records = store.recent_executions(limit)?;
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&records)?);
+        return Ok(());
+    }
+    if records.is_empty() {
+        println!("No executions recorded yet.");
+        return Ok(());
+    }
+    for rec in &records {
+        let status = if rec.succeeded { "OK " } else { "ERR" };
+        let calls = if rec.calls.is_empty() {
+            "(no upstream calls)".to_owned()
+        } else {
+            rec.calls.join(" -> ")
+        };
+        println!("#{} [{}] {}ms  {}", rec.id, status, rec.duration_ms, calls);
+        if let Some(err) = &rec.error_summary {
+            println!("  error: {err}");
         }
     }
     Ok(())
