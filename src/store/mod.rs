@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod index;
+pub mod versions;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,6 +15,10 @@ pub use assets::{
 pub use index::{
     CachedToolRecord, ExecutionRecord, IndexKind, PatternHint, SearchHit, SequenceStat,
     TelemetryStats, ToolCallStat, ToolIndexEntry,
+};
+pub use versions::{
+    AssetKind, RollbackResult, detect_versioned_kind, diff_asset, list_versions, rollback_asset,
+    snapshot_script, snapshot_skill,
 };
 
 #[derive(Debug, Error)]

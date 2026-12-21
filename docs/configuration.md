@@ -65,3 +65,5 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 - `toolweir history [--limit <n>] [--json]`: show recent sandbox execution records (status, duration, call chain, and scrubbed error summaries).
 - `toolweir validate [--json]`: statically validate `config.toml`, all active scripts (manifest + JS syntax), all active skills, and all staged proposals (exits 0 when valid, 1 on any issue).
 - `toolweir auth <login <server> [--no-browser] | status [--json] | logout <server>>`: manage OAuth 2.1 PKCE login and stored tokens for remote HTTP MCP servers.
+- `toolweir rollback <name> [--kind script|skill] [--version vNNNN] [--list]`: list saved asset snapshots or roll back an active script/skill to a previous version (snapshotting current active files first and refreshing FTS5).
+- `toolweir diff <name> [--kind script|skill] [--version vNNNN]`: show line differences between a saved snapshot and the current active script or skill.

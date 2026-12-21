@@ -18,7 +18,9 @@ use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
 use crate::store::{
-    Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
+    AssetKind, Store, atomic_write, detect_versioned_kind, diff_asset, list_versions,
+    load_active_scripts, load_active_skills, parse_skill_markdown, rollback_asset, snapshot_script,
+    snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, ServerName};
 use crate::upstream::{
@@ -152,6 +154,31 @@ pub enum Commands {
         #[command(subcommand)]
         command: AuthCommands,
     },
+    /// List saved versions or roll back an active script/skill to a previous snapshot
+    Rollback {
+        /// Asset name (without extension)
+        name: String,
+        /// Asset kind (`script` or `skill`); auto-detected if unambiguous
+        #[arg(long)]
+        kind: Option<String>,
+        /// Specific version ID to restore (e.g. `v0001`; defaults to latest snapshot)
+        #[arg(long)]
+        version: Option<String>,
+        /// List available snapshot versions without rolling back
+        #[arg(long)]
+        list: bool,
+    },
+    /// Show line diff between a saved snapshot and the current active script or skill
+    Diff {
+        /// Asset name (without extension)
+        name: String,
+        /// Asset kind (`script` or `skill`); auto-detected if unambiguous
+        #[arg(long)]
+        kind: Option<String>,
+        /// Specific version ID to compare against (defaults to latest snapshot)
+        #[arg(long)]
+        version: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -214,6 +241,17 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::History { limit, json } => cmd_history(&paths, limit, json),
         Commands::Validate { json } => cmd_validate(&paths, json),
         Commands::Auth { command } => cmd_auth(&paths, command).await,
+        Commands::Rollback {
+            name,
+            kind,
+            version,
+            list,
+        } => cmd_rollback(&paths, &name, kind.as_deref(), version.as_deref(), list),
+        Commands::Diff {
+            name,
+            kind,
+            version,
+        } => cmd_diff(&paths, &name, kind.as_deref(), version.as_deref()),
     }
 }
 
@@ -389,6 +427,7 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
 
             let dst_toml = paths.scripts_dir().join(format!("{}.toml", manifest.name));
             let dst_js = paths.scripts_dir().join(format!("{}.js", manifest.name));
+            snapshot_script(paths, &manifest.name)?;
             atomic_write(&dst_toml, toml_text.as_bytes())?;
             atomic_write(&dst_js, js_code.as_bytes())?;
 
@@ -405,6 +444,7 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
                 .with_context(|| format!("failed to read {}", src.display()))?;
             let skill = parse_skill_markdown(src, &raw)?;
             let dst_md = paths.skills_dir().join(format!("{}.md", skill.name));
+            snapshot_skill(paths, &skill.name)?;
             atomic_write(&dst_md, raw.as_bytes())?;
 
             let skills = load_active_skills(paths)?;
@@ -807,4 +847,69 @@ fn load_raw_config_or_default(paths: &AppPaths) -> anyhow::Result<ToolweirConfig
     }
     let raw = fs::read_to_string(&cfg_path)?;
     Ok(toml::from_str(&raw)?)
+}
+
+fn resolve_asset_kind(
+    paths: &AppPaths,
+    name: &AssetName,
+    raw_kind: Option<&str>,
+) -> anyhow::Result<AssetKind> {
+    if let Some(k) = raw_kind {
+        return AssetKind::parse(k)
+            .ok_or_else(|| anyhow::anyhow!("invalid --kind {k:?}; expected 'script' or 'skill'"));
+    }
+    detect_versioned_kind(paths, name)?
+        .ok_or_else(|| anyhow::anyhow!("no saved versions found for '{name}'"))
+}
+
+fn cmd_rollback(
+    paths: &AppPaths,
+    raw_name: &str,
+    raw_kind: Option<&str>,
+    version: Option<&str>,
+    list_only: bool,
+) -> anyhow::Result<()> {
+    let name = AssetName::parse(raw_name)?;
+    let kind = resolve_asset_kind(paths, &name, raw_kind)?;
+
+    if list_only {
+        let versions = list_versions(paths, kind, &name)?;
+        if versions.is_empty() {
+            println!("No saved versions for '{}' ({}).", name, kind.dir_name());
+        } else {
+            for v in versions {
+                println!("{v}");
+            }
+        }
+        return Ok(());
+    }
+
+    let result = rollback_asset(paths, kind, &name, version)?;
+    let store = Store::open(&paths.db_file())?;
+    match kind {
+        AssetKind::Script => store.replace_scripts(&load_active_scripts(paths)?)?,
+        AssetKind::Skill => store.replace_skills(&load_active_skills(paths)?)?,
+    }
+    let backup = result.backup_version.as_deref().unwrap_or("none");
+    println!(
+        "Rolled back {} '{}' to {} (previous active saved as {}).",
+        kind.dir_name(),
+        name,
+        result.restored_version,
+        backup
+    );
+    Ok(())
+}
+
+fn cmd_diff(
+    paths: &AppPaths,
+    raw_name: &str,
+    raw_kind: Option<&str>,
+    version: Option<&str>,
+) -> anyhow::Result<()> {
+    let name = AssetName::parse(raw_name)?;
+    let kind = resolve_asset_kind(paths, &name, raw_kind)?;
+    let diff = diff_asset(paths, kind, &name, version)?;
+    println!("{diff}");
+    Ok(())
 }
