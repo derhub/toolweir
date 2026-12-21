@@ -10,6 +10,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::auth::{auth_statuses, delete_token, run_pkce_login};
 use crate::config::{ToolweirConfig, UpstreamTransport, VarlockMode, load_resolved_config};
+use crate::daemon::{
+    DaemonProxyHandler, daemon_status, load_daemon_record, start_daemon, stop_daemon,
+};
 use crate::doctor::run_doctor;
 use crate::migrate::{apply_migration, parse_mcp_client_config};
 use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
@@ -72,6 +75,9 @@ pub enum Commands {
         /// Disable filesystem hot-reload for config.toml, scripts/, and skills/
         #[arg(long)]
         no_watch: bool,
+        /// Attach over stdio to a running shared `toolweir daemon` instead of spawning upstreams
+        #[arg(long, conflicts_with = "http")]
+        attach: bool,
     },
     /// Review, promote, or discard quarantined proposals in staging/
     Review {
@@ -190,6 +196,29 @@ pub enum Commands {
         #[arg(long)]
         version: Option<String>,
     },
+    /// Manage the shared background toolweir daemon (for zero-duplicate upstream pools)
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonCommands {
+    /// Start the background daemon listening on loopback HTTP
+    Start {
+        /// Loopback socket address to bind
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        addr: SocketAddr,
+    },
+    /// Check whether the background daemon is running
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the running background daemon
+    Stop,
 }
 
 #[derive(Debug, Subcommand)]
@@ -233,7 +262,18 @@ pub async fn run() -> anyhow::Result<()> {
             bearer_token,
             allow_non_loopback,
             no_watch,
-        } => cmd_serve(paths, http, bearer_token, allow_non_loopback, no_watch).await,
+            attach,
+        } => {
+            cmd_serve(
+                paths,
+                http,
+                bearer_token,
+                allow_non_loopback,
+                no_watch,
+                attach,
+            )
+            .await
+        }
         Commands::Review {
             name,
             approve,
@@ -266,6 +306,7 @@ pub async fn run() -> anyhow::Result<()> {
             kind,
             version,
         } => cmd_diff(&paths, &name, kind.as_deref(), version.as_deref()),
+        Commands::Daemon { command } => cmd_daemon(&paths, command).await,
     }
 }
 
@@ -296,7 +337,22 @@ async fn cmd_serve(
     bearer_token: Option<String>,
     allow_non_loopback: bool,
     no_watch: bool,
+    attach: bool,
 ) -> anyhow::Result<()> {
+    if attach {
+        let rec = load_daemon_record(&paths)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no running toolweir daemon found; start one first with `toolweir daemon start`"
+            )
+        })?;
+        let proxy = DaemonProxyHandler::connect(rec.addr, &rec.bearer_token).await?;
+        let service = proxy
+            .serve(rmcp::transport::stdio())
+            .await
+            .context("failed to start stdio attach proxy")?;
+        service.waiting().await?;
+        return Ok(());
+    }
     let (cfg, scrubber) = load_resolved_config(&paths, None)?;
     let store = Arc::new(Store::open(&paths.db_file())?);
     let proxy_url = (cfg.varlock.mode == crate::config::VarlockMode::Proxy)
@@ -952,4 +1008,41 @@ fn cmd_diff(
     let diff = diff_asset(paths, kind, &name, version)?;
     println!("{diff}");
     Ok(())
+}
+
+async fn cmd_daemon(paths: &AppPaths, command: DaemonCommands) -> anyhow::Result<()> {
+    match command {
+        DaemonCommands::Start { addr } => {
+            let rec = start_daemon(paths, addr).await?;
+            println!(
+                "toolweir daemon running (pid {}, http://{}/mcp)",
+                rec.pid, rec.addr
+            );
+            Ok(())
+        }
+        DaemonCommands::Status { json } => {
+            let st = daemon_status(paths).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else if st.running {
+                println!(
+                    "running (pid {}, addr {}, tools {})",
+                    st.pid.unwrap_or(0),
+                    st.addr.as_deref().unwrap_or("?"),
+                    st.tools.unwrap_or(0)
+                );
+            } else {
+                println!("stopped");
+            }
+            Ok(())
+        }
+        DaemonCommands::Stop => {
+            if stop_daemon(paths)? {
+                println!("toolweir daemon stopped.");
+            } else {
+                println!("toolweir daemon is not running.");
+            }
+            Ok(())
+        }
+    }
 }
