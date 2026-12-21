@@ -91,11 +91,13 @@ impl<'de> Deserialize<'de> for AssetName {
     }
 }
 
-/// Filesystem layout for Toolweir config, promoted assets, staging, and SQLite database.
+/// Filesystem layout for Toolweir config, promoted assets, staging, project overlays, and SQLite DB.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
+    pub project_dir: Option<PathBuf>,
+    pub profile: Option<String>,
 }
 
 impl AppPaths {
@@ -109,6 +111,8 @@ impl AppPaths {
         Ok(Self {
             config_dir,
             data_dir,
+            project_dir: None,
+            profile: None,
         })
     }
 
@@ -116,11 +120,51 @@ impl AppPaths {
         Self {
             config_dir: root.join("config"),
             data_dir: root.join("data"),
+            project_dir: None,
+            profile: None,
         }
+    }
+
+    pub fn with_project_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.project_dir = dir;
+        self
+    }
+
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Walks upward from `start` looking for `.toolweir.toml` or a `.toolweir/` directory.
+    pub fn discover_project_dir(start: &Path) -> Option<PathBuf> {
+        let mut current = Some(start);
+        while let Some(dir) = current {
+            if dir.join(".toolweir.toml").is_file() || dir.join(".toolweir").is_dir() {
+                return Some(dir.to_path_buf());
+            }
+            current = dir.parent();
+        }
+        None
     }
 
     pub fn config_file(&self) -> PathBuf {
         self.config_dir.join("config.toml")
+    }
+
+    pub fn project_config_file(&self) -> Option<PathBuf> {
+        self.project_dir.as_ref().map(|d| d.join(".toolweir.toml"))
+    }
+
+    pub fn project_scripts_dir(&self) -> Option<PathBuf> {
+        self.project_dir
+            .as_ref()
+            .map(|d| d.join(".toolweir").join("scripts"))
+    }
+
+    pub fn project_skills_dir(&self) -> Option<PathBuf> {
+        self.project_dir
+            .as_ref()
+            .map(|d| d.join(".toolweir").join("skills"))
     }
 
     pub fn env_schema_file(&self) -> PathBuf {

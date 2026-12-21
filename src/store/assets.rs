@@ -113,22 +113,31 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
     Ok(())
 }
 
-/// Loads all operator-approved scripts strictly from `paths.scripts_dir()` (never `staging/`).
+/// Loads all operator-approved scripts from global `scripts/` and optional project
+/// `.toolweir/scripts/` (project overrides global on name collision; never loads `staging/`).
 pub fn load_active_scripts(paths: &AppPaths) -> Result<Vec<ScriptAsset>, AssetError> {
-    let dir = paths.scripts_dir();
-    if !dir.exists() {
-        return Ok(Vec::new());
+    let mut by_name: BTreeMap<AssetName, ScriptAsset> = BTreeMap::new();
+    load_scripts_from_dir(&paths.scripts_dir(), &mut by_name)?;
+    if let Some(proj_dir) = paths.project_scripts_dir() {
+        load_scripts_from_dir(&proj_dir, &mut by_name)?;
     }
+    Ok(by_name.into_values().collect())
+}
 
-    let mut scripts = Vec::new();
-    let entries = fs::read_dir(&dir).map_err(|source| AssetError::Io {
-        path: dir.clone(),
+fn load_scripts_from_dir(
+    dir: &Path,
+    out: &mut BTreeMap<AssetName, ScriptAsset>,
+) -> Result<(), AssetError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|source| AssetError::Io {
+        path: dir.to_path_buf(),
         source,
     })?;
-
     for entry in entries {
         let entry = entry.map_err(|source| AssetError::Io {
-            path: dir.clone(),
+            path: dir.to_path_buf(),
             source,
         })?;
         let path = entry.path();
@@ -149,29 +158,36 @@ pub fn load_active_scripts(paths: &AppPaths) -> Result<Vec<ScriptAsset>, AssetEr
             path: js_path,
             source,
         })?;
-        scripts.push(ScriptAsset { manifest, code });
+        out.insert(manifest.name.clone(), ScriptAsset { manifest, code });
     }
-
-    scripts.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
-    Ok(scripts)
+    Ok(())
 }
 
-/// Loads all operator-approved skills strictly from `paths.skills_dir()` (never `staging/`).
+/// Loads all operator-approved skills from global `skills/` and optional project
+/// `.toolweir/skills/` (project overrides global on name collision; never loads `staging/`).
 pub fn load_active_skills(paths: &AppPaths) -> Result<Vec<SkillAsset>, AssetError> {
-    let dir = paths.skills_dir();
-    if !dir.exists() {
-        return Ok(Vec::new());
+    let mut by_name: BTreeMap<AssetName, SkillAsset> = BTreeMap::new();
+    load_skills_from_dir(&paths.skills_dir(), &mut by_name)?;
+    if let Some(proj_dir) = paths.project_skills_dir() {
+        load_skills_from_dir(&proj_dir, &mut by_name)?;
     }
+    Ok(by_name.into_values().collect())
+}
 
-    let mut skills = Vec::new();
-    let entries = fs::read_dir(&dir).map_err(|source| AssetError::Io {
-        path: dir.clone(),
+fn load_skills_from_dir(
+    dir: &Path,
+    out: &mut BTreeMap<AssetName, SkillAsset>,
+) -> Result<(), AssetError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|source| AssetError::Io {
+        path: dir.to_path_buf(),
         source,
     })?;
-
     for entry in entries {
         let entry = entry.map_err(|source| AssetError::Io {
-            path: dir.clone(),
+            path: dir.to_path_buf(),
             source,
         })?;
         let path = entry.path();
@@ -182,11 +198,10 @@ pub fn load_active_skills(paths: &AppPaths) -> Result<Vec<SkillAsset>, AssetErro
             path: path.clone(),
             source,
         })?;
-        skills.push(parse_skill_markdown(&path, &raw)?);
+        let skill = parse_skill_markdown(&path, &raw)?;
+        out.insert(skill.name.clone(), skill);
     }
-
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(skills)
+    Ok(())
 }
 
 pub fn parse_skill_markdown(path: &Path, raw: &str) -> Result<SkillAsset, AssetError> {

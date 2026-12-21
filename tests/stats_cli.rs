@@ -13,6 +13,8 @@ fn stats_cli_reports_call_counts_sequences_and_promotion_candidates() {
     let paths = AppPaths {
         config_dir: config_dir.clone(),
         data_dir: data_dir.clone(),
+        project_dir: None,
+        profile: None,
     };
     paths.ensure_dirs().expect("dirs");
 

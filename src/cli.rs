@@ -44,6 +44,14 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
 
+    /// Activate a named profile from `[profiles.<name>]` in config.toml
+    #[arg(long, global = true, env = "TOOLWEIR_PROFILE")]
+    pub profile: Option<String>,
+
+    /// Project directory containing `.toolweir.toml` and `.toolweir/{scripts,skills}` (auto-discovered from cwd)
+    #[arg(long, global = true)]
+    pub project_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -213,7 +221,7 @@ pub async fn run() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
-    let paths = resolve_paths(cli.config_dir, cli.data_dir)?;
+    let paths = resolve_paths(cli.config_dir, cli.data_dir, cli.project_dir, cli.profile)?;
     paths.ensure_dirs()?;
 
     match cli.command {
@@ -258,11 +266,21 @@ pub async fn run() -> anyhow::Result<()> {
 fn resolve_paths(
     config_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    profile: Option<String>,
 ) -> anyhow::Result<AppPaths> {
     let defaults = AppPaths::default_system()?;
+    let discovered_project = match project_dir {
+        Some(dir) => Some(dir),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|cwd| AppPaths::discover_project_dir(&cwd)),
+    };
     Ok(AppPaths {
         config_dir: config_dir.unwrap_or(defaults.config_dir),
         data_dir: data_dir.unwrap_or(defaults.data_dir),
+        project_dir: discovered_project,
+        profile,
     })
 }
 
@@ -537,8 +555,14 @@ async fn cmd_run(
     let proxy_url = (cfg.varlock.mode == VarlockMode::Proxy)
         .then_some(cfg.varlock.proxy_url.as_deref())
         .flatten();
-    let upstream: Arc<dyn UpstreamCaller> =
-        Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url).await?);
+    let upstream: Arc<dyn UpstreamCaller> = Arc::new(
+        RmcpUpstreamPool::connect_resilient_with_paths(
+            &cfg.servers,
+            proxy_url,
+            Some(paths.clone()),
+        )
+        .await?,
+    );
     let tools = filter_tools(&cfg.servers, upstream.list_tools().await?);
 
     let store = Arc::new(Store::open(&paths.db_file())?);

@@ -153,6 +153,8 @@ fn search_and_history_cli_report_indexed_assets_and_execution_records() {
     let paths = AppPaths {
         config_dir: config_dir.clone(),
         data_dir: data_dir.clone(),
+        project_dir: None,
+        profile: None,
     };
     paths.ensure_dirs().expect("dirs");
 

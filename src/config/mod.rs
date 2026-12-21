@@ -37,6 +37,8 @@ pub enum ConfigError {
     MalformedPlaceholder { context: String },
     #[error("varlock mode = \"proxy\" requires varlock.proxy_url to be configured")]
     MissingProxyUrl,
+    #[error("unknown profile {0:?} (not defined under [profiles.*] in config.toml)")]
+    UnknownProfile(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -303,6 +305,16 @@ pub struct UpstreamServerConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProfileConfig {
+    #[serde(default)]
+    pub servers: Vec<ServerName>,
+    #[serde(default)]
+    pub exclude_servers: Vec<ServerName>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxLimits>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolweirConfig {
     #[serde(default)]
     pub sandbox: SandboxLimits,
@@ -310,6 +322,8 @@ pub struct ToolweirConfig {
     pub varlock: VarlockConfig,
     #[serde(default)]
     pub servers: BTreeMap<ServerName, UpstreamServerConfig>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileConfig>,
 }
 
 impl ToolweirConfig {
@@ -335,25 +349,28 @@ impl ToolweirConfig {
     }
 }
 
-/// Loads `config.toml` (or defaults if missing), resolves `${VAR}` placeholders via Varlock + env,
-/// and builds a `SecretScrubber` covering all sensitive and substituted secret values.
+/// Loads `config.toml` (or defaults if missing), merges optional project-local `.toolweir.toml`,
+/// applies any active `--profile`, resolves `${VAR}` placeholders via Varlock + env,
+/// and builds a `SecretScrubber` covering all sensitive, substituted, and OAuth token values.
 pub fn load_resolved_config(
     paths: &AppPaths,
     env_override: Option<&BTreeMap<String, String>>,
 ) -> Result<(ToolweirConfig, SecretScrubber), ConfigError> {
     let cfg_path = paths.config_file();
-    let raw_cfg = if cfg_path.exists() {
-        let text = std::fs::read_to_string(&cfg_path).map_err(|source| ConfigError::ReadFile {
-            path: cfg_path.clone(),
-            source,
-        })?;
-        toml::from_str::<ToolweirConfig>(&text).map_err(|source| ConfigError::ParseToml {
-            path: cfg_path,
-            source,
-        })?
+    let mut raw_cfg = if cfg_path.exists() {
+        read_toml_config(&cfg_path)?
     } else {
         ToolweirConfig::default()
     };
+
+    if let Some(proj_cfg_path) = paths.project_config_file().filter(|p| p.exists()) {
+        let proj_cfg = read_toml_config(&proj_cfg_path)?;
+        merge_project_config(&mut raw_cfg, proj_cfg);
+    }
+
+    if let Some(profile_name) = paths.profile.as_deref() {
+        apply_profile(&mut raw_cfg, profile_name)?;
+    }
 
     let oauth_tokens = crate::auth::collect_stored_token_secrets(paths);
 
@@ -377,6 +394,53 @@ pub fn load_resolved_config(
 
     let (cfg, scrubber) = resolve_config_secrets(raw_cfg, &secrets)?;
     Ok((cfg, scrubber.with_extra(oauth_tokens)))
+}
+
+fn read_toml_config(path: &std::path::Path) -> Result<ToolweirConfig, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    toml::from_str::<ToolweirConfig>(&text).map_err(|source| ConfigError::ParseToml {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn merge_project_config(base: &mut ToolweirConfig, overlay: ToolweirConfig) {
+    if overlay.sandbox != SandboxLimits::default() {
+        base.sandbox = overlay.sandbox;
+    }
+    if overlay.varlock != VarlockConfig::default() {
+        base.varlock = overlay.varlock;
+    }
+    for (name, server) in overlay.servers {
+        base.servers.insert(name, server);
+    }
+    for (name, profile) in overlay.profiles {
+        base.profiles.insert(name, profile);
+    }
+}
+
+fn apply_profile(cfg: &mut ToolweirConfig, profile_name: &str) -> Result<(), ConfigError> {
+    let profile = cfg
+        .profiles
+        .get(profile_name)
+        .cloned()
+        .ok_or_else(|| ConfigError::UnknownProfile(profile_name.to_owned()))?;
+
+    if !profile.servers.is_empty() {
+        cfg.servers
+            .retain(|name, _| profile.servers.iter().any(|allowed| allowed == name));
+    }
+    if !profile.exclude_servers.is_empty() {
+        cfg.servers
+            .retain(|name, _| !profile.exclude_servers.iter().any(|ex| ex == name));
+    }
+    if let Some(sandbox_override) = profile.sandbox {
+        cfg.sandbox = sandbox_override;
+    }
+    Ok(())
 }
 
 pub fn resolve_config_proxy_placeholders(

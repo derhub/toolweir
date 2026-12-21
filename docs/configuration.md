@@ -49,7 +49,7 @@ In both modes, resolved secret values or placeholders are replaced with `[REDACT
 
 ## CLI Commands
 
-Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
+Every command accepts `--config-dir <path>`, `--data-dir <path>`, `--project-dir <path>` (auto-discovers `.toolweir.toml` and `.toolweir/{scripts,skills}` upward from cwd, merging project servers and overriding global assets of the same name), and `--profile <name>` (or `TOOLWEIR_PROFILE`, selecting `[profiles.<name>]` server allow/exclude lists and optional sandbox overrides).
 
 - `toolweir init [--force]`: scaffold `~/.config/toolweir/config.toml` and `~/.config/toolweir/.env.schema` (skipping existing files unless `--force` is passed) and print MCP client snippets for Claude Code, Cursor, and OpenCode.
 - `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, and `skills/` (`--no-watch` disables hot-reload).
