@@ -292,6 +292,7 @@ fn default_server_cfg(transport: UpstreamTransport) -> UpstreamServerConfig {
         tool_filter: ToolFilter::default(),
         required: false,
         lazy: false,
+        oauth: None,
     }
 }
 

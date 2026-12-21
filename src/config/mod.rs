@@ -266,6 +266,17 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthConfig {
+    pub authorization_url: String,
+    pub token_url: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub redirect_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpstreamServerConfig {
     #[serde(flatten)]
     pub transport: UpstreamTransport,
@@ -279,6 +290,8 @@ pub struct UpstreamServerConfig {
     pub required: bool,
     #[serde(default)]
     pub lazy: bool,
+    #[serde(default)]
+    pub oauth: Option<OAuthConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

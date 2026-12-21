@@ -105,6 +105,7 @@ fn stdio_server_cfg(
         tool_filter: ToolFilter::default(),
         required,
         lazy,
+        oauth: None,
     }
 }
 
@@ -164,6 +165,7 @@ async fn http_upstream_forwards_custom_headers_and_bearer_auth() {
             tool_filter: ToolFilter::default(),
             required: true,
             lazy: false,
+            oauth: None,
         },
     )]);
 
@@ -209,6 +211,7 @@ async fn resilient_pool_degrades_optional_failures_and_rejects_required_failures
             tool_filter: ToolFilter::default(),
             required: false,
             lazy: false,
+            oauth: None,
         },
     );
 
@@ -281,7 +284,7 @@ async fn lazy_server_defers_spawn_until_first_call_while_cached_tools_are_search
         Arc::clone(&store),
         servers.clone(),
         None,
-        Arc::new(ResilientUpstreamConnector),
+        Arc::new(ResilientUpstreamConnector::default()),
         None,
     )
     .expect("deferred init");

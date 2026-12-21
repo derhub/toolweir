@@ -324,6 +324,7 @@ fn build_script_fn(
 ) -> NativeFunction {
     let name = script.manifest.name.clone();
     let code = script.code.clone();
+    let inputs = script.manifest.inputs.clone();
     let missing: Vec<String> = script
         .manifest
         .requires_mcp
@@ -344,9 +345,13 @@ fn build_script_fn(
                     .into());
             }
 
+            let arg_json = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
+            if let Err(msg) = validate_script_inputs(name.as_str(), &inputs, &arg_json) {
+                return Err(JsNativeError::typ().with_message(msg).into());
+            }
+
             call_log.borrow_mut().push(format!("scripts.{name}"));
 
-            let arg_json = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
             let arg_literal = serde_json::to_string(&arg_json).map_err(|e| {
                 JsNativeError::error().with_message(format!("serialize script args: {e}"))
             })?;
@@ -358,6 +363,70 @@ fn build_script_fn(
             );
             ctx.eval(Source::from_bytes(wrapped.as_bytes()))
         })
+    }
+}
+
+pub fn validate_script_inputs(
+    script_name: &str,
+    inputs: &BTreeMap<String, InputParamSpec>,
+    args: &Value,
+) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let obj = args.as_object().ok_or_else(|| {
+        format!(
+            "scripts.{script_name}: expected an arguments object, got {}",
+            json_type_name(args)
+        )
+    })?;
+
+    for (param, spec) in inputs {
+        let val = obj.get(param);
+        if val.is_none_or(Value::is_null) {
+            if spec.required {
+                return Err(format!(
+                    "scripts.{script_name}: missing required input '{param}' (expected {})",
+                    spec.param_type
+                ));
+            }
+            continue;
+        }
+        let Some(present) = val else {
+            continue;
+        };
+        if !matches_param_type(&spec.param_type, present) {
+            return Err(format!(
+                "scripts.{script_name}: input '{param}' expected {}, got {}",
+                spec.param_type,
+                json_type_name(present)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn matches_param_type(expected: &str, value: &Value) -> bool {
+    match expected.trim().to_ascii_lowercase().as_str() {
+        "string" => value.is_string(),
+        "number" => value.is_number(),
+        "integer" | "int" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "boolean" | "bool" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "any" | "" => true,
+        _ => true,
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 

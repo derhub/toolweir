@@ -14,9 +14,10 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
 
-use crate::config::{UpstreamServerConfig, UpstreamTransport};
+use crate::auth::load_valid_access_token;
+use crate::config::{OAuthConfig, UpstreamServerConfig, UpstreamTransport};
 use crate::store::{CachedToolRecord, ToolIndexEntry};
-use crate::types::ServerName;
+use crate::types::{AppPaths, ServerName};
 pub use circuit::CircuitBreaker;
 pub use signature::format_compact_signature;
 
@@ -133,8 +134,16 @@ impl UpstreamConnector for RmcpUpstreamConnector {
 }
 
 /// Resilient production connector backed by `RmcpUpstreamPool::connect_resilient` (used by `serve`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ResilientUpstreamConnector;
+#[derive(Debug, Default, Clone)]
+pub struct ResilientUpstreamConnector {
+    paths: Option<AppPaths>,
+}
+
+impl ResilientUpstreamConnector {
+    pub fn with_paths(paths: AppPaths) -> Self {
+        Self { paths: Some(paths) }
+    }
+}
 
 #[async_trait]
 impl UpstreamConnector for ResilientUpstreamConnector {
@@ -143,7 +152,9 @@ impl UpstreamConnector for ResilientUpstreamConnector {
         servers: &BTreeMap<ServerName, UpstreamServerConfig>,
         proxy_url: Option<&str>,
     ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
-        let pool = RmcpUpstreamPool::connect_resilient(servers, proxy_url).await?;
+        let pool =
+            RmcpUpstreamPool::connect_resilient_with_paths(servers, proxy_url, self.paths.clone())
+                .await?;
         Ok(Arc::new(pool))
     }
 }
@@ -171,6 +182,7 @@ struct ServerEntry {
 pub struct RmcpUpstreamPool {
     entries: BTreeMap<ServerName, Arc<ServerEntry>>,
     proxy_url: Option<String>,
+    paths: Option<AppPaths>,
 }
 
 impl RmcpUpstreamPool {
@@ -178,6 +190,7 @@ impl RmcpUpstreamPool {
         Self {
             entries: BTreeMap::new(),
             proxy_url: None,
+            paths: None,
         }
     }
 
@@ -202,6 +215,7 @@ impl RmcpUpstreamPool {
         Self {
             entries,
             proxy_url: proxy_url.map(ToOwned::to_owned),
+            paths: None,
         }
     }
 
@@ -211,7 +225,7 @@ impl RmcpUpstreamPool {
     ) -> Result<Self, UpstreamError> {
         let mut entries = BTreeMap::new();
         for (name, cfg) in servers {
-            let service = connect_one(name, cfg, proxy_url).await?;
+            let service = connect_one(name, cfg, proxy_url, None).await?;
             entries.insert(
                 name.clone(),
                 Arc::new(ServerEntry {
@@ -223,6 +237,7 @@ impl RmcpUpstreamPool {
         Ok(Self {
             entries,
             proxy_url: proxy_url.map(ToOwned::to_owned),
+            paths: None,
         })
     }
 
@@ -233,12 +248,20 @@ impl RmcpUpstreamPool {
         servers: &BTreeMap<ServerName, UpstreamServerConfig>,
         proxy_url: Option<&str>,
     ) -> Result<Self, UpstreamError> {
+        Self::connect_resilient_with_paths(servers, proxy_url, None).await
+    }
+
+    pub async fn connect_resilient_with_paths(
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+        paths: Option<AppPaths>,
+    ) -> Result<Self, UpstreamError> {
         let mut entries = BTreeMap::new();
         for (name, cfg) in servers {
             let slot = if cfg.lazy {
                 ServerSlot::Lazy
             } else {
-                match connect_one(name, cfg, proxy_url).await {
+                match connect_one(name, cfg, proxy_url, paths.as_ref()).await {
                     Ok(service) => ServerSlot::Connected(Arc::new(service)),
                     Err(err) if cfg.required => return Err(err),
                     Err(err) => {
@@ -264,6 +287,7 @@ impl RmcpUpstreamPool {
         Ok(Self {
             entries,
             proxy_url: proxy_url.map(ToOwned::to_owned),
+            paths,
         })
     }
 
@@ -289,7 +313,14 @@ impl RmcpUpstreamPool {
         if let ServerSlot::Connected(client) = &*guard {
             return Ok(Arc::clone(client));
         }
-        match connect_one(server, &entry.cfg, self.proxy_url.as_deref()).await {
+        match connect_one(
+            server,
+            &entry.cfg,
+            self.proxy_url.as_deref(),
+            self.paths.as_ref(),
+        )
+        .await
+        {
             Ok(svc) => {
                 let arc = Arc::new(svc);
                 *guard = ServerSlot::Connected(Arc::clone(&arc));
@@ -310,7 +341,14 @@ impl RmcpUpstreamPool {
         entry: &ServerEntry,
     ) -> Result<Arc<RunningService<RoleClient, ()>>, UpstreamError> {
         let mut guard = entry.slot.lock().await;
-        match connect_one(server, &entry.cfg, self.proxy_url.as_deref()).await {
+        match connect_one(
+            server,
+            &entry.cfg,
+            self.proxy_url.as_deref(),
+            self.paths.as_ref(),
+        )
+        .await
+        {
             Ok(svc) => {
                 let arc = Arc::new(svc);
                 *guard = ServerSlot::Connected(Arc::clone(&arc));
@@ -330,13 +368,14 @@ async fn connect_one(
     name: &ServerName,
     cfg: &UpstreamServerConfig,
     proxy_url: Option<&str>,
+    paths: Option<&AppPaths>,
 ) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
     match &cfg.transport {
         UpstreamTransport::Stdio { command, args, env } => {
             connect_stdio(name, command, args, env).await
         }
         UpstreamTransport::Http { url, headers } => {
-            connect_http(name, url, headers, proxy_url).await
+            connect_http(name, url, headers, cfg.oauth.as_ref(), proxy_url, paths).await
         }
     }
 }
@@ -372,19 +411,23 @@ async fn connect_http(
     name: &ServerName,
     url: &str,
     headers: &BTreeMap<String, String>,
+    oauth: Option<&OAuthConfig>,
     proxy_url: Option<&str>,
+    paths: Option<&AppPaths>,
 ) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
     let mut extra_headers = reqwest::header::HeaderMap::new();
+    let mut has_explicit_auth = false;
 
     for (raw_name, raw_val) in headers {
-        if raw_name.eq_ignore_ascii_case("authorization")
-            && let Some(bearer_token) = raw_val.strip_prefix("Bearer ")
-        {
-            config = config.auth_header(bearer_token.to_owned());
-            continue;
+        if raw_name.eq_ignore_ascii_case("authorization") {
+            has_explicit_auth = true;
+            if let Some(bearer_token) = raw_val.strip_prefix("Bearer ") {
+                config = config.auth_header(bearer_token.to_owned());
+                continue;
+            }
         }
         let header_name =
             reqwest::header::HeaderName::from_bytes(raw_name.as_bytes()).map_err(|err| {
@@ -400,6 +443,21 @@ async fn connect_http(
             }
         })?;
         extra_headers.insert(header_name, header_val);
+    }
+
+    if !has_explicit_auth && let (Some(oauth_cfg), Some(app_paths)) = (oauth, paths) {
+        match load_valid_access_token(app_paths, name, oauth_cfg).await {
+            Ok(Some(access_token)) => {
+                config = config.auth_header(access_token);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(UpstreamError::HttpFailed {
+                    server: name.clone(),
+                    reason: format!("OAuth token load/refresh failed: {err}"),
+                });
+            }
+        }
     }
 
     let transport = build_http_transport(name, config, extra_headers, proxy_url)?;

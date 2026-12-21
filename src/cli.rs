@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
+use crate::auth::{auth_statuses, delete_token, run_pkce_login};
 use crate::config::{ToolweirConfig, VarlockMode, load_resolved_config};
 use crate::doctor::run_doctor;
 use crate::migrate::{apply_migration, parse_mcp_client_config};
@@ -19,11 +20,12 @@ use crate::server::watcher::start_watcher;
 use crate::store::{
     Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
 };
-use crate::types::{AppPaths, AssetName};
+use crate::types::{AppPaths, AssetName, ServerName};
 use crate::upstream::{
     CircuitBreaker, ResilientUpstreamConnector, RmcpUpstreamConnector, RmcpUpstreamPool,
     UpstreamCaller, filter_tools,
 };
+use crate::validate::validate_workspace;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -139,6 +141,40 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Statically validate config.toml, active scripts (including JS syntax), skills, and staging
+    Validate {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage OAuth 2.1 PKCE authentication for remote HTTP MCP servers
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommands {
+    /// Run OAuth 2.1 PKCE browser login for a configured server
+    Login {
+        /// Server name from config.toml with `[servers.<name>.oauth]`
+        server: String,
+        /// Print the authorization URL without attempting to open a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Show authentication status for configured OAuth servers
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove stored OAuth token for a server
+    Logout {
+        /// Server name from config.toml
+        server: String,
+    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -176,6 +212,8 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::ImportMcp { path, apply } => cmd_import_mcp(&paths, &path, apply),
         Commands::Search { query, limit, json } => cmd_search(&paths, &query, limit, json),
         Commands::History { limit, json } => cmd_history(&paths, limit, json),
+        Commands::Validate { json } => cmd_validate(&paths, json),
+        Commands::Auth { command } => cmd_auth(&paths, command).await,
     }
 }
 
@@ -212,7 +250,7 @@ async fn cmd_serve(
         store,
         cfg.servers,
         proxy_url,
-        Arc::new(ResilientUpstreamConnector),
+        Arc::new(ResilientUpstreamConnector::with_paths(paths.clone())),
         None,
     )?;
 
@@ -683,4 +721,76 @@ fn cmd_history(paths: &AppPaths, limit: usize, json_mode: bool) -> anyhow::Resul
         }
     }
     Ok(())
+}
+
+fn cmd_validate(paths: &AppPaths, json_mode: bool) -> anyhow::Result<()> {
+    let report = validate_workspace(paths);
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.format_human());
+    }
+    if !report.ok {
+        bail!("validation found {} issue(s)", report.issues.len());
+    }
+    Ok(())
+}
+
+async fn cmd_auth(paths: &AppPaths, command: AuthCommands) -> anyhow::Result<()> {
+    let cfg = load_raw_config_or_default(paths)?;
+    match command {
+        AuthCommands::Login { server, no_browser } => {
+            let name = ServerName::parse(&server)?;
+            let oauth_cfg = cfg
+                .servers
+                .get(&name)
+                .and_then(|s| s.oauth.as_ref())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("server '{name}' has no [servers.{name}.oauth] section")
+                })?;
+            let token = run_pkce_login(paths, &name, oauth_cfg, !no_browser).await?;
+            println!(
+                "Authenticated '{name}' (refresh_token: {}).",
+                if token.refresh_token.is_some() {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            Ok(())
+        }
+        AuthCommands::Status { json } => {
+            let statuses = auth_statuses(paths, &cfg.servers);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&statuses)?);
+                return Ok(());
+            }
+            if statuses.is_empty() {
+                println!("No servers configured with [servers.<name>.oauth].");
+                return Ok(());
+            }
+            for item in &statuses {
+                println!("{}: {}", item.server, item.status);
+            }
+            Ok(())
+        }
+        AuthCommands::Logout { server } => {
+            let name = ServerName::parse(&server)?;
+            if delete_token(paths, &name)? {
+                println!("Removed stored OAuth token for '{name}'.");
+            } else {
+                println!("No stored OAuth token found for '{name}'.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn load_raw_config_or_default(paths: &AppPaths) -> anyhow::Result<ToolweirConfig> {
+    let cfg_path = paths.config_file();
+    if !cfg_path.exists() {
+        return Ok(ToolweirConfig::default());
+    }
+    let raw = fs::read_to_string(&cfg_path)?;
+    Ok(toml::from_str(&raw)?)
 }

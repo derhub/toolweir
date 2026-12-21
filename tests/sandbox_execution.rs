@@ -612,6 +612,7 @@ fn tool_filter_applies_allow_and_deny_globs_with_deny_precedence() {
             },
             required: false,
             lazy: false,
+            oauth: None,
         },
     )]);
 

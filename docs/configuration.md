@@ -26,6 +26,7 @@ Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server
 - Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s) for transient upstream failures and per-call timeouts.
 - Optional per-server circuit breaker: `circuit_breaker_threshold` (default `0`, disabled) trips the circuit after that many consecutive failures and fast-fails subsequent calls for `circuit_breaker_cooldown_ms` (default `30000`) before allowing a half-open probe.
 - Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`.
+- Optional OAuth 2.1 PKCE (`[servers.<name>.oauth]`): configure `authorization_url`, `token_url`, `client_id`, optional `scopes`, and optional `redirect_port`. Tokens are stored with `0600` permissions under `~/.local/share/toolweir/tokens/<server>.json` (never in `config.toml`) and refreshed automatically when expired.
 
 ## Sandbox Limits & Batching
 
@@ -62,3 +63,5 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 - `toolweir import-mcp <path> [--apply]`: import upstream servers from a Claude Code / Cursor (`mcpServers`) or OpenCode (`mcp`) JSON config into `config.toml` and `.env.schema`, replacing literal secrets with `${VAR_NAME}` placeholders (dry-run by default; `--apply` merges without overwriting existing servers).
 - `toolweir search <query> [--limit <n>] [--json]`: query the local FTS5 index across active scripts, skills, and cached upstream tool signatures directly from the terminal.
 - `toolweir history [--limit <n>] [--json]`: show recent sandbox execution records (status, duration, call chain, and scrubbed error summaries).
+- `toolweir validate [--json]`: statically validate `config.toml`, all active scripts (manifest + JS syntax), all active skills, and all staged proposals (exits 0 when valid, 1 on any issue).
+- `toolweir auth <login <server> [--no-browser] | status [--json] | logout <server>>`: manage OAuth 2.1 PKCE login and stored tokens for remote HTTP MCP servers.

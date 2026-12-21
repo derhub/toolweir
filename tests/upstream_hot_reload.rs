@@ -102,6 +102,7 @@ async fn upstream_hot_reload_adds_removes_skips_unchanged_and_preserves_on_error
             tool_filter: Default::default(),
             required: false,
             lazy: false,
+            oauth: None,
         },
     )]);
 
