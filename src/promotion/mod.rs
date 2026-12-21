@@ -307,7 +307,7 @@ impl Promoter {
         Ok(out)
     }
 
-    pub fn promote_staged(&self, name: &AssetName) -> Result<Vec<PathBuf>, PromotionError> {
+    pub fn load_staged(&self, name: &AssetName) -> Result<StagedProposal, PromotionError> {
         let path = self.paths.staging_dir().join(format!("{name}.json"));
         if !path.exists() {
             return Err(PromotionError::StagedNotFound(name.clone()));
@@ -317,10 +317,13 @@ impl Promoter {
             source,
         })?;
         let staged: StagedProposal =
-            serde_json::from_str(&raw).map_err(|source| AssetError::Json {
-                path: path.clone(),
-                source,
-            })?;
+            serde_json::from_str(&raw).map_err(|source| AssetError::Json { path, source })?;
+        Ok(staged)
+    }
+
+    pub fn promote_staged(&self, name: &AssetName) -> Result<Vec<PathBuf>, PromotionError> {
+        let path = self.paths.staging_dir().join(format!("{name}.json"));
+        let staged = self.load_staged(name)?;
         let files = self.commit_active(&staged.proposal)?;
         let _ = fs::remove_file(&path);
         Ok(files)

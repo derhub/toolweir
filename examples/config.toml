@@ -6,6 +6,7 @@ timeout_ms = 30000
 upstream_timeout_ms = 15000
 max_concurrent_calls = 8
 max_log_bytes = 65536
+max_result_bytes = 65536
 
 [varlock]
 bin = "varlock"
@@ -26,3 +27,5 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 # transport = "http"
 # url = "https://mcp.example.com/mcp"
 # headers = { Authorization = "Bearer ${REMOTE_API_TOKEN}" }
+# max_retries = 2
+# retry_backoff_ms = 200

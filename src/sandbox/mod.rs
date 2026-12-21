@@ -2,7 +2,7 @@ pub mod bridge;
 pub mod executor;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{SandboxLimits, SecretScrubber};
+use crate::config::{RetryPolicy, SandboxLimits, SecretScrubber};
 use crate::promotion::{ApprovalGate, Promoter};
 use crate::store::{PatternHint, Store, load_active_scripts};
 use crate::types::{AppPaths, ServerName};
@@ -37,6 +37,13 @@ pub enum SandboxError {
     JsException(String),
     #[error("JavaScript promise did not settle")]
     UnresolvedPromise,
+    #[error(
+        "sandbox result size ({actual_bytes} bytes) exceeds max_result_bytes ({max_bytes} bytes); filter or summarize the data in JavaScript before returning"
+    )]
+    ResultTooLarge {
+        actual_bytes: usize,
+        max_bytes: usize,
+    },
     #[error("sandbox worker thread failed: {0}")]
     WorkerFailed(String),
 }
@@ -90,18 +97,21 @@ impl Sandbox {
             self.limits.clone(),
             self.scrubber.clone(),
             Arc::clone(&self.upstream),
+            BTreeMap::new(),
             tools,
             gate,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_with_snapshot(
         &self,
         code: &str,
         limits: SandboxLimits,
         scrubber: SecretScrubber,
         upstream: Arc<dyn UpstreamCaller>,
+        retry_policies: BTreeMap<ServerName, RetryPolicy>,
         tools: Vec<UpstreamTool>,
         gate: Arc<dyn ApprovalGate>,
     ) -> Result<ExecuteOutput, SandboxError> {
@@ -110,6 +120,7 @@ impl Sandbox {
             .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
         let available_servers: BTreeSet<ServerName> =
             tools.iter().map(|t| t.server.clone()).collect();
+        let max_result_bytes = limits.max_result_bytes;
 
         let run_input = IsolatedRunInput {
             code: code.to_owned(),
@@ -118,6 +129,7 @@ impl Sandbox {
             active_scripts,
             available_servers,
             upstream,
+            retry_policies: Arc::new(retry_policies),
             scrubber: scrubber.clone(),
             promotion: Arc::clone(&self.promotion),
             gate,
@@ -136,6 +148,7 @@ impl Sandbox {
         match run_result {
             Ok((raw_value, raw_logs, calls)) => {
                 let value = scrubber.scrub_json(&raw_value);
+                enforce_result_size_cap(&value, max_result_bytes)?;
                 let logs: Vec<String> = raw_logs
                     .into_iter()
                     .map(|line| scrubber.scrub_str(&line))
@@ -158,6 +171,19 @@ impl Sandbox {
     }
 }
 
+fn enforce_result_size_cap(value: &Value, max_bytes: usize) -> Result<(), SandboxError> {
+    let actual_bytes = serde_json::to_vec(value)
+        .map(|v| v.len())
+        .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
+    if actual_bytes > max_bytes {
+        return Err(SandboxError::ResultTooLarge {
+            actual_bytes,
+            max_bytes,
+        });
+    }
+    Ok(())
+}
+
 struct IsolatedRunInput {
     code: String,
     limits: SandboxLimits,
@@ -165,6 +191,7 @@ struct IsolatedRunInput {
     active_scripts: Vec<crate::store::ScriptAsset>,
     available_servers: BTreeSet<ServerName>,
     upstream: Arc<dyn UpstreamCaller>,
+    retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
     scrubber: SecretScrubber,
     promotion: Arc<Promoter>,
     gate: Arc<dyn ApprovalGate>,
@@ -253,6 +280,7 @@ fn build_sandbox_context(
             scrubber: input.scrubber.clone(),
             upstream_timeout_ms: input.limits.upstream_timeout_ms,
             concurrency,
+            retry_policies: Arc::clone(&input.retry_policies),
             call_log: Rc::clone(&calls),
         },
     )

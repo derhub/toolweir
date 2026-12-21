@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -5,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use toolweir::config::{SandboxLimits, SecretScrubber};
+use toolweir::config::{RetryPolicy, SandboxLimits, SecretScrubber};
 use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
 use toolweir::sandbox::{Sandbox, SandboxError};
 use toolweir::store::Store;
@@ -351,4 +352,140 @@ async fn per_call_upstream_timeout_rejects_slow_call_without_killing_execute() {
     );
     assert_eq!(out.value["fastStatus"], json!("fulfilled"));
     assert_eq!(out.value["fastValue"], json!({ "items": [1, 2] }));
+}
+
+#[tokio::test]
+async fn execute_rejects_result_exceeding_max_result_bytes() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let limits = SandboxLimits {
+        max_result_bytes: 64,
+        ..SandboxLimits::default()
+    };
+    let (sandbox, _store, _upstream, tools) = make_sandbox(paths, limits, 0);
+    let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
+
+    let err = sandbox
+        .execute("return { payload: 'x'.repeat(128) };", tools, gate)
+        .await
+        .expect_err("oversized result must fail");
+
+    match err {
+        SandboxError::ResultTooLarge {
+            actual_bytes,
+            max_bytes,
+        } => {
+            assert_eq!(max_bytes, 64);
+            assert!(actual_bytes > 64, "actual_bytes was {actual_bytes}");
+            assert!(
+                SandboxError::ResultTooLarge {
+                    actual_bytes,
+                    max_bytes
+                }
+                .to_string()
+                .contains("exceeds max_result_bytes (64 bytes)")
+            );
+        }
+        other => panic!("expected ResultTooLarge, got {other:?}"),
+    }
+}
+
+struct FlakyUpstream {
+    fail_times: usize,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl UpstreamCaller for FlakyUpstream {
+    async fn list_tools(&self) -> Result<Vec<UpstreamTool>, UpstreamError> {
+        Ok(vec![UpstreamTool {
+            server: ServerName::parse("flaky").unwrap(),
+            name: "ping".to_owned(),
+            description: "Fails N times then succeeds".to_owned(),
+            input_schema: json!({ "type": "object" }),
+        }])
+    }
+
+    async fn call_tool(
+        &self,
+        server: &ServerName,
+        tool: &str,
+        _arguments: Value,
+    ) -> Result<Value, UpstreamError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempt <= self.fail_times {
+            return Err(UpstreamError::CallFailed {
+                server: server.clone(),
+                tool: tool.to_owned(),
+                reason: format!("transient 503 on attempt {attempt}"),
+            });
+        }
+        Ok(json!({ "ok": true, "attempt": attempt }))
+    }
+}
+
+#[tokio::test]
+async fn upstream_call_retries_transient_errors_when_configured_and_respects_zero_default() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let store = Arc::new(Store::open(&paths.db_file()).expect("store"));
+    let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
+    let flaky = Arc::new(FlakyUpstream {
+        fail_times: 2,
+        attempts: AtomicUsize::new(0),
+    });
+    let tools = flaky.list_tools().await.unwrap();
+    let sandbox = Sandbox::new(
+        paths,
+        SandboxLimits::default(),
+        SecretScrubber::new(Vec::<String>::new()),
+        store,
+        flaky.clone(),
+        promoter,
+    );
+    let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
+
+    let err_default = sandbox
+        .execute(
+            "return await mcp.flaky.ping({});",
+            tools.clone(),
+            gate.clone(),
+        )
+        .await
+        .expect_err("default max_retries=0 must not retry");
+    assert!(
+        err_default
+            .to_string()
+            .contains("transient 503 on attempt 1"),
+        "unexpected error: {err_default}"
+    );
+    assert_eq!(flaky.attempts.load(Ordering::SeqCst), 1);
+
+    flaky.attempts.store(0, Ordering::SeqCst);
+    let policies = BTreeMap::from([(
+        ServerName::parse("flaky").unwrap(),
+        RetryPolicy {
+            max_retries: 2,
+            retry_backoff_ms: 10,
+        },
+    )]);
+    let out = sandbox
+        .execute_with_snapshot(
+            "return await mcp.flaky.ping({});",
+            SandboxLimits::default(),
+            SecretScrubber::new(Vec::<String>::new()),
+            flaky.clone(),
+            policies,
+            tools,
+            gate,
+        )
+        .await
+        .expect("should succeed on 3rd attempt");
+
+    assert_eq!(out.value, json!({ "ok": true, "attempt": 3 }));
+    assert_eq!(flaky.attempts.load(Ordering::SeqCst), 3);
 }

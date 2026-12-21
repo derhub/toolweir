@@ -22,6 +22,7 @@ Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server
 
 - `transport = "stdio"`: spawns a local child process with `command`, `args`, and resolved `env`.
 - `transport = "http"`: connects to a Streamable HTTP MCP server at `url` with resolved `headers`.
+- Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s) for transient upstream failures and per-call timeouts.
 
 ## Sandbox Limits & Batching
 
@@ -30,6 +31,7 @@ Configure execution bounds under `[sandbox]` in `config.toml`:
 - `timeout_ms` (default `30000`): overall wall-clock timeout for a single `execute` call.
 - `upstream_timeout_ms` (default `15000`): per-call timeout for each `mcp.<server>.<tool>(args)` invocation; rejects only that promise so scripts can handle partial failures with `try/catch` or `Promise.allSettled`.
 - `max_concurrent_calls` (default `8`): maximum number of in-flight `mcp.*` calls allowed concurrently during `Promise.all` batching.
+- `max_result_bytes` (default `65536`): maximum serialized byte size of the JSON value returned by `execute`; oversized returns fail with an error instructing the script to filter or summarize in JS.
 - `max_loop_iterations`, `max_recursion_limit`, `max_stack_size`, `max_log_bytes`: synchronous execution and log-buffer caps.
 
 ## Secrets & Varlock Modes
@@ -52,3 +54,4 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 - `toolweir review [name] [--approve | --discard]`: inspect, approve (committing atomically and refreshing search), or discard staged proposals.
 - `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.
 - `toolweir doctor [--json]`: verify config and secret resolution, Varlock/proxy setup, SQLite FTS5 + active assets, and live upstream MCP server reachability (exits 0 on pass/warn, 1 on any error, never prints secret values).
+- `toolweir run <script> [--args '<json>'] [--staged]`: execute an active script from `scripts/` (or a quarantined draft from `staging/` with `--staged`) directly from the terminal against configured upstreams and print JSON output to stdout.

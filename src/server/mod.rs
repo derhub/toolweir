@@ -159,6 +159,15 @@ pub struct RuntimeSnapshot {
     pub proxy_url: Option<String>,
 }
 
+impl RuntimeSnapshot {
+    pub fn retry_policies(&self) -> BTreeMap<ServerName, crate::config::RetryPolicy> {
+        self.servers_cfg
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.retry))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReloadSummary {
     pub scripts_count: usize,
@@ -318,6 +327,7 @@ impl ToolweirServer {
             } else if let Ok(mut guard) = self.snapshot.write() {
                 guard.limits = cfg.sandbox;
                 guard.scrubber = scrubber;
+                guard.servers_cfg = cfg.servers;
             }
             config_reloaded = true;
         }
@@ -444,6 +454,7 @@ impl ToolweirServer {
             .map_err(|_| McpError::internal_error("runtime snapshot poisoned", None))?
             .clone();
 
+        let retry_policies = snap.retry_policies();
         match self
             .sandbox
             .execute_with_snapshot(
@@ -451,6 +462,7 @@ impl ToolweirServer {
                 snap.limits,
                 snap.scrubber,
                 snap.upstream,
+                retry_policies,
                 snap.tools,
                 gate,
             )

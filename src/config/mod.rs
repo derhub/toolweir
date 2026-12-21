@@ -55,6 +55,8 @@ pub struct SandboxLimits {
     pub max_concurrent_calls: usize,
     #[serde(default = "default_max_log_bytes")]
     pub max_log_bytes: usize,
+    #[serde(default = "default_max_result_bytes")]
+    pub max_result_bytes: usize,
 }
 
 fn default_loop_iterations() -> u64 {
@@ -78,6 +80,9 @@ fn default_max_concurrent_calls() -> usize {
 fn default_max_log_bytes() -> usize {
     65_536
 }
+fn default_max_result_bytes() -> usize {
+    65_536
+}
 
 impl Default for SandboxLimits {
     fn default() -> Self {
@@ -89,6 +94,7 @@ impl Default for SandboxLimits {
             upstream_timeout_ms: default_upstream_timeout_ms(),
             max_concurrent_calls: default_max_concurrent_calls(),
             max_log_bytes: default_max_log_bytes(),
+            max_result_bytes: default_max_result_bytes(),
         }
     }
 }
@@ -154,10 +160,33 @@ pub enum UpstreamTransport {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetryPolicy {
+    #[serde(default)]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    200
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 0,
+            retry_backoff_ms: default_retry_backoff_ms(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpstreamServerConfig {
     #[serde(flatten)]
     pub transport: UpstreamTransport,
+    #[serde(flatten, default)]
+    pub retry: RetryPolicy,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -168,6 +197,15 @@ pub struct ToolweirConfig {
     pub varlock: VarlockConfig,
     #[serde(default)]
     pub servers: BTreeMap<ServerName, UpstreamServerConfig>,
+}
+
+impl ToolweirConfig {
+    pub fn retry_policies(&self) -> BTreeMap<ServerName, RetryPolicy> {
+        self.servers
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.retry))
+            .collect()
+    }
 }
 
 /// Loads `config.toml` (or defaults if missing), resolves `${VAR}` placeholders via Varlock + env,

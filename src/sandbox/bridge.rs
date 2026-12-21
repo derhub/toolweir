@@ -16,11 +16,11 @@ use boa_engine::{
 };
 use serde_json::Value;
 
-use crate::config::SecretScrubber;
+use crate::config::{RetryPolicy, SecretScrubber};
 use crate::promotion::{ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset};
 use crate::types::{AssetName, ServerName};
-use crate::upstream::{UpstreamCaller, UpstreamTool};
+use crate::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
 
 /// Bounded in-memory log buffer for `console.log`/`warn`/`error`.
 pub struct LogBuffer {
@@ -105,6 +105,7 @@ pub struct McpBindingConfig {
     pub scrubber: SecretScrubber,
     pub upstream_timeout_ms: u64,
     pub concurrency: Arc<Semaphore>,
+    pub retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
     pub call_log: Rc<RefCell<Vec<String>>>,
 }
 
@@ -146,6 +147,7 @@ fn build_mcp_tool_fn(
     let scrubber = cfg.scrubber.clone();
     let timeout_ms = cfg.upstream_timeout_ms;
     let concurrency = Arc::clone(&cfg.concurrency);
+    let retry_policy = cfg.retry_policies.get(&server).copied().unwrap_or_default();
     let call_log = Rc::clone(&cfg.call_log);
 
     // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
@@ -166,7 +168,14 @@ fn build_mcp_tool_fn(
             ctx.enqueue_job(
                 NativeAsyncJob::new(async move |ctx_cell| {
                     let result = invoke_upstream_tool(
-                        caller, sem, timeout_ms, &srv, &tname, json_args, &scrub,
+                        caller,
+                        sem,
+                        timeout_ms,
+                        retry_policy,
+                        &srv,
+                        &tname,
+                        json_args,
+                        &scrub,
                     )
                     .await;
                     let mut ctx_ref = ctx_cell.borrow_mut();
@@ -181,29 +190,61 @@ fn build_mcp_tool_fn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn invoke_upstream_tool(
     caller: Arc<dyn UpstreamCaller>,
     semaphore: Arc<Semaphore>,
     timeout_ms: u64,
+    retry_policy: RetryPolicy,
     server: &ServerName,
     tool_name: &str,
     args: Value,
     scrubber: &SecretScrubber,
 ) -> Result<Value, String> {
-    let _permit = semaphore
-        .acquire_owned()
-        .await
-        .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
+    let total_attempts = retry_policy.max_retries.saturating_add(1);
 
-    let timeout_dur = Duration::from_millis(timeout_ms);
-    let timed = tokio::time::timeout(timeout_dur, caller.call_tool(server, tool_name, args)).await;
-    match timed {
-        Ok(Ok(val)) => Ok(scrubber.scrub_json(&val)),
-        Ok(Err(err)) => Err(scrubber.scrub_str(&err.to_string())),
-        Err(_) => Err(format!(
-            "upstream call mcp.{server}.{tool_name} timed out after {timeout_ms}ms"
-        )),
+    for attempt in 0..total_attempts {
+        let _permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
+
+        let timeout_dur = Duration::from_millis(timeout_ms);
+        let timed = tokio::time::timeout(
+            timeout_dur,
+            caller.call_tool(server, tool_name, args.clone()),
+        )
+        .await;
+        drop(_permit);
+
+        let (err_msg, retryable) = match timed {
+            Ok(Ok(val)) => return Ok(scrubber.scrub_json(&val)),
+            Ok(Err(UpstreamError::UnknownServer(s))) => (
+                scrubber.scrub_str(&UpstreamError::UnknownServer(s).to_string()),
+                false,
+            ),
+            Ok(Err(err)) => (scrubber.scrub_str(&err.to_string()), true),
+            Err(_) => (
+                format!("upstream call mcp.{server}.{tool_name} timed out after {timeout_ms}ms"),
+                true,
+            ),
+        };
+
+        let has_more_attempts = attempt + 1 < total_attempts;
+        if !retryable || !has_more_attempts {
+            return Err(err_msg);
+        }
+
+        let backoff_ms = retry_policy
+            .retry_backoff_ms
+            .saturating_mul(1u64 << attempt.min(10))
+            .min(30_000);
+        if backoff_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+        }
     }
+
+    Err(format!("upstream call mcp.{server}.{tool_name} failed"))
 }
 
 fn settle_js_result(

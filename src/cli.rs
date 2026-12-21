@@ -8,9 +8,10 @@ use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::load_resolved_config;
+use crate::config::{VarlockMode, load_resolved_config};
 use crate::doctor::run_doctor;
-use crate::promotion::Promoter;
+use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
+use crate::sandbox::Sandbox;
 use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
@@ -18,7 +19,7 @@ use crate::store::{
     Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
 };
 use crate::types::{AppPaths, AssetName};
-use crate::upstream::{RmcpUpstreamConnector, RmcpUpstreamPool};
+use crate::upstream::{RmcpUpstreamConnector, RmcpUpstreamPool, UpstreamCaller};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -86,6 +87,17 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Run an active (or --staged) script directly from the terminal
+    Run {
+        /// Script name (without extension)
+        name: String,
+        /// JSON object passed as `args` to the script (defaults to `{}`)
+        #[arg(long)]
+        args: Option<String>,
+        /// Run a quarantined draft from staging/ without promoting it
+        #[arg(long)]
+        staged: bool,
+    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -116,6 +128,9 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Import { path } => cmd_import(&paths, &path),
         Commands::Doctor { json } => cmd_doctor(&paths, json).await,
         Commands::Init { force } => cmd_init(&paths, force),
+        Commands::Run { name, args, staged } => {
+            cmd_run(&paths, &name, args.as_deref(), staged).await
+        }
     }
 }
 
@@ -365,4 +380,87 @@ fn cmd_init(paths: &AppPaths, force: bool) -> anyhow::Result<()> {
         }))?
     );
     Ok(())
+}
+
+async fn cmd_run(
+    paths: &AppPaths,
+    raw_name: &str,
+    raw_args: Option<&str>,
+    staged: bool,
+) -> anyhow::Result<()> {
+    let name = AssetName::parse(raw_name)?;
+    let args_json: serde_json::Value = match raw_args {
+        Some(text) => {
+            serde_json::from_str(text).with_context(|| format!("invalid --args JSON: {text}"))?
+        }
+        None => serde_json::json!({}),
+    };
+    let arg_literal = serde_json::to_string(&args_json)?;
+
+    let (cfg, scrubber) = load_resolved_config(paths, None)?;
+    let proxy_url = (cfg.varlock.mode == VarlockMode::Proxy)
+        .then_some(cfg.varlock.proxy_url.as_deref())
+        .flatten();
+    let upstream: Arc<dyn UpstreamCaller> =
+        Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url).await?);
+    let tools = upstream.list_tools().await?;
+
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
+    let code = load_runnable_script_code(paths, &promoter, &name, &arg_literal, staged)?;
+
+    let sandbox = Sandbox::new(
+        paths.clone(),
+        cfg.sandbox.clone(),
+        scrubber.clone(),
+        store,
+        Arc::clone(&upstream),
+        promoter,
+    );
+    let output = sandbox
+        .execute_with_snapshot(
+            &code,
+            cfg.sandbox.clone(),
+            scrubber,
+            upstream,
+            cfg.retry_policies(),
+            tools,
+            Arc::new(NativePromptGate::new()),
+        )
+        .await?;
+
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+fn load_runnable_script_code(
+    paths: &AppPaths,
+    promoter: &Promoter,
+    name: &AssetName,
+    arg_literal: &str,
+    staged: bool,
+) -> anyhow::Result<String> {
+    if !staged {
+        let scripts = load_active_scripts(paths)?;
+        if !scripts.iter().any(|s| &s.manifest.name == name) {
+            bail!(
+                "active script '{name}' not found in {} (pass --staged to run a draft from staging/)",
+                paths.scripts_dir().display()
+            );
+        }
+        return Ok(format!("return await scripts.{name}({arg_literal});"));
+    }
+
+    let staged_record = promoter.load_staged(name)?;
+    let script_code = match staged_record.proposal.kind {
+        ProposalKind::Script { code } | ProposalKind::Both { code, .. } => code,
+        ProposalKind::Skill { .. } => {
+            bail!(
+                "staged proposal '{name}' is a skill (markdown playbook), not an executable script"
+            )
+        }
+    };
+    Ok(format!(
+        "return await (async (args) => {{\n{script_code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})({arg_literal});"
+    ))
 }
