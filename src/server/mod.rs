@@ -23,10 +23,12 @@ use crate::promotion::{
     ApprovalDecision, ApprovalGate, NativePromptGate, Promoter, PromotionError, Proposal,
     ProposalKind,
 };
-use crate::sandbox::Sandbox;
+use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::store::{Store, load_active_scripts, load_active_skills};
 use crate::types::{AppPaths, ServerName};
-use crate::upstream::{UpstreamCaller, UpstreamConnector, UpstreamTool};
+use crate::upstream::{
+    CircuitBreaker, UpstreamCaller, UpstreamConnector, UpstreamTool, filter_tools,
+};
 
 #[derive(Debug, Deserialize)]
 struct SearchArgs {
@@ -160,11 +162,20 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
-    pub fn retry_policies(&self) -> BTreeMap<ServerName, crate::config::RetryPolicy> {
-        self.servers_cfg
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.retry))
-            .collect()
+    pub fn execution_policies(&self, circuit_breaker: Arc<CircuitBreaker>) -> ExecutionPolicies {
+        ExecutionPolicies {
+            retry_policies: self
+                .servers_cfg
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.retry))
+                .collect(),
+            circuit_breakers: self
+                .servers_cfg
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
+                .collect(),
+            circuit_breaker,
+        }
     }
 }
 
@@ -184,6 +195,7 @@ pub struct ToolweirServer {
     store: Arc<Store>,
     sandbox: Arc<Sandbox>,
     snapshot: Arc<RwLock<RuntimeSnapshot>>,
+    circuit_breaker: Arc<CircuitBreaker>,
     connector: Option<Arc<dyn UpstreamConnector>>,
     gate_override: Option<Arc<dyn ApprovalGate>>,
 }
@@ -229,7 +241,7 @@ impl ToolweirServer {
         let skills = load_active_skills(&paths)?;
         store.replace_skills(&skills)?;
 
-        let upstream_tools = upstream.list_tools().await?;
+        let upstream_tools = filter_tools(&servers_cfg, upstream.list_tools().await?);
         let index_entries: Vec<_> = upstream_tools
             .iter()
             .map(UpstreamTool::to_index_entry)
@@ -259,6 +271,7 @@ impl ToolweirServer {
             store,
             sandbox,
             snapshot,
+            circuit_breaker: Arc::new(CircuitBreaker::new()),
             connector,
             gate_override,
         })
@@ -310,7 +323,7 @@ impl ToolweirServer {
                 let new_upstream = connector
                     .connect(&cfg.servers, new_proxy.as_deref())
                     .await?;
-                let new_tools = new_upstream.list_tools().await?;
+                let new_tools = filter_tools(&cfg.servers, new_upstream.list_tools().await?);
                 let entries: Vec<_> = new_tools.iter().map(UpstreamTool::to_index_entry).collect();
                 self.store.replace_tools(&entries)?;
                 tools_count = new_tools.len();
@@ -454,7 +467,7 @@ impl ToolweirServer {
             .map_err(|_| McpError::internal_error("runtime snapshot poisoned", None))?
             .clone();
 
-        let retry_policies = snap.retry_policies();
+        let policies = snap.execution_policies(Arc::clone(&self.circuit_breaker));
         match self
             .sandbox
             .execute_with_snapshot(
@@ -462,7 +475,7 @@ impl ToolweirServer {
                 snap.limits,
                 snap.scrubber,
                 snap.upstream,
-                retry_policies,
+                policies,
                 snap.tools,
                 gate,
             )

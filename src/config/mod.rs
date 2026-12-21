@@ -181,12 +181,100 @@ impl Default for RetryPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CircuitBreakerConfig {
+    #[serde(default)]
+    pub circuit_breaker_threshold: u32,
+    #[serde(default = "default_circuit_breaker_cooldown_ms")]
+    pub circuit_breaker_cooldown_ms: u64,
+}
+
+fn default_circuit_breaker_cooldown_ms() -> u64 {
+    30_000
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            circuit_breaker_threshold: 0,
+            circuit_breaker_cooldown_ms: default_circuit_breaker_cooldown_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolFilter {
+    #[serde(default)]
+    pub allow_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+}
+
+impl ToolFilter {
+    pub fn is_allowed(&self, tool_name: &str) -> bool {
+        if self
+            .deny_tools
+            .iter()
+            .any(|pat| glob_matches(pat, tool_name))
+        {
+            return false;
+        }
+        if self.allow_tools.is_empty() {
+            return true;
+        }
+        self.allow_tools
+            .iter()
+            .any(|pat| glob_matches(pat, tool_name))
+    }
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let mut remainder = text;
+    if let Some(first) = parts.first()
+        && !first.is_empty()
+    {
+        let Some(rest) = remainder.strip_prefix(first) else {
+            return false;
+        };
+        remainder = rest;
+    }
+    if let Some(last) = parts.last()
+        && !last.is_empty()
+    {
+        let Some(rest) = remainder.strip_suffix(last) else {
+            return false;
+        };
+        remainder = rest;
+    }
+    for mid in &parts[1..parts.len() - 1] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(idx) = remainder.find(mid) else {
+            return false;
+        };
+        remainder = &remainder[idx + mid.len()..];
+    }
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpstreamServerConfig {
     #[serde(flatten)]
     pub transport: UpstreamTransport,
     #[serde(flatten, default)]
     pub retry: RetryPolicy,
+    #[serde(flatten, default)]
+    pub circuit_breaker: CircuitBreakerConfig,
+    #[serde(flatten, default)]
+    pub tool_filter: ToolFilter,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,6 +292,13 @@ impl ToolweirConfig {
         self.servers
             .iter()
             .map(|(name, cfg)| (name.clone(), cfg.retry))
+            .collect()
+    }
+
+    pub fn circuit_breakers(&self) -> BTreeMap<ServerName, CircuitBreakerConfig> {
+        self.servers
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
             .collect()
     }
 }

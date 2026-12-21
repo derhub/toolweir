@@ -29,3 +29,7 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 # headers = { Authorization = "Bearer ${REMOTE_API_TOKEN}" }
 # max_retries = 2
 # retry_backoff_ms = 200
+# circuit_breaker_threshold = 5
+# circuit_breaker_cooldown_ms = 30000
+# allow_tools = ["list_*", "get_*"]
+# deny_tools = ["*_delete*", "drop_*"]

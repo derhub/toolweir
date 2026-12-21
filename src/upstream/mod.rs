@@ -1,3 +1,4 @@
+pub mod circuit;
 pub mod signature;
 
 use std::collections::BTreeMap;
@@ -16,7 +17,23 @@ use tokio::process::Command;
 use crate::config::{UpstreamServerConfig, UpstreamTransport};
 use crate::store::ToolIndexEntry;
 use crate::types::ServerName;
+pub use circuit::CircuitBreaker;
 pub use signature::format_compact_signature;
+
+/// Filters discovered upstream tools against each server's `allow_tools`/`deny_tools` rules.
+pub fn filter_tools(
+    servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+    tools: Vec<UpstreamTool>,
+) -> Vec<UpstreamTool> {
+    tools
+        .into_iter()
+        .filter(|tool| {
+            servers
+                .get(&tool.server)
+                .is_none_or(|cfg| cfg.tool_filter.is_allowed(&tool.name))
+        })
+        .collect()
+}
 
 #[derive(Debug, Error)]
 pub enum UpstreamError {

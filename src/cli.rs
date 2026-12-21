@@ -11,7 +11,7 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{VarlockMode, load_resolved_config};
 use crate::doctor::run_doctor;
 use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
-use crate::sandbox::Sandbox;
+use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
@@ -19,7 +19,9 @@ use crate::store::{
     Store, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
 };
 use crate::types::{AppPaths, AssetName};
-use crate::upstream::{RmcpUpstreamConnector, RmcpUpstreamPool, UpstreamCaller};
+use crate::upstream::{
+    CircuitBreaker, RmcpUpstreamConnector, RmcpUpstreamPool, UpstreamCaller, filter_tools,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -98,6 +100,15 @@ pub enum Commands {
         #[arg(long)]
         staged: bool,
     },
+    /// Show call telemetry, top tools, and workflow promotion candidates
+    Stats {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of top calls and sequences to display
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -131,6 +142,7 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Run { name, args, staged } => {
             cmd_run(&paths, &name, args.as_deref(), staged).await
         }
+        Commands::Stats { json, limit } => cmd_stats(&paths, json, limit),
     }
 }
 
@@ -403,7 +415,7 @@ async fn cmd_run(
         .flatten();
     let upstream: Arc<dyn UpstreamCaller> =
         Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url).await?);
-    let tools = upstream.list_tools().await?;
+    let tools = filter_tools(&cfg.servers, upstream.list_tools().await?);
 
     let store = Arc::new(Store::open(&paths.db_file())?);
     let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
@@ -417,13 +429,18 @@ async fn cmd_run(
         Arc::clone(&upstream),
         promoter,
     );
+    let policies = ExecutionPolicies {
+        retry_policies: cfg.retry_policies(),
+        circuit_breakers: cfg.circuit_breakers(),
+        circuit_breaker: Arc::new(CircuitBreaker::new()),
+    };
     let output = sandbox
         .execute_with_snapshot(
             &code,
             cfg.sandbox.clone(),
             scrubber,
             upstream,
-            cfg.retry_policies(),
+            policies,
             tools,
             Arc::new(NativePromptGate::new()),
         )
@@ -463,4 +480,58 @@ fn load_runnable_script_code(
     Ok(format!(
         "return await (async (args) => {{\n{script_code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})({arg_literal});"
     ))
+}
+
+fn cmd_stats(paths: &AppPaths, json_mode: bool, limit: usize) -> anyhow::Result<()> {
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    let telemetry = store.telemetry_stats(limit)?;
+    let scripts_count = load_active_scripts(paths)?.len();
+    let skills_count = load_active_skills(paths)?.len();
+    let staged_count = Promoter::new(paths.clone(), Arc::clone(&store))
+        .list_staged()?
+        .len();
+
+    if json_mode {
+        let report = serde_json::json!({
+            "active_scripts": scripts_count,
+            "active_skills": skills_count,
+            "staged_proposals": staged_count,
+            "telemetry": telemetry,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!(
+        "Assets: {} script(s), {} skill(s), {} staged",
+        scripts_count, skills_count, staged_count
+    );
+    println!(
+        "Runs: {} total ({} succeeded, {} failed)",
+        telemetry.total_runs, telemetry.succeeded_runs, telemetry.failed_runs
+    );
+
+    println!("\nTop calls:");
+    if telemetry.top_calls.is_empty() {
+        println!("  (none)");
+    } else {
+        for item in &telemetry.top_calls {
+            println!("  {:>4}  {}", item.count, item.call);
+        }
+    }
+
+    println!("\nTop sequences:");
+    if telemetry.top_sequences.is_empty() {
+        println!("  (none)");
+    } else {
+        for seq in &telemetry.top_sequences {
+            let tag = if seq.promotion_candidate {
+                " [candidate]"
+            } else {
+                ""
+            };
+            println!("  {:>4}x  {}{}", seq.run_count, seq.steps.join(" -> "), tag);
+        }
+    }
+    Ok(())
 }

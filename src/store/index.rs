@@ -217,6 +217,100 @@ impl Store {
             Ok(None)
         }
     }
+
+    pub fn telemetry_stats(&self, limit: usize) -> Result<TelemetryStats, StoreError> {
+        let cap = limit.clamp(1, 100);
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+
+        let mut total_runs = 0u64;
+        let mut succeeded_runs = 0u64;
+        let mut failed_runs = 0u64;
+        let mut call_counts: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        let mut seq_counts: std::collections::BTreeMap<String, (Vec<String>, u64)> =
+            std::collections::BTreeMap::new();
+
+        let mut stmt =
+            conn.prepare("SELECT sequence_hash, steps_json, succeeded FROM call_sequences")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i32>(2)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (hash, steps_json, succeeded) = row?;
+            total_runs += 1;
+            let steps: Vec<String> = serde_json::from_str(&steps_json).unwrap_or_default();
+            for step in &steps {
+                *call_counts.entry(step.clone()).or_insert(0) += 1;
+            }
+            if succeeded != 0 {
+                succeeded_runs += 1;
+                let entry = seq_counts.entry(hash).or_insert_with(|| (steps, 0));
+                entry.1 += 1;
+            } else {
+                failed_runs += 1;
+            }
+        }
+
+        let mut top_calls: Vec<ToolCallStat> = call_counts
+            .into_iter()
+            .map(|(call, count)| ToolCallStat { call, count })
+            .collect();
+        top_calls.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.call.cmp(&b.call)));
+        top_calls.truncate(cap);
+
+        let mut top_sequences: Vec<SequenceStat> = seq_counts
+            .into_values()
+            .map(|(steps, run_count)| {
+                let promotion_candidate = run_count >= 2 || steps.len() >= 3;
+                SequenceStat {
+                    steps,
+                    run_count,
+                    promotion_candidate,
+                }
+            })
+            .collect();
+        top_sequences.sort_by(|a, b| {
+            b.run_count
+                .cmp(&a.run_count)
+                .then_with(|| b.steps.len().cmp(&a.steps.len()))
+        });
+        top_sequences.truncate(cap);
+
+        Ok(TelemetryStats {
+            total_runs,
+            succeeded_runs,
+            failed_runs,
+            top_calls,
+            top_sequences,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallStat {
+    pub call: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceStat {
+    pub steps: Vec<String>,
+    pub run_count: u64,
+    pub promotion_candidate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryStats {
+    pub total_runs: u64,
+    pub succeeded_runs: u64,
+    pub failed_runs: u64,
+    pub top_calls: Vec<ToolCallStat>,
+    pub top_sequences: Vec<SequenceStat>,
 }
 
 fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {

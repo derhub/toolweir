@@ -11,7 +11,9 @@ pub use assets::{
     AssetError, InputParamSpec, ScriptAsset, ScriptManifest, SkillAsset, atomic_write,
     load_active_scripts, load_active_skills, parse_skill_markdown, render_skill_markdown,
 };
-pub use index::{IndexKind, PatternHint, SearchHit, ToolIndexEntry};
+pub use index::{
+    IndexKind, PatternHint, SearchHit, SequenceStat, TelemetryStats, ToolCallStat, ToolIndexEntry,
+};
 
 #[derive(Debug, Error)]
 pub enum StoreError {

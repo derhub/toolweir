@@ -18,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{RetryPolicy, SandboxLimits, SecretScrubber};
+use crate::config::{CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber};
 use crate::promotion::{ApprovalGate, Promoter};
 use crate::store::{PatternHint, Store, load_active_scripts};
 use crate::types::{AppPaths, ServerName};
-use crate::upstream::{UpstreamCaller, UpstreamTool};
+use crate::upstream::{CircuitBreaker, UpstreamCaller, UpstreamTool};
 use bridge::{
     LogBuffer, McpBindingConfig, register_console, register_mcp_bindings, register_script_bindings,
     register_toolweir_bindings,
@@ -55,6 +55,13 @@ pub struct ExecuteOutput {
     pub calls: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion_hint: Option<PatternHint>,
+}
+
+#[derive(Clone, Default)]
+pub struct ExecutionPolicies {
+    pub retry_policies: BTreeMap<ServerName, RetryPolicy>,
+    pub circuit_breakers: BTreeMap<ServerName, CircuitBreakerConfig>,
+    pub circuit_breaker: Arc<CircuitBreaker>,
 }
 
 /// Executes LLM-written JavaScript inside a fresh, isolated `boa_engine::Context` per run.
@@ -97,7 +104,7 @@ impl Sandbox {
             self.limits.clone(),
             self.scrubber.clone(),
             Arc::clone(&self.upstream),
-            BTreeMap::new(),
+            ExecutionPolicies::default(),
             tools,
             gate,
         )
@@ -111,7 +118,7 @@ impl Sandbox {
         limits: SandboxLimits,
         scrubber: SecretScrubber,
         upstream: Arc<dyn UpstreamCaller>,
-        retry_policies: BTreeMap<ServerName, RetryPolicy>,
+        policies: ExecutionPolicies,
         tools: Vec<UpstreamTool>,
         gate: Arc<dyn ApprovalGate>,
     ) -> Result<ExecuteOutput, SandboxError> {
@@ -129,7 +136,9 @@ impl Sandbox {
             active_scripts,
             available_servers,
             upstream,
-            retry_policies: Arc::new(retry_policies),
+            retry_policies: Arc::new(policies.retry_policies),
+            circuit_breakers: Arc::new(policies.circuit_breakers),
+            circuit_breaker: policies.circuit_breaker,
             scrubber: scrubber.clone(),
             promotion: Arc::clone(&self.promotion),
             gate,
@@ -192,6 +201,8 @@ struct IsolatedRunInput {
     available_servers: BTreeSet<ServerName>,
     upstream: Arc<dyn UpstreamCaller>,
     retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
+    circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
+    circuit_breaker: Arc<CircuitBreaker>,
     scrubber: SecretScrubber,
     promotion: Arc<Promoter>,
     gate: Arc<dyn ApprovalGate>,
@@ -281,6 +292,8 @@ fn build_sandbox_context(
             upstream_timeout_ms: input.limits.upstream_timeout_ms,
             concurrency,
             retry_policies: Arc::clone(&input.retry_policies),
+            circuit_breakers: Arc::clone(&input.circuit_breakers),
+            circuit_breaker: Arc::clone(&input.circuit_breaker),
             call_log: Rc::clone(&calls),
         },
     )

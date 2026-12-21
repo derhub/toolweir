@@ -23,6 +23,8 @@ Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server
 - `transport = "stdio"`: spawns a local child process with `command`, `args`, and resolved `env`.
 - `transport = "http"`: connects to a Streamable HTTP MCP server at `url` with resolved `headers`.
 - Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s) for transient upstream failures and per-call timeouts.
+- Optional per-server circuit breaker: `circuit_breaker_threshold` (default `0`, disabled) trips the circuit after that many consecutive failures and fast-fails subsequent calls for `circuit_breaker_cooldown_ms` (default `30000`) before allowing a half-open probe.
+- Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`.
 
 ## Sandbox Limits & Batching
 
@@ -55,3 +57,4 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 - `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.
 - `toolweir doctor [--json]`: verify config and secret resolution, Varlock/proxy setup, SQLite FTS5 + active assets, and live upstream MCP server reachability (exits 0 on pass/warn, 1 on any error, never prints secret values).
 - `toolweir run <script> [--args '<json>'] [--staged]`: execute an active script from `scripts/` (or a quarantined draft from `staging/` with `--staged`) directly from the terminal against configured upstreams and print JSON output to stdout.
+- `toolweir stats [--json] [--limit <n>]`: display execution counts, top called tools, top call sequences, and workflow promotion candidates recorded in `toolweir.db`.

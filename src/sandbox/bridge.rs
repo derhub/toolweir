@@ -16,11 +16,11 @@ use boa_engine::{
 };
 use serde_json::Value;
 
-use crate::config::{RetryPolicy, SecretScrubber};
+use crate::config::{CircuitBreakerConfig, RetryPolicy, SecretScrubber};
 use crate::promotion::{ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset};
 use crate::types::{AssetName, ServerName};
-use crate::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
+use crate::upstream::{CircuitBreaker, UpstreamCaller, UpstreamError, UpstreamTool};
 
 /// Bounded in-memory log buffer for `console.log`/`warn`/`error`.
 pub struct LogBuffer {
@@ -106,6 +106,8 @@ pub struct McpBindingConfig {
     pub upstream_timeout_ms: u64,
     pub concurrency: Arc<Semaphore>,
     pub retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
+    pub circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
+    pub circuit_breaker: Arc<CircuitBreaker>,
     pub call_log: Rc<RefCell<Vec<String>>>,
 }
 
@@ -148,6 +150,12 @@ fn build_mcp_tool_fn(
     let timeout_ms = cfg.upstream_timeout_ms;
     let concurrency = Arc::clone(&cfg.concurrency);
     let retry_policy = cfg.retry_policies.get(&server).copied().unwrap_or_default();
+    let breaker_cfg = cfg
+        .circuit_breakers
+        .get(&server)
+        .copied()
+        .unwrap_or_default();
+    let breaker = Arc::clone(&cfg.circuit_breaker);
     let call_log = Rc::clone(&cfg.call_log);
 
     // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
@@ -159,25 +167,22 @@ fn build_mcp_tool_fn(
                 .push(format!("mcp.{server}.{tool_name}"));
 
             let (promise, resolvers) = JsPromise::new_pending(ctx);
-            let srv = server.clone();
-            let tname = tool_name.clone();
-            let caller = Arc::clone(&upstream);
-            let scrub = scrubber.clone();
-            let sem = Arc::clone(&concurrency);
+            let call = UpstreamCallSpec {
+                caller: Arc::clone(&upstream),
+                semaphore: Arc::clone(&concurrency),
+                timeout_ms,
+                retry_policy,
+                breaker_cfg,
+                breaker: Arc::clone(&breaker),
+                server: server.clone(),
+                tool_name: tool_name.clone(),
+                args: json_args,
+                scrubber: scrubber.clone(),
+            };
 
             ctx.enqueue_job(
                 NativeAsyncJob::new(async move |ctx_cell| {
-                    let result = invoke_upstream_tool(
-                        caller,
-                        sem,
-                        timeout_ms,
-                        retry_policy,
-                        &srv,
-                        &tname,
-                        json_args,
-                        &scrub,
-                    )
-                    .await;
+                    let result = invoke_upstream_tool(call).await;
                     let mut ctx_ref = ctx_cell.borrow_mut();
                     settle_js_result(&resolvers, result, &mut ctx_ref)?;
                     Ok(JsValue::undefined())
@@ -190,52 +195,74 @@ fn build_mcp_tool_fn(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn invoke_upstream_tool(
+struct UpstreamCallSpec {
     caller: Arc<dyn UpstreamCaller>,
     semaphore: Arc<Semaphore>,
     timeout_ms: u64,
     retry_policy: RetryPolicy,
-    server: &ServerName,
-    tool_name: &str,
+    breaker_cfg: CircuitBreakerConfig,
+    breaker: Arc<CircuitBreaker>,
+    server: ServerName,
+    tool_name: String,
     args: Value,
-    scrubber: &SecretScrubber,
-) -> Result<Value, String> {
-    let total_attempts = retry_policy.max_retries.saturating_add(1);
+    scrubber: SecretScrubber,
+}
+
+async fn invoke_upstream_tool(spec: UpstreamCallSpec) -> Result<Value, String> {
+    if let Err(remaining_ms) = spec.breaker.check_allowed(&spec.server, spec.breaker_cfg) {
+        return Err(format!(
+            "circuit breaker open for server '{}'; retry after {remaining_ms}ms",
+            spec.server
+        ));
+    }
+
+    let total_attempts = spec.retry_policy.max_retries.saturating_add(1);
 
     for attempt in 0..total_attempts {
-        let _permit = Arc::clone(&semaphore)
+        let _permit = Arc::clone(&spec.semaphore)
             .acquire_owned()
             .await
             .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
 
-        let timeout_dur = Duration::from_millis(timeout_ms);
+        let timeout_dur = Duration::from_millis(spec.timeout_ms);
         let timed = tokio::time::timeout(
             timeout_dur,
-            caller.call_tool(server, tool_name, args.clone()),
+            spec.caller
+                .call_tool(&spec.server, &spec.tool_name, spec.args.clone()),
         )
         .await;
         drop(_permit);
 
         let (err_msg, retryable) = match timed {
-            Ok(Ok(val)) => return Ok(scrubber.scrub_json(&val)),
+            Ok(Ok(val)) => {
+                spec.breaker.record_success(&spec.server, spec.breaker_cfg);
+                return Ok(spec.scrubber.scrub_json(&val));
+            }
             Ok(Err(UpstreamError::UnknownServer(s))) => (
-                scrubber.scrub_str(&UpstreamError::UnknownServer(s).to_string()),
+                spec.scrubber
+                    .scrub_str(&UpstreamError::UnknownServer(s).to_string()),
                 false,
             ),
-            Ok(Err(err)) => (scrubber.scrub_str(&err.to_string()), true),
+            Ok(Err(err)) => (spec.scrubber.scrub_str(&err.to_string()), true),
             Err(_) => (
-                format!("upstream call mcp.{server}.{tool_name} timed out after {timeout_ms}ms"),
+                format!(
+                    "upstream call mcp.{}.{} timed out after {}ms",
+                    spec.server, spec.tool_name, spec.timeout_ms
+                ),
                 true,
             ),
         };
 
         let has_more_attempts = attempt + 1 < total_attempts;
         if !retryable || !has_more_attempts {
+            if retryable {
+                spec.breaker.record_failure(&spec.server, spec.breaker_cfg);
+            }
             return Err(err_msg);
         }
 
-        let backoff_ms = retry_policy
+        let backoff_ms = spec
+            .retry_policy
             .retry_backoff_ms
             .saturating_mul(1u64 << attempt.min(10))
             .min(30_000);
@@ -244,7 +271,10 @@ async fn invoke_upstream_tool(
         }
     }
 
-    Err(format!("upstream call mcp.{server}.{tool_name} failed"))
+    Err(format!(
+        "upstream call mcp.{}.{} failed",
+        spec.server, spec.tool_name
+    ))
 }
 
 fn settle_js_result(

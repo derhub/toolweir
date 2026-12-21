@@ -6,12 +6,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use toolweir::config::{RetryPolicy, SandboxLimits, SecretScrubber};
+use toolweir::config::{
+    CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber, ToolFilter,
+    UpstreamServerConfig, UpstreamTransport,
+};
 use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
-use toolweir::sandbox::{Sandbox, SandboxError};
+use toolweir::sandbox::{ExecutionPolicies, Sandbox, SandboxError};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
-use toolweir::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
+use toolweir::upstream::{
+    CircuitBreaker, UpstreamCaller, UpstreamError, UpstreamTool, filter_tools,
+};
 
 struct MockUpstream {
     delay_ms: u64,
@@ -479,7 +484,10 @@ async fn upstream_call_retries_transient_errors_when_configured_and_respects_zer
             SandboxLimits::default(),
             SecretScrubber::new(Vec::<String>::new()),
             flaky.clone(),
-            policies,
+            ExecutionPolicies {
+                retry_policies: policies,
+                ..ExecutionPolicies::default()
+            },
             tools,
             gate,
         )
@@ -488,4 +496,159 @@ async fn upstream_call_retries_transient_errors_when_configured_and_respects_zer
 
     assert_eq!(out.value, json!({ "ok": true, "attempt": 3 }));
     assert_eq!(flaky.attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_cooldown() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let store = Arc::new(Store::open(&paths.db_file()).expect("store"));
+    let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
+    let flaky = Arc::new(FlakyUpstream {
+        fail_times: 2,
+        attempts: AtomicUsize::new(0),
+    });
+    let tools = flaky.list_tools().await.unwrap();
+    let sandbox = Sandbox::new(
+        paths,
+        SandboxLimits::default(),
+        SecretScrubber::new(Vec::<String>::new()),
+        store,
+        flaky.clone(),
+        promoter,
+    );
+    let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
+    let breaker = Arc::new(CircuitBreaker::new());
+    let server = ServerName::parse("flaky").unwrap();
+    let policies = ExecutionPolicies {
+        retry_policies: BTreeMap::new(),
+        circuit_breakers: BTreeMap::from([(
+            server,
+            CircuitBreakerConfig {
+                circuit_breaker_threshold: 2,
+                circuit_breaker_cooldown_ms: 80,
+            },
+        )]),
+        circuit_breaker: Arc::clone(&breaker),
+    };
+
+    for expected_attempt in 1..=2 {
+        let err = sandbox
+            .execute_with_snapshot(
+                "return await mcp.flaky.ping({});",
+                SandboxLimits::default(),
+                SecretScrubber::new(Vec::<String>::new()),
+                flaky.clone(),
+                policies.clone(),
+                tools.clone(),
+                gate.clone(),
+            )
+            .await
+            .expect_err("initial failures should propagate");
+        assert!(
+            err.to_string()
+                .contains(&format!("transient 503 on attempt {expected_attempt}")),
+            "unexpected error: {err}"
+        );
+    }
+    assert_eq!(flaky.attempts.load(Ordering::SeqCst), 2);
+
+    let open_err = sandbox
+        .execute_with_snapshot(
+            "return await mcp.flaky.ping({});",
+            SandboxLimits::default(),
+            SecretScrubber::new(Vec::<String>::new()),
+            flaky.clone(),
+            policies.clone(),
+            tools.clone(),
+            gate.clone(),
+        )
+        .await
+        .expect_err("open circuit must fast-fail");
+    assert!(
+        open_err
+            .to_string()
+            .contains("circuit breaker open for server 'flaky'"),
+        "unexpected error: {open_err}"
+    );
+    assert_eq!(flaky.attempts.load(Ordering::SeqCst), 2);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let recovered = sandbox
+        .execute_with_snapshot(
+            "return await mcp.flaky.ping({});",
+            SandboxLimits::default(),
+            SecretScrubber::new(Vec::<String>::new()),
+            flaky.clone(),
+            policies,
+            tools,
+            gate,
+        )
+        .await
+        .expect("half-open probe should succeed after cooldown");
+    assert_eq!(recovered.value, json!({ "ok": true, "attempt": 3 }));
+    assert_eq!(flaky.attempts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn tool_filter_applies_allow_and_deny_globs_with_deny_precedence() {
+    let srv = ServerName::parse("github").unwrap();
+    let servers = BTreeMap::from([(
+        srv.clone(),
+        UpstreamServerConfig {
+            transport: UpstreamTransport::Stdio {
+                command: "echo".to_owned(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            retry: RetryPolicy::default(),
+            circuit_breaker: CircuitBreakerConfig::default(),
+            tool_filter: ToolFilter {
+                allow_tools: vec!["list_*".to_owned(), "get_issue".to_owned()],
+                deny_tools: vec!["*_secret*".to_owned(), "list_private".to_owned()],
+            },
+        },
+    )]);
+
+    let discovered = vec![
+        UpstreamTool {
+            server: srv.clone(),
+            name: "list_issues".to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+        },
+        UpstreamTool {
+            server: srv.clone(),
+            name: "list_private".to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+        },
+        UpstreamTool {
+            server: srv.clone(),
+            name: "list_secret_keys".to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+        },
+        UpstreamTool {
+            server: srv.clone(),
+            name: "get_issue".to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+        },
+        UpstreamTool {
+            server: srv,
+            name: "delete_repo".to_owned(),
+            description: String::new(),
+            input_schema: json!({}),
+        },
+    ];
+
+    let kept: Vec<String> = filter_tools(&servers, discovered)
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(kept, vec!["list_issues".to_owned(), "get_issue".to_owned()]);
 }
