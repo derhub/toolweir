@@ -532,6 +532,7 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
             },
         )]),
         circuit_breaker: Arc::clone(&breaker),
+        tool_filters: BTreeMap::new(),
     };
 
     for expected_attempt in 1..=2 {
@@ -609,6 +610,7 @@ fn tool_filter_applies_allow_and_deny_globs_with_deny_precedence() {
             tool_filter: ToolFilter {
                 allow_tools: vec!["list_*".to_owned(), "get_issue".to_owned()],
                 deny_tools: vec!["*_secret*".to_owned(), "list_private".to_owned()],
+                confirm_tools: Vec::new(),
             },
             required: false,
             lazy: false,

@@ -168,6 +168,37 @@ pub fn delete_token(paths: &AppPaths, server: &ServerName) -> Result<bool, AuthE
     Ok(true)
 }
 
+/// Collects all stored OAuth access and refresh tokens under `data_dir/tokens/` so
+/// `SecretScrubber` redacts them if an upstream server ever echoes them.
+pub fn collect_stored_token_secrets(paths: &AppPaths) -> Vec<String> {
+    let dir = paths.data_dir.join("tokens");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(tok) = serde_json::from_str::<StoredOAuthToken>(&raw) else {
+            continue;
+        };
+        if !tok.access_token.is_empty() {
+            out.push(tok.access_token);
+        }
+        if let Some(refresh) = tok.refresh_token
+            && !refresh.is_empty()
+        {
+            out.push(refresh);
+        }
+    }
+    out
+}
+
 /// Loads a valid OAuth access token for `server`, refreshing and persisting it automatically
 /// if expired and a `refresh_token` is present.
 pub async fn load_valid_access_token(

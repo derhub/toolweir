@@ -4,11 +4,22 @@ use std::process::Command;
 use async_trait::async_trait;
 
 use super::{ApprovalDecision, PromotionError, Proposal};
+use crate::types::ServerName;
 
-/// Human-in-the-loop approval gate invoked before any proposed asset can enter active storage.
+/// Human-in-the-loop approval gate invoked before any proposed asset enters active storage
+/// or any `confirm_tools`-matched upstream tool is called.
 #[async_trait]
 pub trait ApprovalGate: Send + Sync {
     async fn request(&self, proposal: &Proposal) -> Result<ApprovalDecision, PromotionError>;
+
+    async fn confirm_tool_call(
+        &self,
+        _server: &ServerName,
+        _tool: &str,
+        _args: &serde_json::Value,
+    ) -> Result<ApprovalDecision, PromotionError> {
+        Ok(ApprovalDecision::Deferred)
+    }
 }
 
 /// Fallback gate using macOS native dialog (`osascript`) or interactive TTY prompt.
@@ -46,19 +57,34 @@ impl NativePromptGate {
 impl ApprovalGate for NativePromptGate {
     async fn request(&self, proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
         let summary = Self::summary_text(proposal);
-
-        #[cfg(target_os = "macos")]
-        if let Some(decision) = prompt_macos_dialog(&summary) {
-            return Ok(decision);
-        }
-
-        if let Some(decision) = prompt_tty(&summary) {
-            return Ok(decision);
-        }
-
-        // Fail-closed: never auto-approve when no interactive operator channel is available.
-        Ok(ApprovalDecision::Deferred)
+        Ok(prompt_operator(&summary))
     }
+
+    async fn confirm_tool_call(
+        &self,
+        server: &ServerName,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<ApprovalDecision, PromotionError> {
+        let args_str = serde_json::to_string_pretty(args).unwrap_or_else(|_| "{}".to_owned());
+        let summary =
+            format!("Approve Toolweir upstream call mcp.{server}.{tool}?\nArgs:\n{args_str}");
+        Ok(prompt_operator(&summary))
+    }
+}
+
+fn prompt_operator(summary: &str) -> ApprovalDecision {
+    #[cfg(target_os = "macos")]
+    if let Some(decision) = prompt_macos_dialog(summary) {
+        return decision;
+    }
+
+    if let Some(decision) = prompt_tty(summary) {
+        return decision;
+    }
+
+    // Fail-closed: never auto-approve when no interactive operator channel is available.
+    ApprovalDecision::Deferred
 }
 
 #[cfg(target_os = "macos")]

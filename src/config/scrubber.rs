@@ -28,6 +28,16 @@ impl SecretScrubber {
         Self { secrets }
     }
 
+    pub fn with_extra<I, S>(self, extra: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut combined = self.secrets;
+        combined.extend(extra.into_iter().map(Into::into));
+        Self::new(combined)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.secrets.is_empty()
     }

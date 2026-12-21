@@ -131,9 +131,11 @@ impl McpElicitationGate {
     }
 }
 
-#[async_trait]
-impl ApprovalGate for McpElicitationGate {
-    async fn request(&self, proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
+impl McpElicitationGate {
+    async fn elicit_approval(
+        &self,
+        message: String,
+    ) -> Option<Result<ApprovalDecision, PromotionError>> {
         let supports_elicitation = self
             .peer
             .peer_info()
@@ -141,18 +143,21 @@ impl ApprovalGate for McpElicitationGate {
             .unwrap_or(false);
 
         if !supports_elicitation {
-            return self.fallback.request(proposal).await;
+            return None;
         }
 
-        let schema = ElicitationSchema::builder()
+        let schema = match ElicitationSchema::builder()
             .required_bool("approve")
             .optional_string("reason")
             .build()
-            .map_err(|e| PromotionError::GateFailed(e.to_string()))?;
+        {
+            Ok(s) => s,
+            Err(e) => return Some(Err(PromotionError::GateFailed(e.to_string()))),
+        };
 
         let params = ElicitRequestParams::FormElicitationParams {
             meta: None,
-            message: Self::format_proposal_message(proposal),
+            message,
             requested_schema: schema,
         };
 
@@ -173,20 +178,46 @@ impl ApprovalGate for McpElicitationGate {
                         .filter(|s| !s.trim().is_empty())
                         .map(ToOwned::to_owned);
                     if approved {
-                        Ok(ApprovalDecision::Approved)
+                        Some(Ok(ApprovalDecision::Approved))
                     } else {
-                        Ok(ApprovalDecision::Declined { reason })
+                        Some(Ok(ApprovalDecision::Declined { reason }))
                     }
                 }
-                ElicitationAction::Decline => Ok(ApprovalDecision::Declined {
+                ElicitationAction::Decline => Some(Ok(ApprovalDecision::Declined {
                     reason: Some("declined in MCP client".to_owned()),
-                }),
-                ElicitationAction::Cancel | _ => Ok(ApprovalDecision::Deferred),
+                })),
+                ElicitationAction::Cancel | _ => Some(Ok(ApprovalDecision::Deferred)),
             },
             Err(err) => {
                 tracing::warn!(error = %err, "MCP elicitation failed; falling back to native gate");
-                self.fallback.request(proposal).await
+                None
             }
+        }
+    }
+}
+
+#[async_trait]
+impl ApprovalGate for McpElicitationGate {
+    async fn request(&self, proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
+        let message = Self::format_proposal_message(proposal);
+        match self.elicit_approval(message).await {
+            Some(res) => res,
+            None => self.fallback.request(proposal).await,
+        }
+    }
+
+    async fn confirm_tool_call(
+        &self,
+        server: &ServerName,
+        tool: &str,
+        args: &Value,
+    ) -> Result<ApprovalDecision, PromotionError> {
+        let args_str = serde_json::to_string_pretty(args).unwrap_or_else(|_| "{}".to_owned());
+        let message =
+            format!("Approve Toolweir upstream call mcp.{server}.{tool}?\nArgs:\n{args_str}");
+        match self.elicit_approval(message).await {
+            Some(res) => res,
+            None => self.fallback.confirm_tool_call(server, tool, args).await,
         }
     }
 }
@@ -216,6 +247,11 @@ impl RuntimeSnapshot {
                 .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
                 .collect(),
             circuit_breaker,
+            tool_filters: self
+                .servers_cfg
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.tool_filter.clone()))
+                .collect(),
         }
     }
 }
@@ -420,6 +456,14 @@ impl ToolweirServer {
             .read()
             .map(|s| s.tools.clone())
             .unwrap_or_default()
+    }
+
+    /// Gracefully shuts down all connected upstream MCP clients.
+    pub async fn shutdown(&self) {
+        let upstream = self.snapshot.read().ok().map(|s| Arc::clone(&s.upstream));
+        if let Some(pool) = upstream {
+            pool.shutdown().await;
+        }
     }
 
     /// Reloads active `scripts/`, `skills/`, and `config.toml` (limits, scrubber, and

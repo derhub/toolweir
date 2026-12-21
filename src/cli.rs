@@ -286,11 +286,14 @@ async fn cmd_serve(
         return serve_http(listener, server, bearer_token).await;
     }
 
+    let shutdown_server = server.clone();
     let service = server
         .serve(rmcp::transport::stdio())
         .await
         .context("failed to start MCP stdio server")?;
-    service.waiting().await?;
+    let wait_res = service.waiting().await;
+    shutdown_server.shutdown().await;
+    wait_res?;
     Ok(())
 }
 
@@ -514,18 +517,21 @@ async fn cmd_run(
         retry_policies: cfg.retry_policies(),
         circuit_breakers: cfg.circuit_breakers(),
         circuit_breaker: Arc::new(CircuitBreaker::new()),
+        tool_filters: cfg.tool_filters(),
     };
     let output = sandbox
         .execute_with_snapshot(
             &code,
             cfg.sandbox.clone(),
             scrubber,
-            upstream,
+            Arc::clone(&upstream),
             policies,
             tools,
             Arc::new(NativePromptGate::new()),
         )
-        .await?;
+        .await;
+    upstream.shutdown().await;
+    let output = output?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())

@@ -208,6 +208,8 @@ pub struct ToolFilter {
     pub allow_tools: Vec<String>,
     #[serde(default)]
     pub deny_tools: Vec<String>,
+    #[serde(default)]
+    pub confirm_tools: Vec<String>,
 }
 
 impl ToolFilter {
@@ -223,6 +225,12 @@ impl ToolFilter {
             return true;
         }
         self.allow_tools
+            .iter()
+            .any(|pat| glob_matches(pat, tool_name))
+    }
+
+    pub fn requires_confirmation(&self, tool_name: &str) -> bool {
+        self.confirm_tools
             .iter()
             .any(|pat| glob_matches(pat, tool_name))
     }
@@ -318,6 +326,13 @@ impl ToolweirConfig {
             .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
             .collect()
     }
+
+    pub fn tool_filters(&self) -> BTreeMap<ServerName, ToolFilter> {
+        self.servers
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.tool_filter.clone()))
+            .collect()
+    }
 }
 
 /// Loads `config.toml` (or defaults if missing), resolves `${VAR}` placeholders via Varlock + env,
@@ -340,8 +355,11 @@ pub fn load_resolved_config(
         ToolweirConfig::default()
     };
 
+    let oauth_tokens = crate::auth::collect_stored_token_secrets(paths);
+
     if raw_cfg.varlock.mode == VarlockMode::Proxy {
-        return resolve_config_proxy_placeholders(raw_cfg);
+        let (cfg, scrubber) = resolve_config_proxy_placeholders(raw_cfg)?;
+        return Ok((cfg, scrubber.with_extra(oauth_tokens)));
     }
 
     let work_dir = if paths.config_dir.exists() {
@@ -357,7 +375,8 @@ pub fn load_resolved_config(
         env_override,
     )?;
 
-    resolve_config_secrets(raw_cfg, &secrets)
+    let (cfg, scrubber) = resolve_config_secrets(raw_cfg, &secrets)?;
+    Ok((cfg, scrubber.with_extra(oauth_tokens)))
 }
 
 pub fn resolve_config_proxy_placeholders(

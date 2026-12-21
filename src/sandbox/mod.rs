@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber};
+use crate::config::{CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber, ToolFilter};
 use crate::promotion::{ApprovalGate, Promoter};
 use crate::store::{PatternHint, Store, load_active_scripts};
 use crate::types::{AppPaths, ServerName};
@@ -62,6 +62,7 @@ pub struct ExecutionPolicies {
     pub retry_policies: BTreeMap<ServerName, RetryPolicy>,
     pub circuit_breakers: BTreeMap<ServerName, CircuitBreakerConfig>,
     pub circuit_breaker: Arc<CircuitBreaker>,
+    pub tool_filters: BTreeMap<ServerName, ToolFilter>,
 }
 
 /// Executes LLM-written JavaScript inside a fresh, isolated `boa_engine::Context` per run.
@@ -139,6 +140,7 @@ impl Sandbox {
             retry_policies: Arc::new(policies.retry_policies),
             circuit_breakers: Arc::new(policies.circuit_breakers),
             circuit_breaker: policies.circuit_breaker,
+            tool_filters: Arc::new(policies.tool_filters),
             scrubber: scrubber.clone(),
             promotion: Arc::clone(&self.promotion),
             gate,
@@ -225,6 +227,7 @@ struct IsolatedRunInput {
     retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
     circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
     circuit_breaker: Arc<CircuitBreaker>,
+    tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
     scrubber: SecretScrubber,
     promotion: Arc<Promoter>,
     gate: Arc<dyn ApprovalGate>,
@@ -316,6 +319,8 @@ fn build_sandbox_context(
             retry_policies: Arc::clone(&input.retry_policies),
             circuit_breakers: Arc::clone(&input.circuit_breakers),
             circuit_breaker: Arc::clone(&input.circuit_breaker),
+            tool_filters: Arc::clone(&input.tool_filters),
+            gate: Arc::clone(&input.gate),
             call_log: Rc::clone(&calls),
         },
     )

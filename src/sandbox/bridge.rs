@@ -16,8 +16,8 @@ use boa_engine::{
 };
 use serde_json::Value;
 
-use crate::config::{CircuitBreakerConfig, RetryPolicy, SecretScrubber};
-use crate::promotion::{ApprovalGate, Promoter, Proposal, ProposalKind};
+use crate::config::{CircuitBreakerConfig, RetryPolicy, SecretScrubber, ToolFilter};
+use crate::promotion::{ApprovalDecision, ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset};
 use crate::types::{AssetName, ServerName};
 use crate::upstream::{CircuitBreaker, UpstreamCaller, UpstreamError, UpstreamTool};
@@ -108,6 +108,8 @@ pub struct McpBindingConfig {
     pub retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
     pub circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
     pub circuit_breaker: Arc<CircuitBreaker>,
+    pub tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
+    pub gate: Arc<dyn ApprovalGate>,
     pub call_log: Rc<RefCell<Vec<String>>>,
 }
 
@@ -156,6 +158,11 @@ fn build_mcp_tool_fn(
         .copied()
         .unwrap_or_default();
     let breaker = Arc::clone(&cfg.circuit_breaker);
+    let requires_confirmation = cfg
+        .tool_filters
+        .get(&server)
+        .is_some_and(|f| f.requires_confirmation(&tool_name));
+    let gate = Arc::clone(&cfg.gate);
     let call_log = Rc::clone(&cfg.call_log);
 
     // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
@@ -174,6 +181,8 @@ fn build_mcp_tool_fn(
                 retry_policy,
                 breaker_cfg,
                 breaker: Arc::clone(&breaker),
+                requires_confirmation,
+                gate: Arc::clone(&gate),
                 server: server.clone(),
                 tool_name: tool_name.clone(),
                 args: json_args,
@@ -202,6 +211,8 @@ struct UpstreamCallSpec {
     retry_policy: RetryPolicy,
     breaker_cfg: CircuitBreakerConfig,
     breaker: Arc<CircuitBreaker>,
+    requires_confirmation: bool,
+    gate: Arc<dyn ApprovalGate>,
     server: ServerName,
     tool_name: String,
     args: Value,
@@ -209,6 +220,36 @@ struct UpstreamCallSpec {
 }
 
 async fn invoke_upstream_tool(spec: UpstreamCallSpec) -> Result<Value, String> {
+    if spec.requires_confirmation {
+        let scrubbed_args = spec.scrubber.scrub_json(&spec.args);
+        let decision = spec
+            .gate
+            .confirm_tool_call(&spec.server, &spec.tool_name, &scrubbed_args)
+            .await
+            .map_err(|e| {
+                format!(
+                    "approval gate failed for mcp.{}.{}: {e}",
+                    spec.server, spec.tool_name
+                )
+            })?;
+        match decision {
+            ApprovalDecision::Approved => {}
+            ApprovalDecision::Declined { reason } => {
+                let detail = reason.unwrap_or_else(|| "declined by operator".to_owned());
+                return Err(format!(
+                    "upstream call mcp.{}.{} rejected: {detail}",
+                    spec.server, spec.tool_name
+                ));
+            }
+            ApprovalDecision::Deferred => {
+                return Err(format!(
+                    "upstream call mcp.{}.{} requires operator approval (deferred)",
+                    spec.server, spec.tool_name
+                ));
+            }
+        }
+    }
+
     if let Err(remaining_ms) = spec.breaker.check_allowed(&spec.server, spec.breaker_cfg) {
         return Err(format!(
             "circuit breaker open for server '{}'; retry after {remaining_ms}ms",

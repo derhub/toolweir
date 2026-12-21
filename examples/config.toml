@@ -35,3 +35,4 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 # circuit_breaker_cooldown_ms = 30000
 # allow_tools = ["list_*", "get_*"]
 # deny_tools = ["*_delete*", "drop_*"]
+# confirm_tools = ["send_*", "update_*"]

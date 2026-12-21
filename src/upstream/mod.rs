@@ -105,6 +105,7 @@ pub trait UpstreamCaller: Send + Sync {
         tool: &str,
         args: Value,
     ) -> Result<Value, UpstreamError>;
+    async fn shutdown(&self) {}
 }
 
 /// Connects a set of configured upstream MCP servers into an `UpstreamCaller` pool.
@@ -627,6 +628,17 @@ impl UpstreamCaller for RmcpUpstreamPool {
                     }),
                 }
             }
+        }
+    }
+
+    async fn shutdown(&self) {
+        for (name, entry) in &self.entries {
+            let mut guard = entry.slot.lock().await;
+            if let ServerSlot::Connected(client) = &*guard {
+                tracing::debug!(server = %name, "cancelling upstream MCP client");
+                client.cancellation_token().cancel();
+            }
+            *guard = ServerSlot::Lazy;
         }
     }
 }

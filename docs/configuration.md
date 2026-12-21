@@ -25,7 +25,7 @@ Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server
 - Startup resilience: `required` (default `false`) allows `toolweir serve` to start with a failing server marked degraded instead of aborting startup; `lazy` (default `false`) defers spawning/connecting until the first `mcp.<server>.*` call while keeping previously cached tool schemas searchable in SQLite. Dead stdio or HTTP connections reconnect transparently on the next call.
 - Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s) for transient upstream failures and per-call timeouts.
 - Optional per-server circuit breaker: `circuit_breaker_threshold` (default `0`, disabled) trips the circuit after that many consecutive failures and fast-fails subsequent calls for `circuit_breaker_cooldown_ms` (default `30000`) before allowing a half-open probe.
-- Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`.
+- Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`. `confirm_tools` accepts globs for tools that require explicit human approval (MCP `elicitation/create` or native prompt, fail-closed) before `execute` invokes them.
 - Optional OAuth 2.1 PKCE (`[servers.<name>.oauth]`): configure `authorization_url`, `token_url`, `client_id`, optional `scopes`, and optional `redirect_port`. Tokens are stored with `0600` permissions under `~/.local/share/toolweir/tokens/<server>.json` (never in `config.toml`) and refreshed automatically when expired.
 
 ## Sandbox Limits & Batching
@@ -53,7 +53,7 @@ Every command accepts `--config-dir <path>` and `--data-dir <path>` overrides.
 
 - `toolweir init [--force]`: scaffold `~/.config/toolweir/config.toml` and `~/.config/toolweir/.env.schema` (skipping existing files unless `--force` is passed) and print MCP client snippets for Claude Code, Cursor, and OpenCode.
 - `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, and `skills/` (`--no-watch` disables hot-reload).
-- `toolweir serve --http 127.0.0.1:8787 [--bearer-token <token>] [--allow-non-loopback]`: serve MCP over Streamable HTTP/SSE at `/mcp`. Binds loopback-only by default; `--bearer-token` (or `TOOLWEIR_HTTP_TOKEN`) enforces `Authorization: Bearer <token>`.
+- `toolweir serve --http 127.0.0.1:8787 [--bearer-token <token>] [--allow-non-loopback]`: serve MCP over Streamable HTTP/SSE at `/mcp` and expose `GET /healthz` for readiness checks. Binds loopback-only by default; `--bearer-token` (or `TOOLWEIR_HTTP_TOKEN`) enforces `Authorization: Bearer <token>` on `/mcp`. Shuts down upstream clients cleanly on `SIGINT`/`SIGTERM`.
 - `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
 - `toolweir review [name] [--approve | --discard]`: inspect, approve (committing atomically and refreshing search), or discard staged proposals.
 - `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.

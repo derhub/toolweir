@@ -39,12 +39,15 @@ pub fn validate_bind_addr(cfg: &HttpBindConfig) -> Result<(), HttpServerError> {
     Ok(())
 }
 
-/// Serves `ToolweirServer` over Streamable HTTP/SSE at `/mcp` using `hyper 1` + `hyper-util`.
+/// Serves `ToolweirServer` over Streamable HTTP/SSE at `/mcp` and exposes `/healthz`
+/// using `hyper 1` + `hyper-util`. Shuts down cleanly on SIGINT/SIGTERM.
 pub async fn serve_http(
     listener: TcpListener,
     server: ToolweirServer,
     bearer_token: Option<String>,
 ) -> anyhow::Result<()> {
+    let health_server = server.clone();
+    let shutdown_server = server.clone();
     let mcp_service = Arc::new(StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -55,16 +58,28 @@ pub async fn serve_http(
         .map(|t| Arc::new(format!("Bearer {t}")));
 
     loop {
-        let (stream, peer_addr) = listener.accept().await?;
+        let accept = tokio::select! {
+            res = listener.accept() => res?,
+            () = shutdown_signal() => {
+                tracing::info!("received shutdown signal; stopping HTTP server");
+                shutdown_server.shutdown().await;
+                return Ok(());
+            }
+        };
+        let (stream, peer_addr) = accept;
         let io = TokioIo::new(stream);
         let svc = Arc::clone(&mcp_service);
         let auth = expected_auth.clone();
+        let health = health_server.clone();
 
         tokio::spawn(async move {
             let service = service_fn(move |req: Request<Incoming>| {
                 let svc = Arc::clone(&svc);
                 let auth = auth.clone();
-                async move { Ok::<_, Infallible>(route_request(req, &svc, auth.as_deref()).await) }
+                let health = health.clone();
+                async move {
+                    Ok::<_, Infallible>(route_request(req, &svc, &health, auth.as_deref()).await)
+                }
             });
 
             if let Err(err) = AutoBuilder::new(TokioExecutor::new())
@@ -77,11 +92,49 @@ pub async fn serve_http(
     }
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                let _ = sig.recv().await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 async fn route_request(
     req: Request<Incoming>,
     mcp_service: &StreamableHttpService<ToolweirServer, LocalSessionManager>,
+    health_server: &ToolweirServer,
     expected_auth: Option<&String>,
 ) -> Response<BoxBody<Bytes, Infallible>> {
+    if req.uri().path() == "/healthz" {
+        let payload = serde_json::json!({
+            "status": "ok",
+            "tools": health_server.current_tools().len(),
+        })
+        .to_string();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(payload)).boxed())
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()));
+    }
+
     if req.uri().path() != "/mcp" {
         return text_response(StatusCode::NOT_FOUND, "not found", None);
     }
