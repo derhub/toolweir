@@ -12,7 +12,8 @@ pub use assets::{
     load_active_scripts, load_active_skills, parse_skill_markdown, render_skill_markdown,
 };
 pub use index::{
-    IndexKind, PatternHint, SearchHit, SequenceStat, TelemetryStats, ToolCallStat, ToolIndexEntry,
+    CachedToolRecord, IndexKind, PatternHint, SearchHit, SequenceStat, TelemetryStats,
+    ToolCallStat, ToolIndexEntry,
 };
 
 #[derive(Debug, Error)]
@@ -74,7 +75,15 @@ impl Store {
                  created_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_call_sequences_hash
-                 ON call_sequences(sequence_hash, succeeded);",
+                 ON call_sequences(sequence_hash, succeeded);
+             CREATE TABLE IF NOT EXISTS cached_tools (
+                 server TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 description TEXT NOT NULL,
+                 input_schema_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (server, name)
+             );",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),

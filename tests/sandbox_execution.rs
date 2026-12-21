@@ -610,6 +610,8 @@ fn tool_filter_applies_allow_and_deny_globs_with_deny_precedence() {
                 allow_tools: vec!["list_*".to_owned(), "get_issue".to_owned()],
                 deny_tools: vec!["*_secret*".to_owned(), "list_private".to_owned()],
             },
+            required: false,
+            lazy: false,
         },
     )]);
 

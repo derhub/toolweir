@@ -100,6 +100,8 @@ async fn upstream_hot_reload_adds_removes_skips_unchanged_and_preserves_on_error
             retry: Default::default(),
             circuit_breaker: Default::default(),
             tool_filter: Default::default(),
+            required: false,
+            lazy: false,
         },
     )]);
 

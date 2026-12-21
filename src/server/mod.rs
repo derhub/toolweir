@@ -1,7 +1,7 @@
 pub mod http;
 pub mod watcher;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -27,8 +27,49 @@ use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::store::{Store, load_active_scripts, load_active_skills};
 use crate::types::{AppPaths, ServerName};
 use crate::upstream::{
-    CircuitBreaker, UpstreamCaller, UpstreamConnector, UpstreamTool, filter_tools,
+    CircuitBreaker, RmcpUpstreamPool, UpstreamCaller, UpstreamConnector, UpstreamTool, filter_tools,
 };
+
+fn load_filtered_cached_tools(
+    store: &Store,
+    servers_cfg: &BTreeMap<ServerName, UpstreamServerConfig>,
+) -> anyhow::Result<Vec<UpstreamTool>> {
+    let configured: BTreeSet<String> = servers_cfg.keys().map(ToString::to_string).collect();
+    let cached: Vec<UpstreamTool> = store
+        .load_cached_tools(&configured)?
+        .into_iter()
+        .filter_map(UpstreamTool::from_cached_record)
+        .collect();
+    Ok(filter_tools(servers_cfg, cached))
+}
+
+fn merge_and_cache_tools(
+    store: &Store,
+    servers_cfg: &BTreeMap<ServerName, UpstreamServerConfig>,
+    live_tools: Vec<UpstreamTool>,
+) -> anyhow::Result<Vec<UpstreamTool>> {
+    let refreshed_servers: BTreeSet<String> =
+        live_tools.iter().map(|t| t.server.to_string()).collect();
+    if !refreshed_servers.is_empty() {
+        let records: Vec<_> = live_tools
+            .iter()
+            .map(UpstreamTool::to_cached_record)
+            .collect();
+        store.upsert_cached_tools(&refreshed_servers, &records)?;
+    }
+
+    let configured: BTreeSet<String> = servers_cfg.keys().map(ToString::to_string).collect();
+    let mut merged = live_tools;
+    for rec in store.load_cached_tools(&configured)? {
+        if refreshed_servers.contains(&rec.server) {
+            continue;
+        }
+        if let Some(tool) = UpstreamTool::from_cached_record(rec) {
+            merged.push(tool);
+        }
+    }
+    Ok(filter_tools(servers_cfg, merged))
+}
 
 #[derive(Debug, Deserialize)]
 struct SearchArgs {
@@ -241,7 +282,8 @@ impl ToolweirServer {
         let skills = load_active_skills(&paths)?;
         store.replace_skills(&skills)?;
 
-        let upstream_tools = filter_tools(&servers_cfg, upstream.list_tools().await?);
+        let live_tools = upstream.list_tools().await?;
+        let upstream_tools = merge_and_cache_tools(&store, &servers_cfg, live_tools)?;
         let index_entries: Vec<_> = upstream_tools
             .iter()
             .map(UpstreamTool::to_index_entry)
@@ -275,6 +317,95 @@ impl ToolweirServer {
             connector,
             gate_override,
         })
+    }
+
+    /// Starts the server immediately from SQLite-cached tool schemas without blocking on
+    /// upstream connections. Call `refresh_upstreams_once` in the background to connect live.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_deferred(
+        paths: AppPaths,
+        limits: SandboxLimits,
+        scrubber: SecretScrubber,
+        store: Arc<Store>,
+        servers_cfg: BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<String>,
+        connector: Arc<dyn UpstreamConnector>,
+        gate_override: Option<Arc<dyn ApprovalGate>>,
+    ) -> anyhow::Result<Self> {
+        let scripts = load_active_scripts(&paths)?;
+        store.replace_scripts(&scripts)?;
+
+        let skills = load_active_skills(&paths)?;
+        store.replace_skills(&skills)?;
+
+        let cached_tools = load_filtered_cached_tools(&store, &servers_cfg)?;
+        let index_entries: Vec<_> = cached_tools
+            .iter()
+            .map(UpstreamTool::to_index_entry)
+            .collect();
+        store.replace_tools(&index_entries)?;
+
+        let lazy_upstream: Arc<dyn UpstreamCaller> = Arc::new(RmcpUpstreamPool::new_lazy(
+            &servers_cfg,
+            proxy_url.as_deref(),
+        ));
+        let promotion = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
+        let sandbox = Arc::new(Sandbox::new(
+            paths.clone(),
+            limits.clone(),
+            scrubber.clone(),
+            Arc::clone(&store),
+            Arc::clone(&lazy_upstream),
+            promotion,
+        ));
+        let snapshot = Arc::new(RwLock::new(RuntimeSnapshot {
+            limits,
+            scrubber,
+            upstream: lazy_upstream,
+            tools: cached_tools,
+            servers_cfg,
+            proxy_url,
+        }));
+
+        Ok(Self {
+            paths,
+            store,
+            sandbox,
+            snapshot,
+            circuit_breaker: Arc::new(CircuitBreaker::new()),
+            connector: Some(connector),
+            gate_override,
+        })
+    }
+
+    /// Connects configured upstreams using the server's connector, merges live tools with
+    /// cached schemas for lazy/degraded servers, updates SQLite FTS5, and swaps the snapshot.
+    pub async fn refresh_upstreams_once(&self) -> anyhow::Result<usize> {
+        let Some(connector) = &self.connector else {
+            return Ok(self.current_tools().len());
+        };
+        let (servers_cfg, proxy_url) = {
+            let guard = self
+                .snapshot
+                .read()
+                .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
+            (guard.servers_cfg.clone(), guard.proxy_url.clone())
+        };
+
+        let new_upstream = connector
+            .connect(&servers_cfg, proxy_url.as_deref())
+            .await?;
+        let live_tools = new_upstream.list_tools().await?;
+        let merged = merge_and_cache_tools(&self.store, &servers_cfg, live_tools)?;
+        let entries: Vec<_> = merged.iter().map(UpstreamTool::to_index_entry).collect();
+        self.store.replace_tools(&entries)?;
+        let count = merged.len();
+
+        if let Ok(mut guard) = self.snapshot.write() {
+            guard.upstream = new_upstream;
+            guard.tools = merged;
+        }
+        Ok(count)
     }
 
     pub fn current_limits(&self) -> SandboxLimits {
@@ -323,7 +454,8 @@ impl ToolweirServer {
                 let new_upstream = connector
                     .connect(&cfg.servers, new_proxy.as_deref())
                     .await?;
-                let new_tools = filter_tools(&cfg.servers, new_upstream.list_tools().await?);
+                let live_tools = new_upstream.list_tools().await?;
+                let new_tools = merge_and_cache_tools(&self.store, &cfg.servers, live_tools)?;
                 let entries: Vec<_> = new_tools.iter().map(UpstreamTool::to_index_entry).collect();
                 self.store.replace_tools(&entries)?;
                 tools_count = new_tools.len();

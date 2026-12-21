@@ -26,7 +26,9 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 # [servers.remote_example]
 # transport = "http"
 # url = "https://mcp.example.com/mcp"
-# headers = { Authorization = "Bearer ${REMOTE_API_TOKEN}" }
+# headers = { Authorization = "Bearer ${REMOTE_API_TOKEN}", X-API-Key = "${REMOTE_KEY}" }
+# required = false
+# lazy = false
 # max_retries = 2
 # retry_backoff_ms = 200
 # circuit_breaker_threshold = 5

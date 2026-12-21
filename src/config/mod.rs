@@ -275,6 +275,10 @@ pub struct UpstreamServerConfig {
     pub circuit_breaker: CircuitBreakerConfig,
     #[serde(flatten, default)]
     pub tool_filter: ToolFilter,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub lazy: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

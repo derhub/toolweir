@@ -21,7 +21,8 @@ Starter templates: [examples/config.toml](../examples/config.toml) and [examples
 Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server names must match `^[a-z][a-z0-9_]{0,63}$` so they map cleanly to `mcp.<server>.<tool>(args)`.
 
 - `transport = "stdio"`: spawns a local child process with `command`, `args`, and resolved `env`.
-- `transport = "http"`: connects to a Streamable HTTP MCP server at `url` with resolved `headers`.
+- `transport = "http"`: connects to a Streamable HTTP MCP server at `url` forwarding all resolved `headers` (both `Authorization` and custom headers such as `X-API-Key`).
+- Startup resilience: `required` (default `false`) allows `toolweir serve` to start with a failing server marked degraded instead of aborting startup; `lazy` (default `false`) defers spawning/connecting until the first `mcp.<server>.*` call while keeping previously cached tool schemas searchable in SQLite. Dead stdio or HTTP connections reconnect transparently on the next call.
 - Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s) for transient upstream failures and per-call timeouts.
 - Optional per-server circuit breaker: `circuit_breaker_threshold` (default `0`, disabled) trips the circuit after that many consecutive failures and fast-fails subsequent calls for `circuit_breaker_cooldown_ms` (default `30000`) before allowing a half-open probe.
 - Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`.

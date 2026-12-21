@@ -20,7 +20,8 @@ use crate::store::{
 };
 use crate::types::{AppPaths, AssetName};
 use crate::upstream::{
-    CircuitBreaker, RmcpUpstreamConnector, RmcpUpstreamPool, UpstreamCaller, filter_tools,
+    CircuitBreaker, ResilientUpstreamConnector, RmcpUpstreamConnector, RmcpUpstreamPool,
+    UpstreamCaller, filter_tools,
 };
 
 #[derive(Debug, Parser)]
@@ -169,21 +170,31 @@ async fn cmd_serve(
     let proxy_url = (cfg.varlock.mode == crate::config::VarlockMode::Proxy)
         .then_some(cfg.varlock.proxy_url.clone())
         .flatten();
-    let upstream =
-        Arc::new(RmcpUpstreamPool::connect_all(&cfg.servers, proxy_url.as_deref()).await?);
+    let has_required_server = cfg.servers.values().any(|s| s.required);
+    let has_eager_server = cfg.servers.values().any(|s| !s.lazy);
 
-    let server = ToolweirServer::initialize_with_connector(
+    let server = ToolweirServer::initialize_deferred(
         paths.clone(),
         cfg.sandbox,
         scrubber,
         store,
-        upstream,
         cfg.servers,
         proxy_url,
-        Some(Arc::new(RmcpUpstreamConnector)),
+        Arc::new(ResilientUpstreamConnector),
         None,
-    )
-    .await?;
+    )?;
+
+    let warm_cache = !server.current_tools().is_empty();
+    if has_required_server || (has_eager_server && !warm_cache) {
+        server.refresh_upstreams_once().await?;
+    } else if has_eager_server {
+        let bg_server = server.clone();
+        tokio::spawn(async move {
+            if let Err(err) = bg_server.refresh_upstreams_once().await {
+                tracing::warn!(error = %err, "background upstream refresh failed");
+            }
+        });
+    }
 
     let _watch_guard = if no_watch {
         None

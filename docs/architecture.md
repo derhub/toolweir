@@ -7,6 +7,7 @@
 - **Sandbox isolation**: each `execute` call runs in a fresh JavaScript context with bounded loop iterations, recursion depth, stack size, log buffer size, and wall-clock timeout. Only `mcp.*`, `scripts.*`, `toolweir.propose(...)`, and captured `console.log` are exposed.
 - **Quarantine boundary**: `staging/` is write-only during `execute`; neither `search` nor `scripts.*` nor hot-reload reads from `staging/`.
 - **Fail-safe hot-reload**: filesystem changes to `config.toml`, `scripts/`, and `skills/` refresh the search index, runtime limits, scrubber, and upstream MCP server connections live. Invalid edits or failed upstream reconnects log a warning and keep the last valid snapshot active.
+- **Resilient startup & schema cache**: discovered upstream tool schemas are persisted in SQLite (`cached_tools`). Warm starts serve MCP `initialize` and `search` immediately from the cache while connecting non-lazy upstreams in the background; optional failing servers start degraded instead of blocking healthy servers.
 
 ## Decisions
 

@@ -289,6 +289,92 @@ impl Store {
             top_sequences,
         })
     }
+
+    /// Replaces cached tool schemas for every server represented in `tools` (plus any
+    /// explicitly listed empty servers), leaving other servers' cached entries intact.
+    pub fn upsert_cached_tools(
+        &self,
+        refreshed_servers: &std::collections::BTreeSet<String>,
+        tools: &[CachedToolRecord],
+    ) -> Result<(), StoreError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        for server in refreshed_servers {
+            tx.execute(
+                "DELETE FROM cached_tools WHERE server = ?1",
+                params![server],
+            )?;
+        }
+        for tool in tools {
+            if !refreshed_servers.contains(&tool.server) {
+                continue;
+            }
+            let schema_json = serde_json::to_string(&tool.input_schema)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO cached_tools (server, name, description, input_schema_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![tool.server, tool.name, tool.description, schema_json, now],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Loads cached tool schemas for the configured server set.
+    pub fn load_cached_tools(
+        &self,
+        configured_servers: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<CachedToolRecord>, StoreError> {
+        if configured_servers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT server, name, description, input_schema_json
+             FROM cached_tools
+             ORDER BY server, name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (server, name, description, schema_json) = row?;
+            if !configured_servers.contains(&server) {
+                continue;
+            }
+            let input_schema =
+                serde_json::from_str(&schema_json).unwrap_or(serde_json::Value::Null);
+            out.push(CachedToolRecord {
+                server,
+                name,
+                description,
+                input_schema,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CachedToolRecord {
+    pub server: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
