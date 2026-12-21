@@ -63,6 +63,7 @@ pub struct ExecutionPolicies {
     pub circuit_breakers: BTreeMap<ServerName, CircuitBreakerConfig>,
     pub circuit_breaker: Arc<CircuitBreaker>,
     pub tool_filters: BTreeMap<ServerName, ToolFilter>,
+    pub dry_run: bool,
 }
 
 /// Executes LLM-written JavaScript inside a fresh, isolated `boa_engine::Context` per run.
@@ -141,6 +142,7 @@ impl Sandbox {
             circuit_breakers: Arc::new(policies.circuit_breakers),
             circuit_breaker: policies.circuit_breaker,
             tool_filters: Arc::new(policies.tool_filters),
+            dry_run: policies.dry_run,
             scrubber: scrubber.clone(),
             store: Arc::clone(&self.store),
             promotion: Arc::clone(&self.promotion),
@@ -229,6 +231,7 @@ struct IsolatedRunInput {
     circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
     circuit_breaker: Arc<CircuitBreaker>,
     tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
+    dry_run: bool,
     scrubber: SecretScrubber,
     store: Arc<Store>,
     promotion: Arc<Promoter>,
@@ -322,6 +325,7 @@ fn build_sandbox_context(
             circuit_breakers: Arc::clone(&input.circuit_breakers),
             circuit_breaker: Arc::clone(&input.circuit_breaker),
             tool_filters: Arc::clone(&input.tool_filters),
+            dry_run: input.dry_run,
             gate: Arc::clone(&input.gate),
             call_log: Rc::clone(&calls),
         },
@@ -339,10 +343,12 @@ fn build_sandbox_context(
         Arc::clone(&input.promotion),
         Arc::clone(&input.store),
         Arc::clone(&input.upstream),
+        input.scrubber.clone(),
         Arc::clone(&input.gate),
         calls,
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
+    bridge::register_web_helpers(&mut ctx).map_err(|e| SandboxError::JsException(e.to_string()))?;
 
     Ok(ctx)
 }

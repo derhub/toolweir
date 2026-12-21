@@ -109,6 +109,7 @@ pub struct McpBindingConfig {
     pub circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
     pub circuit_breaker: Arc<CircuitBreaker>,
     pub tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
+    pub dry_run: bool,
     pub gate: Arc<dyn ApprovalGate>,
     pub call_log: Rc<RefCell<Vec<String>>>,
 }
@@ -371,6 +372,7 @@ fn build_mcp_tool_fn(
         .tool_filters
         .get(&server)
         .is_some_and(|f| f.requires_confirmation(&tool_name));
+    let dry_run = cfg.dry_run;
     let gate = Arc::clone(&cfg.gate);
     let call_log = Rc::clone(&cfg.call_log);
 
@@ -391,6 +393,7 @@ fn build_mcp_tool_fn(
                 breaker_cfg,
                 breaker: Arc::clone(&breaker),
                 requires_confirmation,
+                dry_run,
                 gate: Arc::clone(&gate),
                 server: server.clone(),
                 tool_name: tool_name.clone(),
@@ -421,6 +424,7 @@ struct UpstreamCallSpec {
     breaker_cfg: CircuitBreakerConfig,
     breaker: Arc<CircuitBreaker>,
     requires_confirmation: bool,
+    dry_run: bool,
     gate: Arc<dyn ApprovalGate>,
     server: ServerName,
     tool_name: String,
@@ -429,6 +433,15 @@ struct UpstreamCallSpec {
 }
 
 async fn invoke_upstream_tool(spec: UpstreamCallSpec) -> Result<Value, String> {
+    if spec.dry_run {
+        return Ok(serde_json::json!({
+            "__dry_run": true,
+            "server": spec.server.to_string(),
+            "tool": spec.tool_name,
+            "args": spec.scrubber.scrub_json(&spec.args),
+        }));
+    }
+
     if spec.requires_confirmation {
         let scrubbed_args = spec.scrubber.scrub_json(&spec.args);
         let decision = spec
@@ -685,6 +698,7 @@ pub fn register_toolweir_bindings(
     promotion: Arc<Promoter>,
     store: Arc<Store>,
     upstream: Arc<dyn UpstreamCaller>,
+    scrubber: SecretScrubber,
     gate: Arc<dyn ApprovalGate>,
     call_log: Rc<RefCell<Vec<String>>>,
 ) -> JsResult<()> {
@@ -723,6 +737,7 @@ pub fn register_toolweir_bindings(
         })
     };
 
+    let search_store = Arc::clone(&store);
     // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
     let search_fn = unsafe {
         NativeFunction::from_closure(move |_this, args, ctx| {
@@ -735,7 +750,7 @@ pub fn register_toolweir_bindings(
                 .as_number()
                 .map(|n| n.max(1.0) as usize)
                 .unwrap_or(10);
-            let hits = store
+            let hits = search_store
                 .search(&query, limit)
                 .map_err(|e| JsNativeError::error().with_message(format!("search failed: {e}")))?;
             let json = serde_json::to_value(&hits).unwrap_or(Value::Array(Vec::new()));
@@ -771,13 +786,232 @@ pub fn register_toolweir_bindings(
         })
     };
 
+    let sleep_fn = NativeFunction::from_fn_ptr(|_this, args, ctx| {
+        let ms = args
+            .get_or_undefined(0)
+            .as_number()
+            .unwrap_or(0.0)
+            .clamp(0.0, 30_000.0) as u64;
+        let (promise, resolvers) = JsPromise::new_pending(ctx);
+        ctx.enqueue_job(
+            NativeAsyncJob::new(async move |ctx_cell| {
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                let mut ctx_ref = ctx_cell.borrow_mut();
+                resolvers.resolve.call(
+                    &JsValue::undefined(),
+                    &[JsValue::undefined()],
+                    &mut ctx_ref,
+                )?;
+                Ok(JsValue::undefined())
+            })
+            .into(),
+        );
+        Ok(promise.into())
+    });
+
+    let kv_obj = build_kv_object(ctx, store, scrubber);
+
     let toolweir_obj = ObjectInitializer::new(ctx)
         .function(propose_fn, js_string!("propose"), 1)
         .function(search_fn, js_string!("search"), 2)
         .function(status_fn, js_string!("status"), 0)
+        .function(sleep_fn, js_string!("sleep"), 1)
+        .property(js_string!("kv"), kv_obj, Attribute::READONLY)
         .build();
 
     ctx.register_global_property(js_string!("toolweir"), toolweir_obj, Attribute::READONLY)
+}
+
+fn build_kv_object(
+    ctx: &mut Context,
+    store: Arc<Store>,
+    scrubber: SecretScrubber,
+) -> boa_engine::JsObject {
+    let get_store = Arc::clone(&store);
+    // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
+    let get_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let key = args
+                .get_or_undefined(0)
+                .to_string(ctx)?
+                .to_std_string_escaped();
+            let val = get_store
+                .kv_get(&key)
+                .map_err(|e| JsNativeError::error().with_message(format!("kv.get failed: {e}")))?;
+            match val {
+                Some(v) => JsValue::from_json(&v, ctx),
+                None => Ok(JsValue::null()),
+            }
+        })
+    };
+
+    let set_store = Arc::clone(&store);
+    // SAFETY: captured Rust Arc + SecretScrubber hold no Boa GC-traceable values.
+    let set_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let key = args
+                .get_or_undefined(0)
+                .to_string(ctx)?
+                .to_std_string_escaped();
+            if key.is_empty() || key.len() > 256 {
+                return Err(JsNativeError::typ()
+                    .with_message("kv.set key must be 1..=256 bytes")
+                    .into());
+            }
+            let val = args
+                .get_or_undefined(1)
+                .to_json(ctx)?
+                .unwrap_or(Value::Null);
+            let scrubbed = scrubber.scrub_json(&val);
+            let serialized_len = serde_json::to_vec(&scrubbed).map(|v| v.len()).unwrap_or(0);
+            if serialized_len > 65_536 {
+                return Err(JsNativeError::range()
+                    .with_message("kv.set value exceeds 65536 bytes")
+                    .into());
+            }
+            let ttl_secs = args
+                .get_or_undefined(2)
+                .as_number()
+                .filter(|n| *n > 0.0)
+                .map(|n| n as u64);
+            set_store
+                .kv_set(&key, &scrubbed, ttl_secs)
+                .map_err(|e| JsNativeError::error().with_message(format!("kv.set failed: {e}")))?;
+            Ok(JsValue::from(true))
+        })
+    };
+
+    let del_store = Arc::clone(&store);
+    // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
+    let del_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let key = args
+                .get_or_undefined(0)
+                .to_string(ctx)?
+                .to_std_string_escaped();
+            let removed = del_store.kv_delete(&key).map_err(|e| {
+                JsNativeError::error().with_message(format!("kv.delete failed: {e}"))
+            })?;
+            Ok(JsValue::from(removed))
+        })
+    };
+
+    let list_store = store;
+    // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
+    let list_fn = unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let prefix_val = args.get_or_undefined(0);
+            let prefix = if prefix_val.is_undefined() || prefix_val.is_null() {
+                None
+            } else {
+                Some(prefix_val.to_string(ctx)?.to_std_string_escaped())
+            };
+            let limit = args
+                .get_or_undefined(1)
+                .as_number()
+                .map(|n| n.max(1.0) as usize)
+                .unwrap_or(100);
+            let keys = list_store
+                .kv_list(prefix.as_deref(), limit)
+                .map_err(|e| JsNativeError::error().with_message(format!("kv.list failed: {e}")))?;
+            let json = serde_json::to_value(&keys).unwrap_or(Value::Array(Vec::new()));
+            JsValue::from_json(&json, ctx)
+        })
+    };
+
+    ObjectInitializer::new(ctx)
+        .function(get_fn, js_string!("get"), 1)
+        .function(set_fn, js_string!("set"), 3)
+        .function(del_fn, js_string!("delete"), 1)
+        .function(list_fn, js_string!("list"), 2)
+        .build()
+}
+
+pub fn register_web_helpers(ctx: &mut Context) -> JsResult<()> {
+    let btoa_fn = NativeFunction::from_fn_ptr(|_this, args, ctx| {
+        let input = args
+            .get_or_undefined(0)
+            .to_string(ctx)?
+            .to_std_string_escaped();
+        Ok(JsValue::from(JsString::from(base64_encode(
+            input.as_bytes(),
+        ))))
+    });
+    let atob_fn = NativeFunction::from_fn_ptr(|_this, args, ctx| {
+        let input = args
+            .get_or_undefined(0)
+            .to_string(ctx)?
+            .to_std_string_escaped();
+        let bytes = base64_decode(&input).map_err(|msg| JsNativeError::typ().with_message(msg))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|e| JsNativeError::typ().with_message(format!("invalid UTF-8: {e}")))?;
+        Ok(JsValue::from(JsString::from(text)))
+    });
+
+    ctx.register_global_builtin_callable(js_string!("btoa"), 1, btoa_fn)?;
+    ctx.register_global_builtin_callable(js_string!("atob"), 1, atob_fn)?;
+    Ok(())
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (idx, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                pad += 1;
+                continue;
+            }
+            vals[idx] = match b {
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'a'..=b'z' => (b - b'a' + 26) as u32,
+                b'0'..=b'9' => (b - b'0' + 52) as u32,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(format!("invalid base64 byte: {}", b as char)),
+            };
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push(((n >> 16) & 0xff) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if pad < 1 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 pub fn js_to_json_or_empty_obj(val: &JsValue, ctx: &mut Context) -> JsResult<Value> {

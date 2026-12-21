@@ -252,6 +252,7 @@ impl RuntimeSnapshot {
                 .iter()
                 .map(|(name, cfg)| (name.clone(), cfg.tool_filter.clone()))
                 .collect(),
+            dry_run: false,
         }
     }
 }

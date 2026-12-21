@@ -96,6 +96,12 @@ impl Store {
                  succeeded INTEGER NOT NULL,
                  calls_json TEXT NOT NULL,
                  error_summary TEXT
+             );
+             CREATE TABLE IF NOT EXISTS kv_store (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL,
+                 expires_at INTEGER,
+                 updated_at INTEGER NOT NULL
              );",
         )?;
         Ok(Self {

@@ -113,6 +113,9 @@ pub enum Commands {
         /// Run a quarantined draft from staging/ without promoting it
         #[arg(long)]
         staged: bool,
+        /// Intercept `mcp.*` calls and return planned call stubs without executing upstream tools
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show call telemetry, top tools, and workflow promotion candidates
     Stats {
@@ -240,9 +243,12 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Import { path } => cmd_import(&paths, &path),
         Commands::Doctor { json } => cmd_doctor(&paths, json).await,
         Commands::Init { force } => cmd_init(&paths, force),
-        Commands::Run { name, args, staged } => {
-            cmd_run(&paths, &name, args.as_deref(), staged).await
-        }
+        Commands::Run {
+            name,
+            args,
+            staged,
+            dry_run,
+        } => cmd_run(&paths, &name, args.as_deref(), staged, dry_run).await,
         Commands::Stats { json, limit } => cmd_stats(&paths, json, limit),
         Commands::ImportMcp { path, apply } => cmd_import_mcp(&paths, &path, apply),
         Commands::Search { query, limit, json } => cmd_search(&paths, &query, limit, json),
@@ -541,6 +547,7 @@ async fn cmd_run(
     raw_name: &str,
     raw_args: Option<&str>,
     staged: bool,
+    dry_run: bool,
 ) -> anyhow::Result<()> {
     let name = AssetName::parse(raw_name)?;
     let args_json: serde_json::Value = match raw_args {
@@ -582,6 +589,7 @@ async fn cmd_run(
         circuit_breakers: cfg.circuit_breakers(),
         circuit_breaker: Arc::new(CircuitBreaker::new()),
         tool_filters: cfg.tool_filters(),
+        dry_run,
     };
     let output = sandbox
         .execute_with_snapshot(

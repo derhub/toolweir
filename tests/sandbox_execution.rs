@@ -533,6 +533,7 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
         )]),
         circuit_breaker: Arc::clone(&breaker),
         tool_filters: BTreeMap::new(),
+        dry_run: false,
     };
 
     for expected_attempt in 1..=2 {

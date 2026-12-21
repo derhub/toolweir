@@ -422,6 +422,77 @@ impl Store {
         }
         Ok(out)
     }
+
+    pub fn kv_get(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row: Option<(String, Option<i64>)> = conn
+            .query_row(
+                "SELECT value_json, expires_at FROM kv_store WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        let Some((value_json, expires_at)) = row else {
+            return Ok(None);
+        };
+        if expires_at.is_some_and(|exp| exp <= now) {
+            let _ = conn.execute("DELETE FROM kv_store WHERE key = ?1", params![key]);
+            return Ok(None);
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&value_json)?;
+        Ok(Some(parsed))
+    }
+
+    pub fn kv_set(
+        &self,
+        key: &str,
+        value: &serde_json::Value,
+        ttl_secs: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let now = now_unix_secs();
+        let expires_at = ttl_secs.map(|s| now.saturating_add(s as i64));
+        let value_json = serde_json::to_string(value)?;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_store (key, value_json, expires_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![key, value_json, expires_at, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn kv_delete(&self, key: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let deleted = conn.execute("DELETE FROM kv_store WHERE key = ?1", params![key])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn kv_list(&self, prefix: Option<&str>, limit: usize) -> Result<Vec<String>, StoreError> {
+        let now = now_unix_secs();
+        let cap = limit.clamp(1, 500) as i64;
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let _ = conn.execute(
+            "DELETE FROM kv_store WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+            params![now],
+        );
+        let pattern = format!("{}%", prefix.unwrap_or(""));
+        let mut stmt =
+            conn.prepare("SELECT key FROM kv_store WHERE key LIKE ?1 ORDER BY key ASC LIMIT ?2")?;
+        let rows = stmt.query_map(params![pattern, cap], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
