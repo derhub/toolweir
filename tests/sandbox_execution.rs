@@ -11,7 +11,7 @@ use toolweir::config::{
     UpstreamServerConfig, UpstreamTransport,
 };
 use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
-use toolweir::sandbox::{ExecutionPolicies, Sandbox, SandboxError};
+use toolweir::sandbox::{ExecutionPolicies, Sandbox, SandboxError, ServerCallPolicy};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
 use toolweir::upstream::{
@@ -471,11 +471,14 @@ async fn upstream_call_retries_transient_errors_when_configured_and_respects_zer
     assert_eq!(flaky.attempts.load(Ordering::SeqCst), 1);
 
     flaky.attempts.store(0, Ordering::SeqCst);
-    let policies = BTreeMap::from([(
+    let servers = BTreeMap::from([(
         ServerName::parse("flaky").unwrap(),
-        RetryPolicy {
-            max_retries: 2,
-            retry_backoff_ms: 10,
+        ServerCallPolicy {
+            retry: RetryPolicy {
+                max_retries: 2,
+                retry_backoff_ms: 10,
+            },
+            ..ServerCallPolicy::default()
         },
     )]);
     let out = sandbox
@@ -485,7 +488,7 @@ async fn upstream_call_retries_transient_errors_when_configured_and_respects_zer
             SecretScrubber::new(Vec::<String>::new()),
             flaky.clone(),
             ExecutionPolicies {
-                retry_policies: policies,
+                servers,
                 ..ExecutionPolicies::default()
             },
             tools,
@@ -523,19 +526,18 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
     let breaker = Arc::new(CircuitBreaker::new());
     let server = ServerName::parse("flaky").unwrap();
     let policies = ExecutionPolicies {
-        retry_policies: BTreeMap::new(),
-        circuit_breakers: BTreeMap::from([(
+        servers: BTreeMap::from([(
             server,
-            CircuitBreakerConfig {
-                circuit_breaker_threshold: 2,
-                circuit_breaker_cooldown_ms: 80,
+            ServerCallPolicy {
+                circuit_breaker: CircuitBreakerConfig {
+                    circuit_breaker_threshold: 2,
+                    circuit_breaker_cooldown_ms: 80,
+                },
+                ..ServerCallPolicy::default()
             },
         )]),
         circuit_breaker: Arc::clone(&breaker),
-        rate_limits: BTreeMap::new(),
-        rate_limiter: Arc::new(toolweir::upstream::RateLimiter::new()),
-        tool_filters: BTreeMap::new(),
-        dry_run: false,
+        ..ExecutionPolicies::default()
     };
 
     for expected_attempt in 1..=2 {

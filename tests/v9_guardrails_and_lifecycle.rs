@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use toolweir::auth::{StoredOAuthToken, save_token};
 use toolweir::config::{SandboxLimits, SecretScrubber, ToolFilter, load_resolved_config};
 use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
-use toolweir::sandbox::{ExecutionPolicies, Sandbox};
+use toolweir::sandbox::{ExecutionPolicies, Sandbox, ServerCallPolicy};
 use toolweir::server::ToolweirServer;
 use toolweir::server::http::serve_http;
 use toolweir::store::Store;
@@ -96,12 +96,15 @@ async fn confirm_tools_blocks_unapproved_calls_and_allows_approved_calls() {
 
     let srv = ServerName::parse("prod").unwrap();
     let policies = ExecutionPolicies {
-        tool_filters: BTreeMap::from([(
+        servers: BTreeMap::from([(
             srv,
-            ToolFilter {
-                allow_tools: Vec::new(),
-                deny_tools: Vec::new(),
-                confirm_tools: vec!["delete_*".to_owned()],
+            ServerCallPolicy {
+                tool_filter: ToolFilter {
+                    allow_tools: Vec::new(),
+                    deny_tools: Vec::new(),
+                    confirm_tools: vec!["delete_*".to_owned()],
+                },
+                ..ServerCallPolicy::default()
             },
         )]),
         ..ExecutionPolicies::default()

@@ -120,7 +120,7 @@ pub enum Commands {
         /// Run a quarantined draft from staging/ without promoting it
         #[arg(long)]
         staged: bool,
-        /// Intercept `mcp.*` calls and return planned call stubs without executing upstream tools
+        /// Intercept `mcp.*` calls and return planned call stubs without contacting upstream servers
         #[arg(long)]
         dry_run: bool,
     },
@@ -700,15 +700,12 @@ async fn execute_code(
         Arc::clone(&upstream),
         promoter,
     );
-    let policies = ExecutionPolicies {
-        retry_policies: cfg.retry_policies(),
-        circuit_breakers: cfg.circuit_breakers(),
-        circuit_breaker: Arc::new(CircuitBreaker::new()),
-        rate_limits: cfg.rate_limits(),
-        rate_limiter: Arc::new(RateLimiter::new()),
-        tool_filters: cfg.tool_filters(),
+    let policies = ExecutionPolicies::from_servers(
+        &cfg.servers,
+        Arc::new(CircuitBreaker::new()),
+        Arc::new(RateLimiter::new()),
         dry_run,
-    };
+    );
     let output = sandbox
         .execute_with_snapshot(
             code,

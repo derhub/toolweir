@@ -11,7 +11,7 @@ use toolweir::config::{SandboxLimits, SecretScrubber};
 use toolweir::promotion::{
     ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal, ProposalKind,
 };
-use toolweir::sandbox::{ExecutionPolicies, Sandbox};
+use toolweir::sandbox::{ExecutionPolicies, Sandbox, ServerCallPolicy};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, AssetName, ServerName};
 use toolweir::upstream::{RateLimiter, UpstreamCaller, UpstreamError, UpstreamTool};
@@ -74,7 +74,13 @@ async fn rate_limiter_enforces_max_calls_per_minute_across_calls() {
 
     let srv = ServerName::parse("api").unwrap();
     let policies = ExecutionPolicies {
-        rate_limits: BTreeMap::from([(srv, 2)]),
+        servers: BTreeMap::from([(
+            srv,
+            ServerCallPolicy {
+                max_calls_per_minute: 2,
+                ..ServerCallPolicy::default()
+            },
+        )]),
         rate_limiter: Arc::new(RateLimiter::new()),
         ..ExecutionPolicies::default()
     };

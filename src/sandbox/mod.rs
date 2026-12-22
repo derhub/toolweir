@@ -1,9 +1,10 @@
 pub mod bridge;
 pub mod executor;
+mod guard;
 pub mod workflow;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,16 +20,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::config::{CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber, ToolFilter};
+use crate::config::{SandboxLimits, SecretScrubber};
 use crate::promotion::{ApprovalGate, Promoter};
 use crate::store::{PatternHint, Store, load_active_scripts, verify_script_hash};
 use crate::types::{AppPaths, ServerName};
-use crate::upstream::{CircuitBreaker, RateLimiter, UpstreamCaller, UpstreamTool};
+use crate::upstream::{UpstreamCaller, UpstreamTool};
 use bridge::{
     LogBuffer, McpBindingConfig, ToolweirBindingConfig, register_console, register_mcp_bindings,
     register_script_bindings, register_toolweir_bindings,
 };
 use executor::TokioJobExecutor;
+use guard::CallGuard;
+pub use guard::{ExecutionPolicies, ServerCallPolicy};
 use workflow::{Verdict, Workflow, WorkflowConfig};
 
 #[derive(Debug, Error)]
@@ -59,17 +62,6 @@ pub struct ExecuteOutput {
     pub calls: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promotion_hint: Option<PatternHint>,
-}
-
-#[derive(Clone, Default)]
-pub struct ExecutionPolicies {
-    pub retry_policies: BTreeMap<ServerName, RetryPolicy>,
-    pub circuit_breakers: BTreeMap<ServerName, CircuitBreakerConfig>,
-    pub circuit_breaker: Arc<CircuitBreaker>,
-    pub rate_limits: BTreeMap<ServerName, u32>,
-    pub rate_limiter: Arc<RateLimiter>,
-    pub tool_filters: BTreeMap<ServerName, ToolFilter>,
-    pub dry_run: bool,
 }
 
 /// Executes LLM-written JavaScript inside a fresh, isolated `boa_engine::Context` per run.
@@ -150,13 +142,7 @@ impl Sandbox {
             active_scripts,
             available_servers,
             upstream,
-            retry_policies: Arc::new(policies.retry_policies),
-            circuit_breakers: Arc::new(policies.circuit_breakers),
-            circuit_breaker: policies.circuit_breaker,
-            rate_limits: Arc::new(policies.rate_limits),
-            rate_limiter: policies.rate_limiter,
-            tool_filters: Arc::new(policies.tool_filters),
-            dry_run: policies.dry_run,
+            policies: Arc::new(policies),
             scrubber: scrubber.clone(),
             store: Arc::clone(&self.store),
             promotion: Arc::clone(&self.promotion),
@@ -241,13 +227,7 @@ struct IsolatedRunInput {
     active_scripts: Vec<crate::store::ScriptAsset>,
     available_servers: BTreeSet<ServerName>,
     upstream: Arc<dyn UpstreamCaller>,
-    retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
-    circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
-    circuit_breaker: Arc<CircuitBreaker>,
-    rate_limits: Arc<BTreeMap<ServerName, u32>>,
-    rate_limiter: Arc<RateLimiter>,
-    tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
-    dry_run: bool,
+    policies: Arc<ExecutionPolicies>,
     scrubber: SecretScrubber,
     store: Arc<Store>,
     promotion: Arc<Promoter>,
@@ -357,18 +337,14 @@ fn build_sandbox_context(
         &mut ctx,
         &input.tools,
         McpBindingConfig {
-            upstream: Arc::clone(&input.upstream),
-            scrubber: input.scrubber.clone(),
-            upstream_timeout_ms: input.limits.upstream_timeout_ms,
-            concurrency,
-            retry_policies: Arc::clone(&input.retry_policies),
-            circuit_breakers: Arc::clone(&input.circuit_breakers),
-            circuit_breaker: Arc::clone(&input.circuit_breaker),
-            rate_limits: Arc::clone(&input.rate_limits),
-            rate_limiter: Arc::clone(&input.rate_limiter),
-            tool_filters: Arc::clone(&input.tool_filters),
-            dry_run: input.dry_run,
-            gate: Arc::clone(&input.gate),
+            guard: Arc::new(CallGuard {
+                policies: Arc::clone(&input.policies),
+                caller: Arc::clone(&input.upstream),
+                gate: Arc::clone(&input.gate),
+                scrubber: input.scrubber.clone(),
+                semaphore: concurrency,
+                timeout_ms: input.limits.upstream_timeout_ms,
+            }),
             call_log: Rc::clone(&calls),
         },
     )
@@ -402,7 +378,7 @@ fn build_sandbox_context(
             script: input.code.clone(),
             lease_ms: input.limits.timeout_ms.saturating_add(5_000),
             stop,
-            dry_run: input.dry_run,
+            dry_run: input.policies.dry_run,
         },
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;

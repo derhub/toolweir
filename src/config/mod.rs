@@ -331,36 +331,6 @@ pub struct ToolweirConfig {
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
 
-impl ToolweirConfig {
-    pub fn retry_policies(&self) -> BTreeMap<ServerName, RetryPolicy> {
-        self.servers
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.retry))
-            .collect()
-    }
-
-    pub fn circuit_breakers(&self) -> BTreeMap<ServerName, CircuitBreakerConfig> {
-        self.servers
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
-            .collect()
-    }
-
-    pub fn tool_filters(&self) -> BTreeMap<ServerName, ToolFilter> {
-        self.servers
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.tool_filter.clone()))
-            .collect()
-    }
-
-    pub fn rate_limits(&self) -> BTreeMap<ServerName, u32> {
-        self.servers
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.max_calls_per_minute))
-            .collect()
-    }
-}
-
 /// Loads `config.toml` (or defaults if missing), merges optional project-local `.toolweir.toml`,
 /// applies any active `--profile`, resolves `${VAR}` placeholders via Varlock + env,
 /// and builds a `SecretScrubber` covering all sensitive, substituted, and OAuth token values.

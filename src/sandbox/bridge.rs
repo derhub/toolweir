@@ -4,8 +4,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::Semaphore;
-
 use boa_engine::job::NativeAsyncJob;
 use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsPromise;
@@ -16,13 +14,12 @@ use boa_engine::{
 };
 use serde_json::Value;
 
-use crate::config::{CircuitBreakerConfig, RetryPolicy, SecretScrubber, ToolFilter};
-use crate::promotion::{ApprovalDecision, ApprovalGate, Promoter, Proposal, ProposalKind};
+use super::guard::{CallGuard, UpstreamOp};
+use crate::config::SecretScrubber;
+use crate::promotion::{ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset, Store};
 use crate::types::{AssetName, ServerName};
-use crate::upstream::{
-    CircuitBreaker, RateLimiter, ServerStatus, UpstreamCaller, UpstreamError, UpstreamTool,
-};
+use crate::upstream::{ServerStatus, UpstreamCaller, UpstreamTool};
 
 /// Bounded in-memory log buffer for `console.log`/`warn`/`error`.
 pub struct LogBuffer {
@@ -103,18 +100,7 @@ fn format_js_arg(val: &JsValue, ctx: &mut Context) -> JsResult<String> {
 }
 
 pub struct McpBindingConfig {
-    pub upstream: Arc<dyn UpstreamCaller>,
-    pub scrubber: SecretScrubber,
-    pub upstream_timeout_ms: u64,
-    pub concurrency: Arc<Semaphore>,
-    pub retry_policies: Arc<BTreeMap<ServerName, RetryPolicy>>,
-    pub circuit_breakers: Arc<BTreeMap<ServerName, CircuitBreakerConfig>>,
-    pub circuit_breaker: Arc<CircuitBreaker>,
-    pub rate_limits: Arc<BTreeMap<ServerName, u32>>,
-    pub rate_limiter: Arc<RateLimiter>,
-    pub tool_filters: Arc<BTreeMap<ServerName, ToolFilter>>,
-    pub dry_run: bool,
-    pub gate: Arc<dyn ApprovalGate>,
+    pub(crate) guard: Arc<CallGuard>,
     pub call_log: Rc<RefCell<Vec<String>>>,
 }
 
@@ -159,45 +145,25 @@ fn build_resources_object(
 ) -> boa_engine::JsObject {
     let list_fn = {
         let srv = server.clone();
-        let caller = Arc::clone(&cfg.upstream);
-        let scrubber = cfg.scrubber.clone();
-        let timeout_ms = cfg.upstream_timeout_ms;
-        let sem = Arc::clone(&cfg.concurrency);
+        let guard = Arc::clone(&cfg.guard);
         let call_log = Rc::clone(&cfg.call_log);
         // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
         unsafe {
             NativeFunction::from_closure(move |_this, _args, ctx| {
-                call_log
-                    .borrow_mut()
-                    .push(format!("mcp.{srv}.$resources.list"));
-                let (promise, resolvers) = JsPromise::new_pending(ctx);
-                let srv = srv.clone();
-                let caller = Arc::clone(&caller);
-                let scrub = scrubber.clone();
-                let sem = Arc::clone(&sem);
-                ctx.enqueue_job(
-                    NativeAsyncJob::new(async move |ctx_cell| {
-                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
-                            caller.list_resources(&srv).await
-                        })
-                        .await;
-                        let mut ctx_ref = ctx_cell.borrow_mut();
-                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
-                        Ok(JsValue::undefined())
-                    })
-                    .into(),
-                );
-                Ok(promise.into())
+                Ok(enqueue_call(
+                    &guard,
+                    &call_log,
+                    &srv,
+                    UpstreamOp::ListResources,
+                    ctx,
+                ))
             })
         }
     };
 
     let read_fn = {
         let srv = server.clone();
-        let caller = Arc::clone(&cfg.upstream);
-        let scrubber = cfg.scrubber.clone();
-        let timeout_ms = cfg.upstream_timeout_ms;
-        let sem = Arc::clone(&cfg.concurrency);
+        let guard = Arc::clone(&cfg.guard);
         let call_log = Rc::clone(&cfg.call_log);
         // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
         unsafe {
@@ -211,27 +177,8 @@ fn build_resources_object(
                         .with_message("mcp.<server>.$resources.read(uri) requires a non-empty URI")
                         .into());
                 }
-                call_log
-                    .borrow_mut()
-                    .push(format!("mcp.{srv}.$resources.read"));
-                let (promise, resolvers) = JsPromise::new_pending(ctx);
-                let srv = srv.clone();
-                let caller = Arc::clone(&caller);
-                let scrub = scrubber.clone();
-                let sem = Arc::clone(&sem);
-                ctx.enqueue_job(
-                    NativeAsyncJob::new(async move |ctx_cell| {
-                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
-                            caller.read_resource(&srv, &uri).await
-                        })
-                        .await;
-                        let mut ctx_ref = ctx_cell.borrow_mut();
-                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
-                        Ok(JsValue::undefined())
-                    })
-                    .into(),
-                );
-                Ok(promise.into())
+                let op = UpstreamOp::ReadResource { uri };
+                Ok(enqueue_call(&guard, &call_log, &srv, op, ctx))
             })
         }
     };
@@ -249,82 +196,45 @@ fn build_prompts_object(
 ) -> boa_engine::JsObject {
     let list_fn = {
         let srv = server.clone();
-        let caller = Arc::clone(&cfg.upstream);
-        let scrubber = cfg.scrubber.clone();
-        let timeout_ms = cfg.upstream_timeout_ms;
-        let sem = Arc::clone(&cfg.concurrency);
+        let guard = Arc::clone(&cfg.guard);
         let call_log = Rc::clone(&cfg.call_log);
         // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
         unsafe {
             NativeFunction::from_closure(move |_this, _args, ctx| {
-                call_log
-                    .borrow_mut()
-                    .push(format!("mcp.{srv}.$prompts.list"));
-                let (promise, resolvers) = JsPromise::new_pending(ctx);
-                let srv = srv.clone();
-                let caller = Arc::clone(&caller);
-                let scrub = scrubber.clone();
-                let sem = Arc::clone(&sem);
-                ctx.enqueue_job(
-                    NativeAsyncJob::new(async move |ctx_cell| {
-                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
-                            caller.list_prompts(&srv).await
-                        })
-                        .await;
-                        let mut ctx_ref = ctx_cell.borrow_mut();
-                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
-                        Ok(JsValue::undefined())
-                    })
-                    .into(),
-                );
-                Ok(promise.into())
+                Ok(enqueue_call(
+                    &guard,
+                    &call_log,
+                    &srv,
+                    UpstreamOp::ListPrompts,
+                    ctx,
+                ))
             })
         }
     };
 
     let get_fn = {
         let srv = server.clone();
-        let caller = Arc::clone(&cfg.upstream);
-        let scrubber = cfg.scrubber.clone();
-        let timeout_ms = cfg.upstream_timeout_ms;
-        let sem = Arc::clone(&cfg.concurrency);
+        let guard = Arc::clone(&cfg.guard);
         let call_log = Rc::clone(&cfg.call_log);
         // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
         unsafe {
             NativeFunction::from_closure(move |_this, args, ctx| {
-                let prompt_name = args
+                let name = args
                     .get_or_undefined(0)
                     .to_string(ctx)?
                     .to_std_string_escaped();
-                if prompt_name.trim().is_empty() {
+                if name.trim().is_empty() {
                     return Err(JsNativeError::typ()
                         .with_message(
                             "mcp.<server>.$prompts.get(name, args?) requires a prompt name",
                         )
                         .into());
                 }
-                let prompt_args = js_to_json_or_empty_obj(args.get_or_undefined(1), ctx)?;
-                call_log
-                    .borrow_mut()
-                    .push(format!("mcp.{srv}.$prompts.get"));
-                let (promise, resolvers) = JsPromise::new_pending(ctx);
-                let srv = srv.clone();
-                let caller = Arc::clone(&caller);
-                let scrub = scrubber.clone();
-                let sem = Arc::clone(&sem);
-                ctx.enqueue_job(
-                    NativeAsyncJob::new(async move |ctx_cell| {
-                        let res = run_bounded_upstream(sem, timeout_ms, &scrub, async move {
-                            caller.get_prompt(&srv, &prompt_name, prompt_args).await
-                        })
-                        .await;
-                        let mut ctx_ref = ctx_cell.borrow_mut();
-                        settle_js_result(&resolvers, res, &mut ctx_ref)?;
-                        Ok(JsValue::undefined())
-                    })
-                    .into(),
-                );
-                Ok(promise.into())
+                let op = UpstreamOp::GetPrompt {
+                    name,
+                    args: js_to_json_or_empty_obj(args.get_or_undefined(1), ctx)?,
+                };
+                Ok(enqueue_call(&guard, &call_log, &srv, op, ctx))
             })
         }
     };
@@ -335,229 +245,50 @@ fn build_prompts_object(
         .build()
 }
 
-async fn run_bounded_upstream<F>(
-    semaphore: Arc<Semaphore>,
-    timeout_ms: u64,
-    scrubber: &SecretScrubber,
-    fut: F,
-) -> Result<Value, String>
-where
-    F: std::future::Future<Output = Result<Value, UpstreamError>>,
-{
-    let _permit = semaphore
-        .acquire_owned()
-        .await
-        .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
-    let timed = tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await;
-    match timed {
-        Ok(Ok(val)) => Ok(scrubber.scrub_json(&val)),
-        Ok(Err(err)) => Err(scrubber.scrub_str(&err.to_string())),
-        Err(_) => Err(format!("upstream request timed out after {timeout_ms}ms")),
-    }
-}
-
 fn build_mcp_tool_fn(
     server: ServerName,
     tool_name: String,
     cfg: &McpBindingConfig,
 ) -> NativeFunction {
-    let upstream = Arc::clone(&cfg.upstream);
-    let scrubber = cfg.scrubber.clone();
-    let timeout_ms = cfg.upstream_timeout_ms;
-    let concurrency = Arc::clone(&cfg.concurrency);
-    let retry_policy = cfg.retry_policies.get(&server).copied().unwrap_or_default();
-    let breaker_cfg = cfg
-        .circuit_breakers
-        .get(&server)
-        .copied()
-        .unwrap_or_default();
-    let breaker = Arc::clone(&cfg.circuit_breaker);
-    let max_per_min = cfg.rate_limits.get(&server).copied().unwrap_or(0);
-    let rate_limiter = Arc::clone(&cfg.rate_limiter);
-    let requires_confirmation = cfg
-        .tool_filters
-        .get(&server)
-        .is_some_and(|f| f.requires_confirmation(&tool_name));
-    let dry_run = cfg.dry_run;
-    let gate = Arc::clone(&cfg.gate);
+    let guard = Arc::clone(&cfg.guard);
     let call_log = Rc::clone(&cfg.call_log);
 
     // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
     unsafe {
         NativeFunction::from_closure(move |_this, args, ctx| {
-            let json_args = js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?;
-            call_log
-                .borrow_mut()
-                .push(format!("mcp.{server}.{tool_name}"));
-
-            let (promise, resolvers) = JsPromise::new_pending(ctx);
-            let call = UpstreamCallSpec {
-                caller: Arc::clone(&upstream),
-                semaphore: Arc::clone(&concurrency),
-                timeout_ms,
-                retry_policy,
-                breaker_cfg,
-                breaker: Arc::clone(&breaker),
-                max_per_min,
-                rate_limiter: Arc::clone(&rate_limiter),
-                requires_confirmation,
-                dry_run,
-                gate: Arc::clone(&gate),
-                server: server.clone(),
-                tool_name: tool_name.clone(),
-                args: json_args,
-                scrubber: scrubber.clone(),
+            let op = UpstreamOp::CallTool {
+                tool: tool_name.clone(),
+                args: js_to_json_or_empty_obj(args.get_or_undefined(0), ctx)?,
             };
-
-            ctx.enqueue_job(
-                NativeAsyncJob::new(async move |ctx_cell| {
-                    let result = invoke_upstream_tool(call).await;
-                    let mut ctx_ref = ctx_cell.borrow_mut();
-                    settle_js_result(&resolvers, result, &mut ctx_ref)?;
-                    Ok(JsValue::undefined())
-                })
-                .into(),
-            );
-
-            Ok(promise.into())
+            Ok(enqueue_call(&guard, &call_log, &server, op, ctx))
         })
     }
 }
 
-struct UpstreamCallSpec {
-    caller: Arc<dyn UpstreamCaller>,
-    semaphore: Arc<Semaphore>,
-    timeout_ms: u64,
-    retry_policy: RetryPolicy,
-    breaker_cfg: CircuitBreakerConfig,
-    breaker: Arc<CircuitBreaker>,
-    max_per_min: u32,
-    rate_limiter: Arc<RateLimiter>,
-    requires_confirmation: bool,
-    dry_run: bool,
-    gate: Arc<dyn ApprovalGate>,
-    server: ServerName,
-    tool_name: String,
-    args: Value,
-    scrubber: SecretScrubber,
-}
-
-async fn invoke_upstream_tool(spec: UpstreamCallSpec) -> Result<Value, String> {
-    if spec.dry_run {
-        return Ok(serde_json::json!({
-            "__dry_run": true,
-            "server": spec.server.to_string(),
-            "tool": spec.tool_name,
-            "args": spec.scrubber.scrub_json(&spec.args),
-        }));
-    }
-
-    if spec.requires_confirmation {
-        let scrubbed_args = spec.scrubber.scrub_json(&spec.args);
-        let decision = spec
-            .gate
-            .confirm_tool_call(&spec.server, &spec.tool_name, &scrubbed_args)
-            .await
-            .map_err(|e| {
-                format!(
-                    "approval gate failed for mcp.{}.{}: {e}",
-                    spec.server, spec.tool_name
-                )
-            })?;
-        match decision {
-            ApprovalDecision::Approved => {}
-            ApprovalDecision::Declined { reason } => {
-                let detail = reason.unwrap_or_else(|| "declined by operator".to_owned());
-                return Err(format!(
-                    "upstream call mcp.{}.{} rejected: {detail}",
-                    spec.server, spec.tool_name
-                ));
-            }
-            ApprovalDecision::Deferred => {
-                return Err(format!(
-                    "upstream call mcp.{}.{} requires operator approval (deferred)",
-                    spec.server, spec.tool_name
-                ));
-            }
-        }
-    }
-
-    if let Err(remaining_ms) = spec.breaker.check_allowed(&spec.server, spec.breaker_cfg) {
-        return Err(format!(
-            "circuit breaker open for server '{}'; retry after {remaining_ms}ms",
-            spec.server
-        ));
-    }
-
-    if let Err(limit) = spec
-        .rate_limiter
-        .check_and_record(&spec.server, spec.max_per_min)
-    {
-        return Err(format!(
-            "rate limit exceeded for server '{}' (max {limit} calls/min)",
-            spec.server
-        ));
-    }
-
-    let total_attempts = spec.retry_policy.max_retries.saturating_add(1);
-
-    for attempt in 0..total_attempts {
-        let _permit = Arc::clone(&spec.semaphore)
-            .acquire_owned()
-            .await
-            .map_err(|_| "upstream concurrency limiter closed".to_owned())?;
-
-        let timeout_dur = Duration::from_millis(spec.timeout_ms);
-        let timed = tokio::time::timeout(
-            timeout_dur,
-            spec.caller
-                .call_tool(&spec.server, &spec.tool_name, spec.args.clone()),
-        )
-        .await;
-        drop(_permit);
-
-        let (err_msg, retryable) = match timed {
-            Ok(Ok(val)) => {
-                spec.breaker.record_success(&spec.server, spec.breaker_cfg);
-                return Ok(spec.scrubber.scrub_json(&val));
-            }
-            Ok(Err(UpstreamError::UnknownServer(s))) => (
-                spec.scrubber
-                    .scrub_str(&UpstreamError::UnknownServer(s).to_string()),
-                false,
-            ),
-            Ok(Err(err)) => (spec.scrubber.scrub_str(&err.to_string()), true),
-            Err(_) => (
-                format!(
-                    "upstream call mcp.{}.{} timed out after {}ms",
-                    spec.server, spec.tool_name, spec.timeout_ms
-                ),
-                true,
-            ),
-        };
-
-        let has_more_attempts = attempt + 1 < total_attempts;
-        if !retryable || !has_more_attempts {
-            if retryable {
-                spec.breaker.record_failure(&spec.server, spec.breaker_cfg);
-            }
-            return Err(err_msg);
-        }
-
-        let backoff_ms = spec
-            .retry_policy
-            .retry_backoff_ms
-            .saturating_mul(1u64 << attempt.min(10))
-            .min(30_000);
-        if backoff_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        }
-    }
-
-    Err(format!(
-        "upstream call mcp.{}.{} failed",
-        spec.server, spec.tool_name
-    ))
+/// Logs the call and returns a promise settled by the guarded upstream request.
+fn enqueue_call(
+    guard: &Arc<CallGuard>,
+    call_log: &RefCell<Vec<String>>,
+    server: &ServerName,
+    op: UpstreamOp,
+    ctx: &mut Context,
+) -> JsValue {
+    call_log
+        .borrow_mut()
+        .push(format!("mcp.{server}.{}", op.label()));
+    let (promise, resolvers) = JsPromise::new_pending(ctx);
+    let guard = Arc::clone(guard);
+    let server = server.clone();
+    ctx.enqueue_job(
+        NativeAsyncJob::new(async move |ctx_cell| {
+            let result = guard.call(&server, op).await;
+            let mut ctx_ref = ctx_cell.borrow_mut();
+            settle_js_result(&resolvers, result, &mut ctx_ref)?;
+            Ok(JsValue::undefined())
+        })
+        .into(),
+    );
+    promise.into()
 }
 
 fn settle_js_result(

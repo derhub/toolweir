@@ -240,31 +240,7 @@ impl RuntimeSnapshot {
         circuit_breaker: Arc<CircuitBreaker>,
         rate_limiter: Arc<RateLimiter>,
     ) -> ExecutionPolicies {
-        ExecutionPolicies {
-            retry_policies: self
-                .servers_cfg
-                .iter()
-                .map(|(name, cfg)| (name.clone(), cfg.retry))
-                .collect(),
-            circuit_breakers: self
-                .servers_cfg
-                .iter()
-                .map(|(name, cfg)| (name.clone(), cfg.circuit_breaker))
-                .collect(),
-            circuit_breaker,
-            rate_limits: self
-                .servers_cfg
-                .iter()
-                .map(|(name, cfg)| (name.clone(), cfg.max_calls_per_minute))
-                .collect(),
-            rate_limiter,
-            tool_filters: self
-                .servers_cfg
-                .iter()
-                .map(|(name, cfg)| (name.clone(), cfg.tool_filter.clone()))
-                .collect(),
-            dry_run: false,
-        }
+        ExecutionPolicies::from_servers(&self.servers_cfg, circuit_breaker, rate_limiter, false)
     }
 }
 
