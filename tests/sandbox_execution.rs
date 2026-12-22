@@ -403,14 +403,13 @@ impl UpstreamCaller for FlakyUpstream {
     async fn call_tool(
         &self,
         server: &ServerName,
-        tool: &str,
+        _tool: &str,
         _arguments: Value,
     ) -> Result<Value, UpstreamError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if attempt <= self.fail_times {
-            return Err(UpstreamError::CallFailed {
+            return Err(UpstreamError::Connect {
                 server: server.clone(),
-                tool: tool.to_owned(),
                 reason: format!("transient 503 on attempt {attempt}"),
             });
         }
@@ -451,7 +450,7 @@ async fn upstream_call_retries_transient_errors_when_configured_and_respects_zer
         .expect_err("default max_retries=0 must not retry");
     assert_eq!(
         err_default.to_string(),
-        "JavaScript execution error: upstream call mcp.flaky.ping failed: transient 503 on attempt 1"
+        "JavaScript execution error: failed to connect to upstream server flaky: transient 503 on attempt 1"
     );
     assert_eq!(flaky.attempts.load(Ordering::SeqCst), 1);
 
@@ -544,7 +543,7 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
         assert_eq!(
             err.to_string(),
             format!(
-                "JavaScript execution error: upstream call mcp.flaky.ping failed: transient 503 on attempt {expected_attempt}"
+                "JavaScript execution error: failed to connect to upstream server flaky: transient 503 on attempt {expected_attempt}"
             )
         );
     }

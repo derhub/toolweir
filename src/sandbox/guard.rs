@@ -84,6 +84,12 @@ impl UpstreamOp {
         }
     }
 
+    /// Reads have no side effects, so sending one twice is safe. Every tool call counts as a
+    /// write: upstream tool annotations are not trusted.
+    fn is_read(&self) -> bool {
+        !matches!(self, Self::CallTool { .. })
+    }
+
     fn args(&self) -> Value {
         match self {
             Self::CallTool { args, .. } => args.clone(),
@@ -96,6 +102,8 @@ impl UpstreamOp {
 
 /// Applies dry-run, circuit breaker, rate limit, confirmation, retry, timeout,
 /// concurrency and scrubbing, in that order, to upstream calls of one sandbox run.
+/// A tool call that may have reached the server is never resent; only reads and requests
+/// that failed before being sent are retried.
 /// Every attempt, retries included, takes a rate-limit slot; tool-level errors are
 /// neither retried nor counted as breaker failures.
 pub(crate) struct CallGuard {
@@ -182,23 +190,26 @@ impl CallGuard {
                         .record_success(server, policy.circuit_breaker);
                     return Err(self.scrubber().scrub_str(&err.to_string()));
                 }
-                Ok(Err(err)) => (
-                    self.scrubber().scrub_str(&err.to_string()),
-                    !matches!(err, UpstreamError::UnknownServer(_)),
-                ),
+                Ok(Err(err @ UpstreamError::UnknownServer(_))) => {
+                    return Err(self.scrubber().scrub_str(&err.to_string()));
+                }
+                // Connect and HTTP transport setup errors are raised before the request is sent.
+                Ok(Err(
+                    err @ (UpstreamError::Connect { .. } | UpstreamError::HttpFailed { .. }),
+                )) => (self.scrubber().scrub_str(&err.to_string()), true),
+                Ok(Err(err @ UpstreamError::CallFailed { .. })) => {
+                    (self.scrubber().scrub_str(&err.to_string()), op.is_read())
+                }
                 Err(_) => (
                     format!(
                         "upstream call mcp.{server}.{label} timed out after {}ms",
                         self.timeout_ms
                     ),
-                    true,
+                    op.is_read(),
                 ),
             };
 
-            if !retryable {
-                return Err(err_msg);
-            }
-            if attempt + 1 == total_attempts {
+            if !retryable || attempt + 1 == total_attempts {
                 self.policies
                     .circuit_breaker
                     .record_failure(server, policy.circuit_breaker);

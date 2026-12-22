@@ -47,8 +47,13 @@ def append(env_key, line):
             f.write(line + "\n")
 
 append("SPAWN_LOG", str(os.getpid()))
+exit_marker = os.environ.get("EXIT_FIRST_SPAWN")
+if exit_marker and not os.path.exists(exit_marker):
+    open(exit_marker, "w").close()
+    sys.exit(0)
 crash_after_first = os.environ.get("CRASH_AFTER_FIRST_CALL") == "1"
 calls = 0
+reads = 0
 
 def send(resp):
     sys.stdout.write(json.dumps(resp) + "\n")
@@ -66,7 +71,7 @@ for raw in sys.stdin:
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "mini", "version": "0.1.0"}}})
-    elif method == "notifications/initialized":
+    elif method.startswith("notifications/"):
         continue
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
@@ -76,6 +81,8 @@ for raw in sys.stdin:
         calls += 1
         name = msg["params"]["name"]
         append("CALL_LOG", name)
+        if name == "hang":
+            continue
         if name == "crash_once":
             marker = os.environ["CRASH_MARKER"]
             if not os.path.exists(marker):
@@ -89,6 +96,11 @@ for raw in sys.stdin:
         if crash_after_first and calls == 1 and not os.path.exists(os.environ["CRASH_MARKER"]):
             open(os.environ["CRASH_MARKER"], "w").close()
             sys.exit(0)
+    elif method == "resources/read":
+        reads += 1
+        append("CALL_LOG", "resources/read")
+        if reads > 1:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"contents": []}})
     else:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "not found"}})
 "#;
@@ -174,14 +186,13 @@ impl UpstreamCaller for FlakyUpstream {
     async fn call_tool(
         &self,
         server: &ServerName,
-        tool: &str,
+        _tool: &str,
         _args: Value,
     ) -> Result<Value, UpstreamError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if attempt <= self.fail_times {
-            return Err(UpstreamError::CallFailed {
+            return Err(UpstreamError::Connect {
                 server: server.clone(),
-                tool: tool.to_owned(),
                 reason: format!("transient 503 on attempt {attempt}"),
             });
         }
@@ -252,6 +263,138 @@ async fn transport_failure_mid_call_is_not_resent_and_next_call_reconnects() {
     assert_eq!(
         log_lines(&dir.path().join("call.log")),
         vec!["crash_once", "crash_once"]
+    );
+}
+
+/// Runs `script` against one stdio `mini` server that allows two retries per call.
+async fn run_with_retries(
+    dir: &Path,
+    env: BTreeMap<String, String>,
+    lazy: bool,
+    circuit_breaker: CircuitBreakerConfig,
+    script: &str,
+) -> Value {
+    let (server_py, _) = mini_server(dir);
+    let paths = temp_paths(dir);
+    let srv = ServerName::parse("mini").unwrap();
+    let servers = BTreeMap::from([(srv, stdio_cfg(&server_py, env, lazy))]);
+    let pool: Arc<dyn UpstreamCaller> = Arc::new(
+        RmcpUpstreamPool::connect_resilient(&servers, None)
+            .await
+            .expect("connect"),
+    );
+    let policies = one_server_policies(
+        "mini",
+        ServerCallPolicy {
+            retry: RetryPolicy {
+                max_retries: 2,
+                retry_backoff_ms: 1,
+            },
+            circuit_breaker,
+            ..ServerCallPolicy::default()
+        },
+    );
+    let limits = SandboxLimits {
+        upstream_timeout_ms: 500,
+        ..SandboxLimits::default()
+    };
+
+    sandbox_for(&paths, pool.clone())
+        .execute_with_snapshot(
+            script,
+            limits,
+            SecretScrubber::default(),
+            pool,
+            policies,
+            ["ping", "crash_once", "hang"]
+                .map(|name| tool("mini", name))
+                .to_vec(),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
+        )
+        .await
+        .expect("script")
+        .value
+}
+
+#[tokio::test]
+async fn tool_call_that_may_have_reached_the_server_is_sent_once() {
+    let dir = tempdir().expect("tempdir");
+    let (_, env) = mini_server(dir.path());
+
+    let value = run_with_retries(
+        dir.path(),
+        env,
+        false,
+        CircuitBreakerConfig {
+            circuit_breaker_threshold: 2,
+            circuit_breaker_cooldown_ms: 60_000,
+        },
+        r#"
+        const errors = [];
+        for (const name of ["hang", "crash_once", "ping"]) {
+            try { await mcp.mini[name]({}); }
+            catch (e) { errors.push(String(e).split(";")[0]); }
+        }
+        return errors;
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        value,
+        json!([
+            "upstream call mcp.mini.hang timed out after 500ms",
+            "upstream call mcp.mini.crash_once failed: Transport closed",
+            "circuit breaker open for server 'mini'",
+        ])
+    );
+    assert_eq!(
+        log_lines(&dir.path().join("call.log")),
+        vec!["hang", "crash_once"]
+    );
+}
+
+#[tokio::test]
+async fn call_whose_connect_failed_is_retried() {
+    let dir = tempdir().expect("tempdir");
+    let (_, mut env) = mini_server(dir.path());
+    env.insert(
+        "EXIT_FIRST_SPAWN".to_owned(),
+        dir.path().join("exited").to_str().unwrap().to_owned(),
+    );
+
+    let value = run_with_retries(
+        dir.path(),
+        env,
+        true,
+        CircuitBreakerConfig::default(),
+        "await mcp.mini.ping({}); return 'ok';",
+    )
+    .await;
+
+    assert_eq!(value, json!("ok"));
+    assert_eq!(log_lines(&dir.path().join("spawn.log")).len(), 2);
+    assert_eq!(log_lines(&dir.path().join("call.log")), vec!["ping"]);
+}
+
+#[tokio::test]
+async fn timed_out_resource_read_is_retried() {
+    let dir = tempdir().expect("tempdir");
+    let (_, env) = mini_server(dir.path());
+
+    let value = run_with_retries(
+        dir.path(),
+        env,
+        false,
+        CircuitBreakerConfig::default(),
+        "return await mcp.mini.$resources.read('file:///a');",
+    )
+    .await;
+
+    assert_eq!(value, json!({ "contents": [] }));
+    assert_eq!(
+        log_lines(&dir.path().join("call.log")),
+        vec!["resources/read", "resources/read"]
     );
 }
 

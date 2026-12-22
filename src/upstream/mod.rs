@@ -56,6 +56,7 @@ pub fn filter_tools(
 pub enum UpstreamError {
     #[error("unknown upstream server {0}")]
     UnknownServer(ServerName),
+    /// Raised only before a request is sent; the retry guard relies on this.
     #[error("failed to connect to upstream server {server}: {reason}")]
     Connect { server: ServerName, reason: String },
     #[error("upstream call mcp.{server}.{tool} failed: {reason}")]
@@ -71,6 +72,7 @@ pub enum UpstreamError {
         tool: String,
         reason: String,
     },
+    /// Raised only before a request is sent; the retry guard relies on this.
     #[error("HTTP upstream transport for {server} failed: {reason}")]
     HttpFailed { server: ServerName, reason: String },
 }
@@ -854,8 +856,8 @@ impl UpstreamCaller for RmcpUpstreamPool {
                 tool: tool.to_owned(),
                 reason,
             }),
-            // The request may have reached the server, so it is not resent here; only the
-            // caller's retry policy may repeat it. The next call reconnects.
+            // The request may have reached the server, so it is not resent. The next call
+            // reconnects.
             ClientCallOutcome::TransportError(reason) => {
                 tracing::warn!(
                     server = %server,
