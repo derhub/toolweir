@@ -35,6 +35,21 @@ pub(crate) struct Intent {
     pub(crate) args: Map<String, Value>,
     pub(crate) effect: EffectKey,
     pub(crate) content: ContentKey,
+    /// The listed hints the decision used; a fresh connection must list the same.
+    pub(crate) annotations: Annotations,
+}
+
+/// Why one attempt sent nothing or has no known outcome.
+enum Failure {
+    Send(SendError),
+    /// A fresh connection listed the tool differently from what the decision used.
+    Changed(String),
+}
+
+impl From<SendError> for Failure {
+    fn from(err: SendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl Intent {
@@ -91,6 +106,11 @@ impl Gateway {
         if decision == Decision::Deny {
             return self.deny(run, call, "policy:deny");
         }
+        // A send needs a fresh listing equal to the one decided on, so a tool that could
+        // not be listed can never be sent; refuse it before anyone is asked.
+        if schema == SchemaHash::UNLISTED {
+            return self.deny(run, call, "upstream:unlisted");
+        }
         // Breaker and the first rate slot come before approval, so a refused call never
         // asks the user.
         if self
@@ -124,6 +144,7 @@ impl Gateway {
         )?;
         let intent = Intent {
             content: ContentKey::derive(&self.key, &target, &digest),
+            annotations,
             call: call.clone(),
             step,
             server,
@@ -145,8 +166,7 @@ impl Gateway {
     }
 
     /// Lists the server to classify the tool. A server that cannot be reached or listed
-    /// leaves the tool unlisted (unclassified Write); the first send then connects again
-    /// and records why it could not send.
+    /// leaves the tool unlisted, which `invoke` refuses.
     async fn catalog(
         &self,
         server: &ServerName,
@@ -156,21 +176,14 @@ impl Gateway {
         let Ok(conn) = self.upstream.connect(server).await else {
             return Ok(unlisted);
         };
-        let Ok(tools) = conn.list_tools().await else {
+        let Ok(listed) = listed(&conn, tool).await else {
             return Ok(unlisted);
         };
-        let info = tools
-            .into_iter()
-            .find(|info| info.name == tool.as_str())
-            .ok_or_else(|| GatewayError::UnknownTool {
-                server: server.clone(),
-                tool: tool.clone(),
-            })?;
-        let annotations = Annotations {
-            read_only_hint: info.read_only_hint,
-            destructive_hint: info.destructive_hint,
-        };
-        Ok((Some(conn), info.schema, annotations))
+        let (schema, annotations) = listed.ok_or_else(|| GatewayError::UnknownTool {
+            server: server.clone(),
+            tool: tool.clone(),
+        })?;
+        Ok((Some(conn), schema, annotations))
     }
 
     /// Records a refusal in place of `Intended`; nothing is reserved or sent.
@@ -259,7 +272,18 @@ impl Gateway {
             let call = intent.call.clone();
             match sent {
                 Ok(reply) => return self.complete(run, epoch, intent, config, reply),
-                Err(SendError::NotSent(reason)) => {
+                Err(Failure::Changed(reason)) => {
+                    // Never retried: a resend needs a new classification.
+                    let completed = Body::Effect(EffectEvent::Completed {
+                        call: call.clone(),
+                        outcome: Outcome::NotSent,
+                    });
+                    let _ = self.store.append(run, epoch, completed)?;
+                    *conn = None;
+                    last = Delivered::NotSent { call, reason };
+                    break;
+                }
+                Err(Failure::Send(SendError::NotSent(reason))) => {
                     let completed = Body::Effect(EffectEvent::Completed {
                         call: call.clone(),
                         outcome: Outcome::NotSent,
@@ -268,7 +292,7 @@ impl Gateway {
                     *conn = None;
                     last = Delivered::NotSent { call, reason };
                 }
-                Err(SendError::Unknown { cause, .. }) => {
+                Err(Failure::Send(SendError::Unknown { cause, .. })) => {
                     let unknown = Body::Effect(EffectEvent::Unknown {
                         call: call.clone(),
                         cause,
@@ -291,14 +315,33 @@ impl Gateway {
         &self,
         intent: &Intent,
         conn: &mut Option<Connection>,
-    ) -> Result<CallReply, SendError> {
+    ) -> Result<CallReply, Failure> {
         let live = match conn.take() {
             Some(open) if !open.is_closed() => open,
-            _ => self.upstream.connect(&intent.server).await?,
+            _ => {
+                let fresh = self.upstream.connect(&intent.server).await?;
+                // A new process may serve a changed tool; send only what was decided on.
+                let expected = Some((intent.schema, intent.annotations));
+                match listed(&fresh, &intent.tool).await {
+                    Ok(found) if found == expected => fresh,
+                    Ok(_) => {
+                        return Err(Failure::Changed(format!(
+                            "{}.{} changed since it was classified; nothing was sent",
+                            intent.server, intent.tool
+                        )));
+                    }
+                    Err(err) => {
+                        return Err(Failure::Changed(format!(
+                            "{}.{} could not be re-listed after reconnect ({err}); nothing was sent",
+                            intent.server, intent.tool
+                        )));
+                    }
+                }
+            }
         };
         let reply = live.call(intent.tool.as_str(), &intent.args).await;
         *conn = Some(live);
-        reply
+        Ok(reply?)
     }
 
     /// The server answered: an `isError` reply counts as healthy for the breaker, and
@@ -353,4 +396,23 @@ pub(crate) fn breaker_config(config: &ServerConfig) -> CircuitBreakerConfig {
 fn backoff(config: &ServerConfig, attempt: u32) -> Duration {
     let factor = 1u64 << (attempt - 1).min(10);
     Duration::from_millis(config.retry_backoff_ms.saturating_mul(factor)).min(MAX_BACKOFF)
+}
+
+/// The tool's schema hash and hints as `conn` lists them; `None` when it is absent.
+pub(crate) async fn listed(
+    conn: &Connection,
+    tool: &ToolName,
+) -> Result<Option<(SchemaHash, Annotations)>, tw_upstream::ListError> {
+    Ok(conn
+        .list_tools()
+        .await?
+        .into_iter()
+        .find(|info| info.name == tool.as_str())
+        .map(|info| {
+            let annotations = Annotations {
+                read_only_hint: info.read_only_hint,
+                destructive_hint: info.destructive_hint,
+            };
+            (info.schema, annotations)
+        }))
 }

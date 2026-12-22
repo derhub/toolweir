@@ -54,3 +54,53 @@ fn crash_after_response_before_commit() {
         (None, String::new(), vec![UNKNOWN_CRASH.to_owned()])
     );
 }
+
+fn pin_read_thing(home: &Home, decision: &str) {
+    let schema = tw_model::SchemaHash::of_tool(
+        Some("read_thing"),
+        &serde_json::json!({"type": "object", "properties": {}}),
+    );
+    let policy = format!(
+        "[server.fake.tool.read_thing]\nclass = \"read\"\ndecision = \"{decision}\"\nschema = \"{schema}\"\n"
+    );
+    std::fs::write(home.path().join("policy.toml"), policy).unwrap();
+}
+
+const READ: [&str; 3] = ["call", "fake.read_thing", WRITE_ARGS];
+
+#[test]
+fn crashed_read_is_resent_when_still_allowed() {
+    let home = Home::fake("");
+    pin_read_thing(&home, "allow");
+
+    let out = home.tw_failing_at("after_intent_commit", &READ);
+    let run = home.only_run();
+
+    assert_eq!(
+        (out.status.code(), home.calls(&run), home.call_log()),
+        (
+            None,
+            vec!["target=fake.read_thing class=read state=done".to_owned()],
+            vec![r#"read_thing {"n": 1}"#.to_owned()]
+        )
+    );
+}
+
+#[test]
+fn crashed_read_stays_unknown_when_policy_no_longer_allows_it() {
+    let home = Home::fake("");
+    pin_read_thing(&home, "allow");
+
+    let out = home.tw_failing_at("after_intent_commit", &READ);
+    pin_read_thing(&home, "approve");
+    let run = home.only_run();
+
+    assert_eq!(
+        (out.status.code(), home.calls(&run), home.call_log()),
+        (
+            None,
+            vec!["target=fake.read_thing class=read state=unknown cause=crash".to_owned()],
+            Vec::<String>::new()
+        )
+    );
+}

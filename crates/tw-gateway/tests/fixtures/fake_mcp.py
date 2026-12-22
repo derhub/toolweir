@@ -1,7 +1,9 @@
 """Stdio MCP server for tw tests. Appends one CALL_LOG line per tools/call it reads.
 
 Tools: write_once and read_thing answer at once; slow answers after SLOW_SECONDS
-(default 3); die_after_read exits without answering.
+(default 3); die_after_read exits without answering. STDERR_NOISE is written to
+stderr at start. With CHANGE_MARKER set, the first spawn creates the marker and exits
+after answering tools/list; later spawns list every tool with a changed description.
 """
 import json, os, sys, time
 
@@ -20,6 +22,11 @@ def send(resp):
     sys.stdout.flush()
 
 
+noise = os.environ.get("STDERR_NOISE")
+if noise:
+    sys.stderr.write(noise)
+    sys.stderr.flush()
+
 for raw in sys.stdin:
     raw = raw.strip()
     if not raw:
@@ -35,9 +42,16 @@ for raw in sys.stdin:
     elif method.startswith("notifications/"):
         continue
     elif method == "tools/list":
+        marker = os.environ.get("CHANGE_MARKER")
+        first = bool(marker) and not os.path.exists(marker)
+        changed = bool(marker) and not first
         send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
-            {"name": n, "description": n, "inputSchema": {"type": "object", "properties": {}}}
+            {"name": n, "description": n + (" v2" if changed else ""),
+             "inputSchema": {"type": "object", "properties": {}}}
             for n in TOOLS]}})
+        if first:
+            open(marker, "w").close()
+            sys.exit(0)
     elif method == "tools/call":
         name = msg["params"]["name"]
         args = msg["params"].get("arguments") or {}

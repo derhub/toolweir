@@ -24,4 +24,4 @@ tw-model = { path = "../tw-model" }
 workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["macros", "rt", "process"] }
+tokio = { version = "1.54", features = ["macros", "rt", "process", "io-util"] }

@@ -7,8 +7,10 @@ use tw_model::{
 };
 use tw_store::{Epoch, StoreError};
 
-use crate::invoke::Intent;
+use crate::invoke::{Intent, listed};
 use crate::{Delivered, Gateway, GatewayError, LEASE_MARGIN, now};
+use tw_model::Decision;
+use tw_policy::classify;
 
 /// A call recovery settled.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,7 +109,7 @@ impl Gateway {
         call: &CallId,
         unknown: Delivered,
     ) -> Result<Delivered, GatewayError> {
-        let Some(intent) = self.last_intent(run, events, call)? else {
+        let Some(mut intent) = self.last_intent(run, events, call)? else {
             return Ok(unknown);
         };
         let Some(config) = self.upstream.server(&intent.server).cloned() else {
@@ -120,8 +122,35 @@ impl Gateway {
         if intent.class != Class::Read || breaker_open {
             return Ok(unknown);
         }
-        self.send_attempts(run, epoch, &intent, &config, &mut None, false, unknown)
-            .await
+        // Resend only what current policy still allows as a Read of the same tool.
+        let Ok(conn) = self.upstream.connect(&intent.server).await else {
+            return Ok(unknown);
+        };
+        let Ok(Some((schema, annotations))) = listed(&conn, &intent.tool).await else {
+            return Ok(unknown);
+        };
+        let target = Target::Tool {
+            server: intent.server.clone(),
+            tool: intent.tool.clone(),
+        };
+        let now_classified = classify(&self.policy, &target, &schema, &annotations);
+        let still_allowed_read = schema == intent.schema
+            && now_classified.class == Class::Read
+            && now_classified.decision == Decision::Allow;
+        if !still_allowed_read {
+            return Ok(unknown);
+        }
+        intent.annotations = annotations;
+        self.send_attempts(
+            run,
+            epoch,
+            &intent,
+            &config,
+            &mut Some(conn),
+            false,
+            unknown,
+        )
+        .await
     }
 
     fn last_intent(
@@ -163,6 +192,7 @@ impl Gateway {
             args: arguments,
             effect: *effect,
             content: *content,
+            annotations: tw_policy::Annotations::default(),
         }))
     }
 }

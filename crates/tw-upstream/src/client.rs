@@ -8,6 +8,7 @@ use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::transport::TokioChildProcess;
+use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
 use serde_json::{Map, Value, json};
 use tw_model::{SchemaHash, ServerName, UnknownCause};
 
@@ -42,7 +43,11 @@ impl Upstream {
                 scrub(config, &reason)
             ))
         };
-        let transport = TokioChildProcess::new(child_command(config))
+        // stderr goes nowhere: an upstream could otherwise write terminal escapes or a
+        // fake approval prompt into tw's terminal. Null cannot fill and block the child.
+        let (transport, _) = TokioChildProcess::builder(session_command(config))
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .map_err(|err| not_sent(err.to_string()))?;
         let service = tokio::time::timeout(config.call_timeout(), ().serve(transport))
             .await
@@ -162,5 +167,48 @@ fn unsupported(kind: &str) -> CallReply {
     CallReply {
         is_error: true,
         result: json!({ "error": format!("upstream replied with a {kind} result, which tw does not drive") }),
+    }
+}
+
+/// The child runs in a session of its own, so it has no controlling terminal and
+/// cannot open `/dev/tty` to fake a prompt or read keystrokes. The session leader also
+/// leads its process group, which rmcp's kill on drop still stops as a whole.
+fn session_command(config: &ServerConfig) -> CommandWrap {
+    let mut command = CommandWrap::from(child_command(config));
+    #[cfg(unix)]
+    command.wrap(rmcp::transport::child_process::process_wrap::tokio::ProcessSession);
+    command
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+    use crate::config::ServersFile;
+
+    #[tokio::test]
+    async fn child_leads_its_own_session() {
+        let mut file = ServersFile::parse(
+            "[servers.s]\ntransport = \"stdio\"\ncommand = \"python3\"\n\
+             args = [\"-c\", \"import os; print(os.getsid(0) == os.getpid())\"]\n",
+        )
+        .unwrap();
+        let config = file.servers.pop_first().unwrap().1;
+        let mut command = session_command(&config);
+        command.command_mut().stdout(std::process::Stdio::piped());
+
+        let mut child = command.spawn().unwrap();
+        let mut out = String::new();
+        child
+            .stdout()
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .await
+            .unwrap();
+
+        assert_eq!(out, "True\n");
     }
 }

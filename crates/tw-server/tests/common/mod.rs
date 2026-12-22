@@ -17,13 +17,20 @@ pub struct Home {
 impl Home {
     /// `fake` runs the python fixture; `extra` adds `servers.toml` keys.
     pub fn fake(extra: &str) -> Self {
+        Self::fake_env("", extra)
+    }
+
+    /// [`Self::fake`] with `env` (`KEY = "value", ...`) added to the server's env.
+    pub fn fake_env(env: &str, extra: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let call_log = dir.path().join("call.log");
+        let env = env.replace("{dir}", dir.path().to_str().unwrap());
         let servers = format!(
             "[servers.fake]\ntransport = \"stdio\"\ncommand = \"python3\"\nargs = [{:?}]\n\
-             env = {{ CALL_LOG = {:?}, SLOW_SECONDS = \"2\" }}\n{extra}",
+             env = {{ CALL_LOG = {:?}, SLOW_SECONDS = \"2\"{}{env} }}\n{extra}",
             FAKE_MCP,
-            call_log.to_str().unwrap()
+            call_log.to_str().unwrap(),
+            if env.is_empty() { "" } else { ", " }
         );
         std::fs::write(dir.path().join("servers.toml"), servers).unwrap();
         Self { dir, call_log }

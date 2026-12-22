@@ -181,15 +181,19 @@ async fn read_has_no_ledger_row() {
 #[tokio::test]
 async fn breaker_open_denies_before_intent() {
     let fx = Fixture::new();
-    let servers = "[servers.fake]\ntransport = \"stdio\"\ncommand = \"/nonexistent/tw-fake-server\"\ncircuit_breaker_threshold = 1\n";
+    // One call past the timeout is a failure, which opens a threshold-1 breaker.
+    let servers = format!(
+        "{}circuit_breaker_threshold = 1\ncall_timeout_ms = 300\n",
+        fx.fake_server()
+    );
     let approver = Counting::default();
-    let mut gw = fx.gateway(servers, "", approver.clone());
+    let mut gw = fx.gateway(&servers, "", approver.clone());
     let mut tripping = gw.start_run(None, &json!({})).unwrap();
     let first = gw
-        .invoke(&mut tripping, request("write_once", None))
+        .invoke(&mut tripping, request("slow", None))
         .await
         .unwrap();
-    assert!(matches!(first, Delivered::NotSent { .. }), "{first:?}");
+    assert!(matches!(first, Delivered::Unknown { .. }), "{first:?}");
     let prompts_before = approver.0.get();
 
     let mut refused = gw.start_run(None, &json!({})).unwrap();
