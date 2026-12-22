@@ -5,7 +5,7 @@
 Connect as many [Model Context Protocol (MCP)](https://modelcontextprotocol.io) servers as you want behind a single local runtime. Instead of dumping dozens of verbose JSON tool schemas and massive API responses into your LLM's context window, `toolweir` exposes strictly two tools:
 
 - **`search`**: instant local full-text search across your saved scripts, playbooks, and compact TypeScript-style upstream tool signatures.
-- **`execute`**: runs LLM-written JavaScript in a fresh, locked-down sandbox that calls `mcp.<server>.<tool>(args)` and `scripts.<name>(args)` locally and returns only the final result.
+- **`execute`**: runs LLM-written JavaScript in a fresh, locked-down sandbox that calls `mcp.<server>.<tool>(args)` and `scripts.<name>(args)` locally and returns only the final result. `toolweir.workflow(runId, body)` makes a run durable: each side effect goes through `ctx.run(name, fn)`, is journaled, and replays instead of re-running after a suspension ([docs/workflows.md](docs/workflows.md)).
 
 When a workflow proves useful, the agent can propose saving it via `toolweir.propose(...)`, gated behind an explicit human approval prompt so agent-written code never becomes active without your sign-off.
 
@@ -61,4 +61,5 @@ toolweir serve --http 127.0.0.1:8787 --bearer-token "$TOOLWEIR_HTTP_TOKEN"
 
 - [Configuration, Secrets & CLI](docs/configuration.md): config layout, Varlock direct/proxy modes, HTTP transport flags, and CLI commands.
 - [Workflow Promotion & Staging](docs/promotion.md): `toolweir.propose(...)`, human approval flow, and script/skill asset formats.
+- [Durable Workflows](docs/workflows.md): `toolweir.workflow(...)` journaled runs, suspension and resume, and the `toolweir workflow` CLI.
 - [Architecture & Decisions](docs/architecture.md): design invariants, tradeoffs, and caveats.

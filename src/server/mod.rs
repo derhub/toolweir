@@ -569,7 +569,7 @@ impl ToolweirServer {
             "properties": {
                 "code": {
                     "type": "string",
-                    "description": "JavaScript body executed inside an isolated sandbox with async mcp.*, scripts.*, toolweir.propose(...), and console.log"
+                    "description": "JavaScript body executed inside an isolated sandbox with async mcp.*, scripts.*, toolweir.propose(...), toolweir.workflow(runId, body) for durable runs (wrap every side effect in ctx.run), and console.log"
                 }
             },
             "required": ["code"]
@@ -584,7 +584,7 @@ impl ToolweirServer {
             ),
             Tool::new(
                 "execute",
-                "Execute JavaScript inside an isolated sandbox with mcp.*, scripts.*, toolweir.propose(...), and console.log",
+                "Execute JavaScript inside an isolated sandbox with mcp.*, scripts.*, toolweir.propose(...), toolweir.workflow(runId, body), and console.log",
                 execute_schema,
             ),
         ]
@@ -595,7 +595,7 @@ impl ServerHandler for ToolweirServer {
     fn get_info(&self) -> InitializeResult {
         let mut info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(
-                "Use `search` to discover scripts, skills, and upstream MCP tool signatures, then run JS workflows via `execute`.",
+                "Use `search` to discover scripts, skills, and upstream MCP tool signatures, then run JS workflows via `execute`. For a run that must survive suspension and replay, use `toolweir.workflow(runId, async (ctx) => ...)` and put every side effect in `ctx.run(name, fn)`.",
             );
         info.server_info = Implementation::new("toolweir", env!("CARGO_PKG_VERSION"));
         info

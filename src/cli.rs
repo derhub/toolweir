@@ -21,9 +21,9 @@ use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
 use crate::store::{
-    AssetKind, Store, atomic_write, detect_versioned_kind, diff_asset, list_versions,
-    load_active_scripts, load_active_skills, parse_skill_markdown, record_script_hash,
-    rollback_asset, snapshot_script, snapshot_skill,
+    AssetKind, RunStatus, StepOutcome, Store, atomic_write, detect_versioned_kind, diff_asset,
+    list_versions, load_active_scripts, load_active_skills, parse_skill_markdown,
+    record_script_hash, rollback_asset, snapshot_script, snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, ServerName};
 use crate::upstream::{
@@ -204,6 +204,45 @@ pub enum Commands {
         #[command(subcommand)]
         command: DaemonCommands,
     },
+    /// Inspect and drive durable `toolweir.workflow` runs
+    Workflow {
+        #[command(subcommand)]
+        command: WorkflowCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkflowCommands {
+    /// List runs with their status and waiting step, newest first
+    List,
+    /// Print a run and its step journal as JSON
+    Inspect {
+        /// Workflow run id
+        run_id: String,
+    },
+    /// Settle a pending step without running the script
+    Resolve {
+        /// Workflow run id
+        run_id: String,
+        /// Name of the pending step
+        step: String,
+        /// JSON result of the step (defaults to `null`)
+        #[arg(long)]
+        value: Option<String>,
+        /// Fail the step with this message instead
+        #[arg(long, conflicts_with = "value")]
+        error: Option<String>,
+    },
+    /// Run the stored script of a suspended run again
+    Resume {
+        /// Workflow run id
+        run_id: String,
+    },
+    /// Cancel a running or suspended run
+    Cancel {
+        /// Workflow run id
+        run_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -314,6 +353,7 @@ pub async fn run() -> anyhow::Result<()> {
             version,
         } => cmd_diff(&paths, &name, kind.as_deref(), version.as_deref()),
         Commands::Daemon { command } => cmd_daemon(&paths, command).await,
+        Commands::Workflow { command } => cmd_workflow(&paths, command).await,
     }
 }
 
@@ -622,6 +662,19 @@ async fn cmd_run(
     };
     let arg_literal = serde_json::to_string(&args_json)?;
 
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    let promoter = Promoter::new(paths.clone(), Arc::clone(&store));
+    let code = load_runnable_script_code(paths, &promoter, &name, &arg_literal, staged)?;
+    execute_code(paths, store, &code, dry_run).await
+}
+
+/// Connects the configured upstreams, runs `code` in the sandbox, and prints the output.
+async fn execute_code(
+    paths: &AppPaths,
+    store: Arc<Store>,
+    code: &str,
+    dry_run: bool,
+) -> anyhow::Result<()> {
     let (cfg, scrubber) = load_resolved_config(paths, None)?;
     let proxy_url = (cfg.varlock.mode == VarlockMode::Proxy)
         .then_some(cfg.varlock.proxy_url.as_deref())
@@ -636,9 +689,7 @@ async fn cmd_run(
     );
     let tools = filter_tools(&cfg.servers, upstream.list_tools().await?);
 
-    let store = Arc::new(Store::open(&paths.db_file())?);
     let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
-    let code = load_runnable_script_code(paths, &promoter, &name, &arg_literal, staged)?;
 
     let sandbox = Sandbox::new(
         paths.clone(),
@@ -659,7 +710,7 @@ async fn cmd_run(
     };
     let output = sandbox
         .execute_with_snapshot(
-            &code,
+            code,
             cfg.sandbox.clone(),
             scrubber,
             Arc::clone(&upstream),
@@ -672,6 +723,77 @@ async fn cmd_run(
     let output = output?;
 
     println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Result<()> {
+    let store = Arc::new(Store::open(&paths.db_file())?);
+    match command {
+        WorkflowCommands::List => print_workflows(&store)?,
+        WorkflowCommands::Inspect { run_id } => {
+            let detail = store.inspect_workflow(&run_id)?;
+            println!("{}", serde_json::to_string_pretty(&detail)?);
+        }
+        WorkflowCommands::Resolve {
+            run_id,
+            step,
+            value,
+            error,
+        } => {
+            let (_, scrubber) = load_resolved_config(paths, None)?;
+            let outcome = match (value, error) {
+                (_, Some(message)) => StepOutcome::Failed(scrubber.scrub_str(&message)),
+                (Some(text), None) => {
+                    // The parse error omits `text`, which may hold a secret.
+                    let value = serde_json::from_str(&text).context("invalid --value JSON")?;
+                    StepOutcome::Done(scrubber.scrub_json(&value))
+                }
+                (None, None) => StepOutcome::Done(serde_json::Value::Null),
+            };
+            store.resolve_step(&run_id, &step, &outcome)?;
+            println!("Resolved step \"{step}\" of workflow run \"{run_id}\"");
+        }
+        WorkflowCommands::Resume { run_id } => {
+            let run = store.inspect_workflow(&run_id)?.run;
+            if matches!(
+                run.status,
+                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            ) {
+                bail!(
+                    "workflow run \"{run_id}\" is {}; nothing to resume",
+                    run.status.as_str()
+                );
+            }
+            execute_code(paths, store, &run.script, false).await?;
+        }
+        WorkflowCommands::Cancel { run_id } => {
+            store.cancel_workflow(&run_id)?;
+            println!("Cancelled workflow run \"{run_id}\"");
+        }
+    }
+    Ok(())
+}
+
+/// Prints one tab-separated line per run: id, status, waiting `kind:name` or `-`,
+/// and `updated_at_ms`.
+fn print_workflows(store: &Store) -> anyhow::Result<()> {
+    let runs = store.list_workflows()?;
+    if runs.is_empty() {
+        println!("No workflow runs recorded yet.");
+        return Ok(());
+    }
+    for run in runs {
+        let waiting = run.waiting.map_or_else(
+            || "-".to_owned(),
+            |step| format!("{}:{}", step.kind.as_str(), step.name),
+        );
+        println!(
+            "{}\t{}\t{waiting}\t{}",
+            run.run_id,
+            run.status.as_str(),
+            run.updated_at_ms
+        );
+    }
     Ok(())
 }
 

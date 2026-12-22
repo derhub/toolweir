@@ -1,11 +1,12 @@
 pub mod bridge;
 pub mod executor;
+pub mod workflow;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use boa_engine::builtins::promise::PromiseState;
@@ -28,6 +29,7 @@ use bridge::{
     register_script_bindings, register_toolweir_bindings,
 };
 use executor::TokioJobExecutor;
+use workflow::{Verdict, Workflow, WorkflowConfig};
 
 #[derive(Debug, Error)]
 pub enum SandboxError {
@@ -44,6 +46,8 @@ pub enum SandboxError {
         actual_bytes: usize,
         max_bytes: usize,
     },
+    #[error("{0}")]
+    WorkflowDiverged(String),
     #[error("sandbox worker thread failed: {0}")]
     WorkerFailed(String),
 }
@@ -258,13 +262,43 @@ async fn run_isolated_js(
     let logs = Rc::new(RefCell::new(LogBuffer::new(input.limits.max_log_bytes)));
     let calls = Rc::new(RefCell::new(Vec::new()));
 
-    let mut ctx = build_sandbox_context(
+    let (mut ctx, workflow) = build_sandbox_context(
         &input,
         Rc::clone(&executor),
         Rc::clone(&logs),
         Rc::clone(&calls),
+        Arc::clone(&cancel_token),
     )?;
 
+    let driven = drive_js(&mut ctx, &input, executor, &cancel_token).await;
+    // Workflow state wins over the promise: a halted run leaves it pending.
+    let verdict = workflow
+        .release()
+        .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
+    match verdict {
+        Some(Verdict::Diverged(error)) => return Err(SandboxError::WorkflowDiverged(error)),
+        Some(Verdict::Suspended(payload)) if driven.is_ok() => {
+            return Ok((payload, logs.borrow().lines.clone(), calls.borrow().clone()));
+        }
+        _ => {}
+    }
+
+    let final_val = extract_promise_value(&driven?, &mut ctx)?;
+    Ok((
+        final_val,
+        logs.borrow().lines.clone(),
+        calls.borrow().clone(),
+    ))
+}
+
+/// Evaluates the user code and runs its jobs until they drain, the executor
+/// stops, or the timeout fires.
+async fn drive_js(
+    ctx: &mut boa_engine::Context,
+    input: &IsolatedRunInput,
+    executor: Rc<TokioJobExecutor>,
+    cancel_token: &AtomicBool,
+) -> Result<JsPromise, SandboxError> {
     // Wrap user code in an async IIFE so top-level `await` and `return` both work.
     let wrapped = format!("(async () => {{\n{}\n}})()", input.code);
     let eval_val = ctx
@@ -280,27 +314,20 @@ async fn run_isolated_js(
 
     let timeout_dur = Duration::from_millis(input.limits.timeout_ms);
     let drive_res = {
-        let ctx_cell = RefCell::new(&mut ctx);
-        tokio::time::timeout(timeout_dur, Rc::clone(&executor).run_jobs_async(&ctx_cell)).await
+        let ctx_cell = RefCell::new(ctx);
+        tokio::time::timeout(timeout_dur, executor.run_jobs_async(&ctx_cell)).await
     };
 
     match drive_res {
         Err(_) => {
             cancel_token.store(true, Ordering::Relaxed);
-            return Err(SandboxError::Timeout {
+            Err(SandboxError::Timeout {
                 timeout_ms: input.limits.timeout_ms,
-            });
+            })
         }
-        Ok(Err(e)) => return Err(SandboxError::JsException(e.to_string())),
-        Ok(Ok(())) => {}
+        Ok(Err(e)) => Err(SandboxError::JsException(e.to_string())),
+        Ok(Ok(())) => Ok(promise),
     }
-
-    let final_val = extract_promise_value(&promise, &mut ctx)?;
-    Ok((
-        final_val,
-        logs.borrow().lines.clone(),
-        calls.borrow().clone(),
-    ))
 }
 
 fn build_sandbox_context(
@@ -308,7 +335,8 @@ fn build_sandbox_context(
     executor: Rc<TokioJobExecutor>,
     logs: Rc<RefCell<LogBuffer>>,
     calls: Rc<RefCell<Vec<String>>>,
-) -> Result<boa_engine::Context, SandboxError> {
+    stop: Arc<AtomicBool>,
+) -> Result<(boa_engine::Context, Workflow), SandboxError> {
     let mut ctx = ContextBuilder::new()
         .job_executor(executor)
         .build()
@@ -366,8 +394,20 @@ fn build_sandbox_context(
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
     bridge::register_web_helpers(&mut ctx).map_err(|e| SandboxError::JsException(e.to_string()))?;
+    let workflow = workflow::register(
+        &mut ctx,
+        WorkflowConfig {
+            store: Arc::clone(&input.store),
+            scrubber: input.scrubber.clone(),
+            script: input.code.clone(),
+            lease_ms: input.limits.timeout_ms.saturating_add(5_000),
+            stop,
+            dry_run: input.dry_run,
+        },
+    )
+    .map_err(|e| SandboxError::JsException(e.to_string()))?;
 
-    Ok(ctx)
+    Ok((ctx, workflow))
 }
 
 fn extract_promise_value(

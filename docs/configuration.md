@@ -11,7 +11,7 @@
 `-- staging/             # Quarantined proposals awaiting review (never loaded by execute)
 
 ~/.local/share/toolweir/
-`-- toolweir.db          # Local search index and call-sequence telemetry
+`-- toolweir.db          # Local search index, call-sequence telemetry, durable workflow runs and step journal
 ```
 
 Starter templates: [examples/config.toml](../examples/config.toml) and [examples/env.schema.example](../examples/env.schema.example) (copy to `~/.config/toolweir/.env.schema`).
@@ -70,3 +70,8 @@ Every command accepts `--config-dir <path>`, `--data-dir <path>`, `--project-dir
 - `toolweir auth <login <server> [--no-browser] | status [--json] | logout <server>>`: manage OAuth 2.1 PKCE login and stored tokens for remote HTTP MCP servers.
 - `toolweir rollback <name> [--kind script|skill] [--version vNNNN] [--list]`: list saved asset snapshots or roll back an active script/skill to a previous version (snapshotting current active files first and refreshing FTS5).
 - `toolweir diff <name> [--kind script|skill] [--version vNNNN]`: show line differences between a saved snapshot and the current active script or skill.
+- `toolweir workflow list`: list durable workflow runs with their status and waiting step, newest first.
+- `toolweir workflow inspect <run_id>`: print a workflow run and its step journal as JSON.
+- `toolweir workflow resolve <run_id> <step> [--value <json> | --error <message>]`: settle a pending workflow step without running the script (see [Durable Workflows](workflows.md)).
+- `toolweir workflow resume <run_id>`: run the stored script of a suspended workflow run again.
+- `toolweir workflow cancel <run_id>`: cancel a running or suspended workflow run.

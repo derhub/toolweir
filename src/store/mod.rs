@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod index;
 pub mod versions;
+pub mod workflows;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -20,6 +21,10 @@ pub use index::{
 pub use versions::{
     AssetKind, RollbackResult, detect_versioned_kind, diff_asset, list_versions, rollback_asset,
     snapshot_script, snapshot_skill,
+};
+pub use workflows::{
+    Claim, JournalEntry, RunOutcome, RunStatus, StepKind, StepOutcome, StepStatus, WaitingStep,
+    WorkflowDetail, WorkflowError, WorkflowRun, WorkflowSummary,
 };
 
 #[derive(Debug, Error)]
@@ -110,6 +115,31 @@ impl Store {
                  raw_bytes INTEGER NOT NULL,
                  returned_bytes INTEGER NOT NULL,
                  created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS workflow_runs (
+                 run_id TEXT PRIMARY KEY,
+                 script_sha256 TEXT NOT NULL,
+                 script TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 claim_owner TEXT,
+                 claim_expires_at_ms INTEGER,
+                 result_json TEXT,
+                 error TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS workflow_journal (
+                 run_id TEXT NOT NULL REFERENCES workflow_runs(run_id),
+                 seq INTEGER NOT NULL,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 value_json TEXT,
+                 error TEXT,
+                 wake_at_ms INTEGER,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (run_id, seq),
+                 UNIQUE (run_id, name)
              );",
         )?;
         Ok(Self {
