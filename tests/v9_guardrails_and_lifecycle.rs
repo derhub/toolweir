@@ -136,11 +136,9 @@ async fn confirm_tools_blocks_unapproved_calls_and_allows_approved_calls() {
         )
         .await
         .expect_err("deferred confirm_tools call must fail");
-    assert!(
-        deferred_err
-            .to_string()
-            .contains("upstream call mcp.prod.delete_record requires operator approval (deferred)"),
-        "unexpected error: {deferred_err}"
+    assert_eq!(
+        deferred_err.to_string(),
+        "JavaScript execution error: upstream call mcp.prod.delete_record requires operator approval (deferred)"
     );
     assert_eq!(upstream.delete_calls.load(Ordering::SeqCst), 0);
 

@@ -105,10 +105,10 @@ headers = { Authorization = "Bearer ${MISSING_STRIPE_KEY}" }
     assert_eq!(parsed_fail["ok"], json!(false));
     assert_eq!(parsed_fail["checks"][0]["name"], json!("config"));
     assert_eq!(parsed_fail["checks"][0]["status"], json!("fail"));
-    assert!(
-        parsed_fail["checks"][0]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("MISSING_STRIPE_KEY")
+    assert_eq!(
+        parsed_fail["checks"][0]["detail"],
+        json!(
+            "missing secret ${MISSING_STRIPE_KEY} referenced in servers.stripe.headers.Authorization"
+        )
     );
 }

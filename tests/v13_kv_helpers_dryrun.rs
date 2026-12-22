@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5,7 +8,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
+use toolweir::promotion::{ApprovalDecision, Promoter};
 use toolweir::sandbox::{ExecutionPolicies, Sandbox};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
@@ -34,15 +37,6 @@ impl UpstreamCaller for SpyUpstream {
     ) -> Result<Value, UpstreamError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(json!({ "charged": true }))
-    }
-}
-
-struct DeferGate;
-
-#[async_trait]
-impl ApprovalGate for DeferGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
     }
 }
 
@@ -79,7 +73,7 @@ async fn sandbox_kv_persists_across_runs_scrubs_secrets_and_supports_helpers() {
             return { encoded, decoded, keys: toolweir.kv.list("sync:") };
             "#,
             tools.clone(),
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("run 1");
@@ -97,7 +91,7 @@ async fn sandbox_kv_persists_across_runs_scrubs_secrets_and_supports_helpers() {
             return { cur, deleted, after };
             "#,
             tools,
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("run 2");
@@ -142,7 +136,7 @@ async fn dry_run_mode_intercepts_upstream_calls_without_side_effects() {
                 ..ExecutionPolicies::default()
             },
             tools,
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("dry run");

@@ -5,11 +5,12 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -17,9 +18,10 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, oneshot};
 
+use crate::clock::{self, unix_secs as now_unix};
 use crate::config::{OAuthConfig, UpstreamServerConfig};
 use crate::store::AssetError;
 use crate::types::{AppPaths, ServerName};
@@ -159,9 +161,15 @@ pub fn load_token(
     if !path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(&path).map_err(|source| AuthError::ReadToken { path, source })?;
-    let token: StoredOAuthToken = serde_json::from_str(&raw)?;
-    Ok(Some(token))
+    read_token_file(&path).map(Some)
+}
+
+fn read_token_file(path: &Path) -> Result<StoredOAuthToken, AuthError> {
+    let raw = fs::read_to_string(path).map_err(|source| AuthError::ReadToken {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(serde_json::from_str(&raw)?)
 }
 
 pub fn delete_token(paths: &AppPaths, server: &ServerName) -> Result<bool, AuthError> {
@@ -174,23 +182,36 @@ pub fn delete_token(paths: &AppPaths, server: &ServerName) -> Result<bool, AuthE
 }
 
 /// Collects all stored OAuth access and refresh tokens under `data_dir/tokens/` so
-/// `SecretScrubber` redacts them if an upstream server ever echoes them.
+/// `SecretScrubber` redacts them if an upstream server ever echoes them. A token that
+/// cannot be read is reported and skipped: it cannot be sent upstream either.
 pub fn collect_stored_token_secrets(paths: &AppPaths) -> Vec<String> {
     let dir = paths.data_dir.join("tokens");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            tracing::warn!(path = %dir.display(), error = %err, "failed to list stored tokens");
+            return Vec::new();
+        }
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) => {
+                tracing::warn!(path = %dir.display(), error = %err, "failed to list a stored token");
+                continue;
+            }
+        };
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(tok) = serde_json::from_str::<StoredOAuthToken>(&raw) else {
-            continue;
+        let tok = match read_token_file(&path) {
+            Ok(tok) => tok,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "failed to read a stored token");
+                continue;
+            }
         };
         if !tok.access_token.is_empty() {
             out.push(tok.access_token);
@@ -271,6 +292,8 @@ pub async fn discover_oauth_config(
     let mut auth_server_base = origin.clone();
     let mut discovered_scopes = Vec::new();
 
+    // Protected-resource metadata is optional: any failure keeps the origin as the
+    // authorization server.
     if let Ok(resp) = client.get(&prm_url).send().await
         && resp.status().is_success()
         && let Ok(prm) = resp.json::<ProtectedResourceMetadata>().await
@@ -425,11 +448,18 @@ async fn post_token_endpoint(
         .await
         .map_err(|e| AuthError::TokenEndpoint(e.to_string()))?;
     if !status.is_success() {
-        return Err(AuthError::TokenEndpoint(format!("HTTP {status}: {body}")));
+        // The body can echo the code or tokens of the request, so it is not reported.
+        return Err(AuthError::TokenEndpoint(format!("HTTP {status}")));
     }
 
-    let parsed: TokenEndpointResponse =
-        serde_json::from_str(&body).map_err(|e| AuthError::TokenEndpoint(e.to_string()))?;
+    // The serde message can quote values of the body; only the position is reported.
+    let parsed: TokenEndpointResponse = serde_json::from_str(&body).map_err(|e| {
+        AuthError::TokenEndpoint(format!(
+            "invalid token response JSON at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
     let expires_at_unix = parsed
         .expires_in
         .map(|secs| now_unix().saturating_add(secs));
@@ -499,31 +529,46 @@ async fn wait_for_callback(
     let (tx, rx) = oneshot::channel::<Result<(String, String), String>>();
     let sender = Arc::new(Mutex::new(Some(tx)));
 
-    let accept_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let sender = Arc::clone(&sender);
-            // One task per connection: an idle one must not hold back the redirect.
-            tokio::spawn(async move {
-                let service = service_fn(move |req: Request<Incoming>| {
-                    let sender = Arc::clone(&sender);
-                    async move { Ok::<_, Infallible>(answer_callback(&req, &sender).await) }
-                });
-                let _ = http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
+    let received = tokio::time::timeout(timeout, async {
+        tokio::select! {
+            received = rx => received.map_err(|_| "callback channel closed".to_owned()),
+            err = accept_callbacks(listener, sender) => Err(err.to_string()),
         }
-    });
-
-    let received = tokio::time::timeout(timeout, rx).await;
-    accept_task.abort();
+    })
+    .await;
     received
         .map_err(|_| AuthError::CallbackTimeout)?
-        .map_err(|_| AuthError::CallbackListener("callback channel closed".to_owned()))?
+        .map_err(AuthError::CallbackListener)?
         .map_err(AuthError::CallbackError)
 }
 
 type CallbackSender = Mutex<Option<oneshot::Sender<Result<(String, String), String>>>>;
+
+/// Serves connections until accepting one fails, and returns that failure.
+async fn accept_callbacks(listener: TcpListener, sender: Arc<CallbackSender>) -> std::io::Error {
+    loop {
+        match listener.accept().await {
+            // One task per connection: an idle one must not hold back the redirect.
+            Ok((stream, _)) => {
+                tokio::spawn(serve_callback(stream, Arc::clone(&sender)));
+            }
+            Err(err) => return err,
+        }
+    }
+}
+
+async fn serve_callback(stream: TcpStream, sender: Arc<CallbackSender>) {
+    let service = service_fn(move |req: Request<Incoming>| {
+        let sender = Arc::clone(&sender);
+        async move { Ok::<_, Infallible>(answer_callback(&req, &sender).await) }
+    });
+    if let Err(err) = http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        tracing::debug!(error = %err, "OAuth callback connection closed");
+    }
+}
 
 async fn answer_callback(
     req: &Request<Incoming>,
@@ -546,17 +591,19 @@ async fn answer_callback(
         "Authorization failed. Check the toolweir terminal output."
     };
     if let Some(tx) = sender.lock().await.take() {
+        // Fails only when the waiter already gave up, which it has reported.
         let _ = tx.send(result);
     }
     callback_response(StatusCode::OK, body)
 }
 
 fn callback_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header("content-type", "text/plain")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+    let mut response = Response::new(Full::new(Bytes::from(body)));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    response
 }
 
 pub fn auth_statuses(
@@ -602,15 +649,22 @@ pub fn auth_statuses(
     out
 }
 
+/// Opening the browser is a convenience: the caller already printed the URL.
 fn try_open_browser(url: &str) {
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let spawned = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
+    let spawned = std::process::Command::new("cmd")
         .args(["/C", "start", url])
         .spawn();
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if let Err(err) = spawned {
+        eprintln!("Could not open a browser ({err}); open the URL above by hand.");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let _ = url;
 }
 
 /// Atomically writes a secret to a file that is owner-only from the moment it exists.
@@ -626,10 +680,7 @@ pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<(), AssetErro
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("secret");
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = clock::unix_nanos();
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
 
     let mut options = fs::OpenOptions::new();
@@ -645,16 +696,11 @@ pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<(), AssetErro
     file.write_all(content)
         .and_then(|()| fs::rename(&tmp_path, path))
         .map_err(|source| {
+            // Cleanup only: the write error is what the caller needs, so a failure
+            // to remove the temporary file is deliberately dropped.
             let _ = fs::remove_file(&tmp_path);
             io_error(path, source)
         })
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], AuthError> {

@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
@@ -30,14 +33,10 @@ use toolweir::server::http::serve_http;
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
 use toolweir::upstream::{
-    CircuitBreaker, RateLimiter, ResilientUpstreamConnector, RmcpUpstreamPool, UpstreamCaller,
-    UpstreamError, UpstreamTool, filter_tools, format_compact_signature,
+    CircuitBreaker, RateLimiter, ResilientUpstreamConnector, RmcpUpstreamPool, ServerStatus,
+    UpstreamCaller, UpstreamError, UpstreamTool, filter_tools, format_compact_signature,
 };
 
-/// Minimal stdio MCP server. `ping` answers with its pid, `fail` returns a
-/// tool-level error, `crash_once` exits without answering the first time.
-/// With `CRASH_AFTER_FIRST_CALL=1` the first spawn exits after its first answer.
-/// Every spawn appends to `SPAWN_LOG` and every `tools/call` to `CALL_LOG`.
 const MINI_MCP_PY: &str = r#"import json, os, sys
 
 def append(env_key, line):
@@ -110,7 +109,6 @@ fn stdio_cfg(script: &Path, env: BTreeMap<String, String>, lazy: bool) -> Upstre
     }
 }
 
-/// Writes the mini server into `dir` and returns its path plus the spawn and call logs.
 fn mini_server(dir: &Path) -> (std::path::PathBuf, BTreeMap<String, String>) {
     let script = dir.join("mini_mcp.py");
     fs::write(&script, MINI_MCP_PY).expect("write py");
@@ -139,16 +137,6 @@ fn log_lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
-struct DeferGate;
-
-#[async_trait]
-impl ApprovalGate for DeferGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
-    }
-}
-
-/// Approves every tool call and counts the prompts.
 #[derive(Default)]
 struct CountingGate {
     prompts: AtomicUsize,
@@ -171,7 +159,6 @@ impl ApprovalGate for CountingGate {
     }
 }
 
-/// Fails the first `fail_times` calls with a transport-style error.
 struct FlakyUpstream {
     fail_times: usize,
     attempts: AtomicUsize,
@@ -250,9 +237,9 @@ async fn transport_failure_mid_call_is_not_resent_and_next_call_reconnects() {
         .call_tool(&srv, "crash_once", json!({}))
         .await
         .expect_err("crash mid-call must fail");
-    assert!(
-        matches!(err, UpstreamError::CallFailed { ref tool, .. } if tool == "crash_once"),
-        "got {err:?}"
+    assert_eq!(
+        err.to_string(),
+        "upstream call mcp.mini.crash_once failed: Transport closed"
     );
     assert_eq!(log_lines(&dir.path().join("call.log")), vec!["crash_once"]);
 
@@ -260,7 +247,7 @@ async fn transport_failure_mid_call_is_not_resent_and_next_call_reconnects() {
         .call_tool(&srv, "crash_once", json!({}))
         .await
         .expect("next call reconnects");
-    assert!(ok["pid"].as_i64().is_some(), "got {ok}");
+    assert_eq!(ok, json!({ "pid": ok["pid"].as_u64().expect("pid") }));
     assert_eq!(
         log_lines(&dir.path().join("call.log")),
         vec!["crash_once", "crash_once"]
@@ -333,7 +320,7 @@ async fn tool_level_error_is_not_retried_and_does_not_trip_the_breaker() {
                 Arc::clone(&pool),
                 policies.clone(),
                 vec![tool("mini", "fail")],
-                Arc::new(DeferGate),
+                Arc::new(FixedGate(ApprovalDecision::Deferred)),
             )
             .await
             .expect_err("tool error propagates");
@@ -381,7 +368,7 @@ async fn rate_limit_counts_every_retry_attempt() {
             flaky.clone(),
             policies,
             vec![tool("flaky", "ping")],
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect_err("third attempt exceeds the limit");
@@ -437,11 +424,16 @@ async fn open_breaker_fails_before_the_approval_prompt() {
         )
         .await
         .expect_err("open circuit");
-    assert!(
-        err.to_string().starts_with(
-            "JavaScript execution error: circuit breaker open for server 'flaky'; retry after "
-        ),
-        "got {err}"
+    let message = err.to_string();
+    let (prefix, rest) = message.split_once("retry after ").expect("retry delay");
+    let (delay, unit) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(0));
+    assert_eq!(
+        (prefix, delay.parse::<u64>().is_ok(), unit),
+        (
+            "JavaScript execution error: circuit breaker open for server 'flaky'; ",
+            true,
+            "ms"
+        )
     );
     assert_eq!(gate.prompts.load(Ordering::SeqCst), 0);
 }
@@ -505,7 +497,7 @@ async fn kv_ttl_beyond_i64_range_is_rejected() {
             return { errors, k: toolweir.kv.get("k"), kept: toolweir.kv.get("kept") };
             "#,
             Vec::new(),
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("run");
@@ -591,7 +583,7 @@ async fn script_that_fails_to_compile_throws_its_compile_error_when_called() {
             return "no error";
             "#,
             Vec::new(),
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("run");
@@ -635,7 +627,8 @@ async fn lazy_server_without_cached_tools_is_listed_once_and_cached_one_stays_un
         .refresh_upstreams_once()
         .await
         .expect("second refresh");
-    assert_eq!(server.current_tools().len(), 3);
+    let names: Vec<String> = server.current_tools().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, vec!["crash_once", "fail", "ping"]);
     assert_eq!(log_lines(&dir.path().join("spawn.log")).len(), 1);
 }
 
@@ -682,7 +675,6 @@ fn cli_run_reaches_a_lazy_server_with_no_cached_tools() {
     assert_eq!(output["value"], json!("number"));
 }
 
-/// Serves one OAuth refresh grant that returns `access_token`.
 async fn spawn_token_endpoint(access_token: &'static str) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -789,7 +781,7 @@ async fn token_refreshed_at_connect_is_scrubbed_from_sandbox_output() {
             Arc::clone(&pool),
             ExecutionPolicies::default(),
             vec![tool("remote", "execute")],
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("run");
@@ -875,5 +867,301 @@ fn history_search_and_stats_escape_upstream_control_characters() {
         raw_controls(&stats_json),
         Vec::<char>::new(),
         "{stats_json}"
+    );
+}
+
+#[tokio::test]
+async fn retry_refused_by_the_rate_limit_still_counts_as_a_breaker_failure() {
+    let dir = tempdir().expect("tempdir");
+    let paths = temp_paths(dir.path());
+    let flaky = Arc::new(FlakyUpstream {
+        fail_times: 1,
+        attempts: AtomicUsize::new(0),
+    });
+    let sandbox = sandbox_for(&paths, flaky.clone());
+    let policies = one_server_policies(
+        "flaky",
+        ServerCallPolicy {
+            retry: RetryPolicy {
+                max_retries: 1,
+                retry_backoff_ms: 1,
+            },
+            circuit_breaker: CircuitBreakerConfig {
+                circuit_breaker_threshold: 1,
+                circuit_breaker_cooldown_ms: 60_000,
+            },
+            max_calls_per_minute: 1,
+            ..ServerCallPolicy::default()
+        },
+    );
+
+    let result = sandbox
+        .execute_with_snapshot(
+            r#"
+            const errors = [];
+            for (let i = 0; i < 2; i++) {
+                try { await mcp.flaky.ping({}); }
+                catch (e) { errors.push(String(e).split(";")[0]); }
+            }
+            return errors;
+            "#,
+            SandboxLimits::default(),
+            SecretScrubber::default(),
+            flaky.clone(),
+            policies,
+            vec![tool("flaky", "ping")],
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
+        )
+        .await
+        .expect("script catches both errors");
+
+    assert_eq!(
+        result.value,
+        json!([
+            "rate limit exceeded for server 'flaky' (max 1 calls/min)",
+            "circuit breaker open for server 'flaky'",
+        ])
+    );
+}
+
+struct DegradedUpstream;
+
+#[async_trait]
+impl UpstreamCaller for DegradedUpstream {
+    async fn list_tools(&self) -> Result<Vec<UpstreamTool>, UpstreamError> {
+        Ok(Vec::new())
+    }
+
+    async fn call_tool(
+        &self,
+        server: &ServerName,
+        _tool: &str,
+        _args: Value,
+    ) -> Result<Value, UpstreamError> {
+        Err(UpstreamError::UnknownServer(server.clone()))
+    }
+
+    async fn statuses(&self) -> BTreeMap<ServerName, ServerStatus> {
+        BTreeMap::from([(
+            ServerName::parse("remote").unwrap(),
+            ServerStatus::Degraded("rejected run_secret and live_secret".to_owned()),
+        )])
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        vec!["live_secret".to_owned()]
+    }
+}
+
+#[tokio::test]
+async fn degraded_reason_is_scrubbed_before_the_script_can_read_it() {
+    let dir = tempdir().expect("tempdir");
+    let paths = temp_paths(dir.path());
+    let pool: Arc<dyn UpstreamCaller> = Arc::new(DegradedUpstream);
+
+    let out = sandbox_for(&paths, Arc::clone(&pool))
+        .execute_with_snapshot(
+            r#"const s = await toolweir.status(); return s.servers.remote.split("").reverse().join("");"#,
+            SandboxLimits::default(),
+            SecretScrubber::new(["run_secret"]),
+            pool,
+            ExecutionPolicies::default(),
+            Vec::new(),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
+        )
+        .await
+        .expect("run");
+
+    assert_eq!(
+        out.value,
+        json!("]DETCADER[ dna ]DETCADER[ detcejer :dedarged")
+    );
+}
+
+async fn spawn_rejecting_token_endpoint(echoed: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(move |_req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(Full::new(Bytes::from(format!("bad token {echoed}"))))
+                            .unwrap(),
+                    )
+                }),
+            )
+            .await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn failed_refresh_registers_the_refresh_token_and_drops_the_response_body() {
+    const REFRESH: &str = "tok_refresh_rejected_secret";
+    let dir = tempdir().expect("tempdir");
+    let paths = temp_paths(dir.path());
+    let srv = ServerName::parse("remote").unwrap();
+    save_token(
+        &paths,
+        &srv,
+        &StoredOAuthToken {
+            access_token: "tok_expired_access".to_owned(),
+            refresh_token: Some(REFRESH.to_owned()),
+            expires_at_unix: Some(1),
+            token_type: "Bearer".to_owned(),
+            discovered_oauth: None,
+        },
+    )
+    .expect("save token");
+    let token_addr = spawn_rejecting_token_endpoint(REFRESH).await;
+    let servers = BTreeMap::from([(
+        srv.clone(),
+        UpstreamServerConfig {
+            transport: UpstreamTransport::Http {
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            oauth: Some(OAuthConfig {
+                authorization_url: "https://auth.example.com/authorize".to_owned(),
+                token_url: format!("http://{token_addr}/token"),
+                client_id: "client".to_owned(),
+                scopes: Vec::new(),
+                redirect_port: None,
+            }),
+            ..stdio_cfg(Path::new("unused.py"), BTreeMap::new(), false)
+        },
+    )]);
+
+    let pool = RmcpUpstreamPool::connect_resilient_with_paths(&servers, None, Some(paths))
+        .await
+        .expect("degraded start");
+
+    assert_eq!(
+        pool.server_statuses().await,
+        BTreeMap::from([(
+            srv,
+            ServerStatus::Degraded(
+                "HTTP upstream transport for remote failed: OAuth token load/refresh failed: \
+                 OAuth token endpoint request failed: HTTP 400 Bad Request"
+                    .to_owned()
+            )
+        )])
+    );
+    assert_eq!(
+        pool.secrets(),
+        vec!["tok_expired_access".to_owned(), REFRESH.to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn connect_error_drops_configured_secrets_from_the_degraded_reason() {
+    const SECRET: &str = "url_key_secret";
+    let srv = ServerName::parse("remote").unwrap();
+    let servers = BTreeMap::from([(
+        srv.clone(),
+        UpstreamServerConfig {
+            transport: UpstreamTransport::Http {
+                url: format!("http://127.0.0.1:1/mcp?key={SECRET}"),
+                headers: BTreeMap::new(),
+            },
+            ..stdio_cfg(Path::new("unused.py"), BTreeMap::new(), false)
+        },
+    )]);
+
+    let pool = RmcpUpstreamPool::connect_resilient_scrubbed(
+        &servers,
+        None,
+        None,
+        SecretScrubber::new([SECRET]),
+    )
+    .await
+    .expect("degraded start");
+
+    let statuses = pool.server_statuses().await;
+    let ServerStatus::Degraded(reason) = &statuses[&srv] else {
+        panic!("expected a degraded server, got {statuses:?}");
+    };
+    assert_eq!(
+        reason,
+        "HTTP upstream transport for remote failed: Send message error Transport [rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<reqwest::async_impl::client::Client>>] error: Client error: error sending request for url (http://127.0.0.1:1/mcp?key=[REDACTED]), when send initialize request"
+    );
+}
+
+#[tokio::test]
+async fn refresh_token_rotated_at_connect_is_registered_when_the_connect_fails() {
+    let dir = tempdir().expect("tempdir");
+    let paths = temp_paths(dir.path());
+    let srv = ServerName::parse("remote").unwrap();
+    save_token(
+        &paths,
+        &srv,
+        &StoredOAuthToken {
+            access_token: "tok_expired_access".to_owned(),
+            refresh_token: Some("tok_old_refresh".to_owned()),
+            expires_at_unix: Some(1),
+            token_type: "Bearer".to_owned(),
+            discovered_oauth: None,
+        },
+    )
+    .expect("save token");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let token_addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let _ = http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(|_req: Request<Incoming>| async {
+                    let body = json!({
+                        "access_token": "tok_new_access",
+                        "refresh_token": "tok_new_refresh",
+                        "expires_in": 3600
+                    });
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(
+                        body.to_string(),
+                    ))))
+                }),
+            )
+            .await;
+    });
+    let servers = BTreeMap::from([(
+        srv,
+        UpstreamServerConfig {
+            transport: UpstreamTransport::Http {
+                url: "http://127.0.0.1:1/mcp".to_owned(),
+                headers: BTreeMap::new(),
+            },
+            oauth: Some(OAuthConfig {
+                authorization_url: "https://auth.example.com/authorize".to_owned(),
+                token_url: format!("http://{token_addr}/token"),
+                client_id: "client".to_owned(),
+                scopes: Vec::new(),
+                redirect_port: None,
+            }),
+            ..stdio_cfg(Path::new("unused.py"), BTreeMap::new(), false)
+        },
+    )]);
+
+    let pool = RmcpUpstreamPool::connect_resilient_with_paths(&servers, None, Some(paths))
+        .await
+        .expect("degraded start");
+
+    assert_eq!(
+        pool.secrets(),
+        [
+            "tok_expired_access",
+            "tok_old_refresh",
+            "tok_new_access",
+            "tok_new_refresh"
+        ]
     );
 }

@@ -1,7 +1,10 @@
 #![cfg(unix)]
 
+mod common;
+
+use common::KillOnDrop;
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use tempfile::tempdir;
@@ -9,15 +12,6 @@ use toolweir::daemon::{
     DaemonRecord, daemon_state_file, probe_health, save_daemon_record, stop_daemon,
 };
 use toolweir::types::AppPaths;
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 #[tokio::test]
 async fn daemon_stop_terminates_the_daemon_it_started() {

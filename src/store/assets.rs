@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::clock;
 use crate::config::trust::{ProjectFiles, TrustError, load_approved_project};
 use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
 
@@ -29,6 +30,23 @@ pub enum AssetError {
     },
     #[error("invalid frontmatter in skill {path}: {reason}")]
     SkillFrontmatter { path: PathBuf, reason: String },
+    #[error(
+        "I/O error on {path}: both script and skill versions exist for '{name}'; specify --kind"
+    )]
+    AmbiguousVersionKind { path: PathBuf, name: AssetName },
+    #[error("I/O error on {path}: version '{version}' not found for {kind} '{name}'")]
+    VersionNotFound {
+        path: PathBuf,
+        kind: &'static str,
+        name: AssetName,
+        version: String,
+    },
+    #[error("I/O error on {path}: no saved versions found for {kind} '{name}'")]
+    NoVersions {
+        path: PathBuf,
+        kind: &'static str,
+        name: AssetName,
+    },
     #[error(transparent)]
     InvalidIdentifier(#[from] IdentifierError),
     #[error(transparent)]
@@ -99,10 +117,7 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
         })?;
     }
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nonce = clock::unix_nanos();
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let tmp_path = path.with_file_name(format!(
         ".{file_name}.tmp.{}.{nonce}.{}",
@@ -126,6 +141,8 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
             })
         })
         .inspect_err(|_| {
+            // Cleanup only: the write error is what the caller needs, so a failure
+            // to remove the temporary file is deliberately dropped.
             let _ = fs::remove_file(&tmp_path);
         })?;
     sync_parent_dir(path)
@@ -389,6 +406,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write;
+        // Writing to a `String` cannot fail.
         let _ = write!(&mut out, "{b:02x}");
     }
     out
@@ -458,28 +476,48 @@ pub fn record_script_hash(
     set_script_hash(paths, name, Some(sha256_hex(code.as_bytes())))
 }
 
+/// Why a script did not pass [`verify_script_hash`].
+#[derive(Debug, Error)]
+pub enum ScriptIntegrityError {
+    #[error("script '{0}' has no recorded integrity hash (re-promote or import it)")]
+    NoManifest(AssetName),
+    #[error("failed to read script integrity manifest: {0}")]
+    Read(#[source] std::io::Error),
+    #[error("invalid script integrity manifest JSON: {0}")]
+    Json(#[source] serde_json::Error),
+    #[error("script '{0}' is not recorded in script integrity manifest")]
+    NotRecorded(AssetName),
+    #[error("script '{name}' failed integrity check (expected sha256 {expected}, got {actual})")]
+    Mismatch {
+        name: AssetName,
+        expected: String,
+        actual: String,
+    },
+}
+
 /// Verifies a script's JS source against the recorded approved SHA-256 digest.
-pub fn verify_script_hash(paths: &AppPaths, name: &AssetName, code: &str) -> Result<(), String> {
+pub fn verify_script_hash(
+    paths: &AppPaths,
+    name: &AssetName,
+    code: &str,
+) -> Result<(), ScriptIntegrityError> {
     let path = script_hashes_file(paths);
     if !path.exists() {
-        return Err(format!(
-            "script '{name}' has no recorded integrity hash (re-promote or import it)"
-        ));
+        return Err(ScriptIntegrityError::NoManifest(name.clone()));
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("failed to read script integrity manifest: {e}"))?;
-    let map: BTreeMap<String, String> = serde_json::from_str(&raw)
-        .map_err(|e| format!("invalid script integrity manifest JSON: {e}"))?;
-    let Some(expected) = map.get(name.as_str()) else {
-        return Err(format!(
-            "script '{name}' is not recorded in script integrity manifest"
-        ));
+    let raw = fs::read_to_string(&path).map_err(ScriptIntegrityError::Read)?;
+    let mut map: BTreeMap<String, String> =
+        serde_json::from_str(&raw).map_err(ScriptIntegrityError::Json)?;
+    let Some(expected) = map.remove(name.as_str()) else {
+        return Err(ScriptIntegrityError::NotRecorded(name.clone()));
     };
     let actual = sha256_hex(code.as_bytes());
-    if &actual != expected {
-        return Err(format!(
-            "script '{name}' failed integrity check (expected sha256 {expected}, got {actual})"
-        ));
+    if actual != expected {
+        return Err(ScriptIntegrityError::Mismatch {
+            name: name.clone(),
+            expected,
+            actual,
+        });
     }
     Ok(())
 }

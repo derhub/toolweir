@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
@@ -8,9 +11,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{
-    ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal, ProposalKind,
-};
+use toolweir::promotion::{ApprovalDecision, Promoter, Proposal, ProposalKind};
 use toolweir::sandbox::{ExecutionPolicies, Sandbox, ServerCallPolicy};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, AssetName, ServerName};
@@ -39,15 +40,6 @@ impl UpstreamCaller for QuotaUpstream {
     ) -> Result<Value, UpstreamError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(json!({ "n": n }))
-    }
-}
-
-struct DeferGate;
-
-#[async_trait]
-impl ApprovalGate for DeferGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
     }
 }
 
@@ -98,7 +90,7 @@ async fn rate_limiter_enforces_max_calls_per_minute_across_calls() {
             upstream.clone(),
             policies,
             tools,
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("run");
@@ -152,7 +144,7 @@ async fn script_integrity_check_detects_tampering_on_disk() {
         .execute(
             "return await scripts.safe_calc();",
             vec![],
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("untampered script must pass");
@@ -168,14 +160,13 @@ async fn script_integrity_check_detects_tampering_on_disk() {
         .execute(
             "return await scripts.safe_calc();",
             vec![],
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect_err("tampered script must be rejected");
-    assert!(
-        err.to_string()
-            .contains("script 'safe_calc' failed integrity check"),
-        "unexpected error: {err}"
+    assert_eq!(
+        err.to_string(),
+        "sandbox worker thread failed: script 'safe_calc' failed integrity check (expected sha256 3775c39c9d99dbc8807a553629412be79f7d7b55ff3c3685c5ae20ef7f8a42d4, got 56c1e6b3c75c21abd387d848dfb2f90e4f3a6b2d4776992323f6425dee5a919b)"
     );
 }
 
@@ -212,10 +203,20 @@ fn history_export_writes_jsonl_and_reports_latency_percentiles() {
 
     let raw = fs::read_to_string(&export_file).expect("read jsonl");
     let lines: Vec<&str> = raw.lines().collect();
-    assert_eq!(lines.len(), 2);
-    let first: Value = serde_json::from_str(lines[0]).expect("line 0 json");
-    assert_eq!(first["duration_ms"], json!(48));
-    assert_eq!(first["error_summary"], json!("boom"));
+    let records: Vec<(Value, Value)> = lines
+        .iter()
+        .map(|line| {
+            let record: Value = serde_json::from_str(line).expect("json line");
+            (
+                record["duration_ms"].clone(),
+                record["error_summary"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        records,
+        vec![(json!(48), json!("boom")), (json!(12), Value::Null)]
+    );
 
     let human = Command::new(bin)
         .args([
@@ -229,5 +230,11 @@ fn history_export_writes_jsonl_and_reports_latency_percentiles() {
         .expect("human history");
     assert!(human.status.success());
     let text = String::from_utf8_lossy(&human.stdout);
-    assert!(text.contains("Latency (last 2 runs): p50="));
+    let (latency, records) = text.split_once('\n').expect("latency line");
+    // Nearest-rank over [12, 48]: p50 is rank ceil(1.0) = 1, p95 is rank ceil(1.9) = 2.
+    assert_eq!(latency, "Latency (last 2 runs): p50=12ms, p95=48ms");
+    assert_eq!(
+        records,
+        "#2 [ERR] 48ms  mcp.a.c\n  error: boom\n#1 [OK ] 12ms  mcp.a.b\n"
+    );
 }

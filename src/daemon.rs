@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use rmcp::handler::server::ServerHandler;
@@ -19,6 +19,7 @@ use rmcp::{ErrorData as McpError, ServiceExt};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::write_private;
+use crate::clock;
 use crate::config::HTTP_TOKEN_ENV;
 use crate::types::AppPaths;
 
@@ -66,6 +67,8 @@ pub fn save_daemon_record(paths: &AppPaths, rec: &DaemonRecord) -> anyhow::Resul
     Ok(())
 }
 
+/// The tool count of the daemon at `addr`, or `None` if it is not healthy. Why it is not
+/// (no listener, timeout, bad response) is deliberately not told apart.
 pub async fn probe_health(addr: SocketAddr) -> Option<usize> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(500))
@@ -133,14 +136,12 @@ pub async fn start_daemon(paths: &AppPaths, addr: SocketAddr) -> anyhow::Result<
     let log_err = log_file.try_clone()?;
 
     let mut cmd = Command::new(exe);
-    cmd.args([
-        "--config-dir",
-        paths.config_dir.to_str().unwrap_or_default(),
-        "--data-dir",
-        paths.data_dir.to_str().unwrap_or_default(),
-    ]);
+    cmd.arg("--config-dir")
+        .arg(&paths.config_dir)
+        .arg("--data-dir")
+        .arg(&paths.data_dir);
     if let Some(proj) = &paths.project_dir {
-        cmd.args(["--project-dir", proj.to_str().unwrap_or_default()]);
+        cmd.arg("--project-dir").arg(proj);
     }
     if let Some(profile) = &paths.profile {
         cmd.args(["--profile", profile]);
@@ -157,7 +158,7 @@ pub async fn start_daemon(paths: &AppPaths, addr: SocketAddr) -> anyhow::Result<
         pid: child.id(),
         addr,
         bearer_token: token,
-        started_at_unix: now_unix(),
+        started_at_unix: clock::unix_secs(),
     };
 
     for _ in 0..50 {
@@ -168,11 +169,13 @@ pub async fn start_daemon(paths: &AppPaths, addr: SocketAddr) -> anyhow::Result<
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    let _ = terminate_pid(rec.pid);
-    bail!(
+    let unhealthy = format!(
         "daemon failed to become healthy on {addr} within 5s (see {})",
         log_path.display()
-    )
+    );
+    terminate_pid(rec.pid)
+        .with_context(|| format!("{unhealthy}; also failed to stop pid {}", rec.pid))?;
+    bail!(unhealthy)
 }
 
 /// Stops the recorded daemon and removes its record. Returns `false` when there is no record,
@@ -297,16 +300,10 @@ fn bearer_token_hex(bytes: &[u8; 32]) -> String {
 
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
+        // Writing to a `String` cannot fail.
         let _ = write!(&mut out, "{b:02x}");
     }
     out
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

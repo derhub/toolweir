@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,8 +13,8 @@ use toolweir::config::{
     CircuitBreakerConfig, RetryPolicy, SandboxLimits, SecretScrubber, ToolFilter,
     UpstreamServerConfig, UpstreamTransport,
 };
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
-use toolweir::sandbox::{ExecutionPolicies, Sandbox, SandboxError, ServerCallPolicy};
+use toolweir::promotion::{ApprovalDecision, Promoter};
+use toolweir::sandbox::{ExecutionPolicies, Sandbox, ServerCallPolicy};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
 use toolweir::upstream::{
@@ -96,15 +99,6 @@ impl UpstreamCaller for MockUpstream {
 
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         res
-    }
-}
-
-struct FixedGate(ApprovalDecision);
-
-#[async_trait]
-impl ApprovalGate for FixedGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(self.0.clone())
     }
 }
 
@@ -216,9 +210,9 @@ async fn infinite_loop_terminates_via_runtime_limits() {
         .execute("while (true) {}", tools, gate)
         .await
         .expect_err("must stop infinite loop");
-    assert!(
-        matches!(err, SandboxError::JsException(_)),
-        "expected JsException from RuntimeLimits, got {err:?}"
+    assert_eq!(
+        err.to_string(),
+        "JavaScript execution error: RuntimeLimitError: reached the maximum number of iteration loops on this execution\n    at <main> (unknown at :1:14)\n    at <main> (unknown at :3:3)"
     );
 }
 
@@ -239,7 +233,7 @@ async fn hanging_async_call_terminates_via_wall_clock_timeout() {
         .execute("return await mcp.demo.hang({});", tools, gate)
         .await
         .expect_err("must time out");
-    assert!(matches!(err, SandboxError::Timeout { timeout_ms: 100 }));
+    assert_eq!(err.to_string(), "sandbox execution timed out after 100ms");
 }
 
 #[tokio::test]
@@ -270,7 +264,13 @@ async fn propose_promotes_script_and_next_execute_can_call_it() {
         .expect("propose");
 
     assert_eq!(propose_out.value["status"], json!("promoted"));
-    assert_eq!(store.search("sum_demo_items", 5).expect("search").len(), 1);
+    let indexed: Vec<String> = store
+        .search("sum_demo_items", 5)
+        .expect("search")
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(indexed, vec!["sum_demo_items"]);
 
     let script_out = sandbox
         .execute(
@@ -377,24 +377,10 @@ async fn execute_rejects_result_exceeding_max_result_bytes() {
         .await
         .expect_err("oversized result must fail");
 
-    match err {
-        SandboxError::ResultTooLarge {
-            actual_bytes,
-            max_bytes,
-        } => {
-            assert_eq!(max_bytes, 64);
-            assert!(actual_bytes > 64, "actual_bytes was {actual_bytes}");
-            assert!(
-                SandboxError::ResultTooLarge {
-                    actual_bytes,
-                    max_bytes
-                }
-                .to_string()
-                .contains("exceeds max_result_bytes (64 bytes)")
-            );
-        }
-        other => panic!("expected ResultTooLarge, got {other:?}"),
-    }
+    assert_eq!(
+        err.to_string(),
+        "sandbox result size (142 bytes) exceeds max_result_bytes (64 bytes); filter or summarize the data in JavaScript before returning"
+    );
 }
 
 struct FlakyUpstream {
@@ -462,11 +448,9 @@ async fn upstream_call_retries_transient_errors_when_configured_and_respects_zer
         )
         .await
         .expect_err("default max_retries=0 must not retry");
-    assert!(
-        err_default
-            .to_string()
-            .contains("transient 503 on attempt 1"),
-        "unexpected error: {err_default}"
+    assert_eq!(
+        err_default.to_string(),
+        "JavaScript execution error: upstream call mcp.flaky.ping failed: transient 503 on attempt 1"
     );
     assert_eq!(flaky.attempts.load(Ordering::SeqCst), 1);
 
@@ -525,13 +509,15 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
     let gate = Arc::new(FixedGate(ApprovalDecision::Deferred));
     let breaker = Arc::new(CircuitBreaker::new());
     let server = ServerName::parse("flaky").unwrap();
-    let policies = ExecutionPolicies {
+    // The breaker reads the cooldown at check time, so each phase picks its own: one that
+    // cannot elapse while the circuit must stay open, then one that has certainly elapsed.
+    let policies_with_cooldown = |circuit_breaker_cooldown_ms| ExecutionPolicies {
         servers: BTreeMap::from([(
-            server,
+            server.clone(),
             ServerCallPolicy {
                 circuit_breaker: CircuitBreakerConfig {
                     circuit_breaker_threshold: 2,
-                    circuit_breaker_cooldown_ms: 80,
+                    circuit_breaker_cooldown_ms,
                 },
                 ..ServerCallPolicy::default()
             },
@@ -539,6 +525,7 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
         circuit_breaker: Arc::clone(&breaker),
         ..ExecutionPolicies::default()
     };
+    let policies = policies_with_cooldown(600_000);
 
     for expected_attempt in 1..=2 {
         let err = sandbox
@@ -553,10 +540,11 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
             )
             .await
             .expect_err("initial failures should propagate");
-        assert!(
-            err.to_string()
-                .contains(&format!("transient 503 on attempt {expected_attempt}")),
-            "unexpected error: {err}"
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "JavaScript execution error: upstream call mcp.flaky.ping failed: transient 503 on attempt {expected_attempt}"
+            )
         );
     }
     assert_eq!(flaky.attempts.load(Ordering::SeqCst), 2);
@@ -567,21 +555,26 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
             SandboxLimits::default(),
             SecretScrubber::new(Vec::<String>::new()),
             flaky.clone(),
-            policies.clone(),
+            policies,
             tools.clone(),
             gate.clone(),
         )
         .await
         .expect_err("open circuit must fast-fail");
-    assert!(
-        open_err
-            .to_string()
-            .contains("circuit breaker open for server 'flaky'"),
-        "unexpected error: {open_err}"
+    let message = open_err.to_string();
+    let (prefix, rest) = message.split_once("retry after ").expect("retry delay");
+    let (delay, unit) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(0));
+    assert_eq!(
+        (prefix, delay.parse::<u64>().is_ok(), unit),
+        (
+            "JavaScript execution error: circuit breaker open for server 'flaky'; ",
+            true,
+            "ms"
+        )
     );
     assert_eq!(flaky.attempts.load(Ordering::SeqCst), 2);
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
 
     let recovered = sandbox
         .execute_with_snapshot(
@@ -589,7 +582,7 @@ async fn circuit_breaker_opens_after_threshold_fast_fails_and_recovers_after_coo
             SandboxLimits::default(),
             SecretScrubber::new(Vec::<String>::new()),
             flaky.clone(),
-            policies,
+            policies_with_cooldown(1),
             tools,
             gate,
         )

@@ -35,7 +35,7 @@ use crate::upstream::{
     CircuitBreaker, RateLimiter, ResilientUpstreamConnector, RmcpUpstreamConnector,
     RmcpUpstreamPool, UpstreamCaller,
 };
-use crate::validate::validate_workspace;
+use crate::validate::{run_entry_body, validate_workspace};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -374,9 +374,11 @@ fn resolve_paths(
     let defaults = AppPaths::default_system()?;
     let discovered_project = match project_dir {
         Some(dir) => Some(dir),
-        None => std::env::current_dir()
-            .ok()
-            .and_then(|cwd| AppPaths::discover_project_dir(&cwd)),
+        None => {
+            let cwd = std::env::current_dir()
+                .context("failed to read the current directory; pass --project-dir")?;
+            AppPaths::discover_project_dir(&cwd)
+        }
     };
     Ok(AppPaths {
         config_dir: config_dir.unwrap_or(defaults.config_dir),
@@ -753,10 +755,11 @@ async fn execute_code(
         .then_some(cfg.varlock.proxy_url.as_deref())
         .flatten();
     let upstream: Arc<dyn UpstreamCaller> = Arc::new(
-        RmcpUpstreamPool::connect_resilient_with_paths(
+        RmcpUpstreamPool::connect_resilient_scrubbed(
             &cfg.servers,
             proxy_url,
             Some(paths.clone()),
+            scrubber.clone(),
         )
         .await?,
     );
@@ -918,7 +921,8 @@ fn load_runnable_script_code(
         }
     };
     Ok(format!(
-        "return await (async (args) => {{\n{script_code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})({arg_literal});"
+        "return await (async (args) => {{\n{}\n}})({arg_literal});",
+        run_entry_body(&script_code)
     ))
 }
 
@@ -1069,6 +1073,12 @@ fn cmd_search(paths: &AppPaths, query: &str, limit: usize, json_mode: bool) -> a
     Ok(())
 }
 
+/// Nearest-rank percentile: the value at 1-based rank `ceil(percent / 100 * len)`.
+/// `sorted` is non-empty and `percent` is in `1..=100`.
+fn nearest_rank(sorted: &[u64], percent: usize) -> u64 {
+    sorted[(sorted.len() * percent).div_ceil(100) - 1]
+}
+
 fn cmd_history(
     paths: &AppPaths,
     limit: usize,
@@ -1108,8 +1118,8 @@ fn cmd_history(
 
     let mut durations: Vec<u64> = records.iter().map(|r| r.duration_ms).collect();
     durations.sort_unstable();
-    let p50 = durations[durations.len() / 2];
-    let p95 = durations[((durations.len() - 1) * 95) / 100];
+    let p50 = nearest_rank(&durations, 50);
+    let p95 = nearest_rank(&durations, 95);
     println!(
         "Latency (last {} runs): p50={}ms, p95={}ms",
         records.len(),

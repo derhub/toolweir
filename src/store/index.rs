@@ -1,8 +1,8 @@
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use super::{Store, StoreError};
+use super::{Store, StoreError, sha256_hex};
+use crate::clock;
 use crate::store::assets::{ScriptAsset, SkillAsset};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,19 +178,8 @@ impl Store {
         }
 
         let steps_json = serde_json::to_string(steps)?;
-        let mut hasher = Sha256::new();
-        hasher.update(steps_json.as_bytes());
-        let digest = hasher.finalize();
-        let mut sequence_hash = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write;
-            let _ = write!(&mut sequence_hash, "{byte:02x}");
-        }
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let sequence_hash = sha256_hex(steps_json.as_bytes());
+        let now = clock::unix_secs() as i64;
 
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.execute(
@@ -256,7 +245,7 @@ impl Store {
         for row in rows {
             let (hash, steps_json, succeeded) = row?;
             total_runs += 1;
-            let steps: Vec<String> = serde_json::from_str(&steps_json).unwrap_or_default();
+            let steps: Vec<String> = serde_json::from_str(&steps_json)?;
             for step in &steps {
                 *call_counts.entry(step.clone()).or_insert(0) += 1;
             }
@@ -313,10 +302,7 @@ impl Store {
         refreshed_servers: &std::collections::BTreeSet<String>,
         tools: &[CachedToolRecord],
     ) -> Result<(), StoreError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = clock::unix_secs() as i64;
 
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
@@ -372,8 +358,7 @@ impl Store {
             if !configured_servers.contains(&server) {
                 continue;
             }
-            let input_schema =
-                serde_json::from_str(&schema_json).unwrap_or(serde_json::Value::Null);
+            let input_schema = serde_json::from_str(&schema_json)?;
             out.push(CachedToolRecord {
                 server,
                 name,
@@ -391,10 +376,7 @@ impl Store {
         calls: &[String],
         error_summary: Option<&str>,
     ) -> Result<(), StoreError> {
-        let started_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let started_at = clock::unix_secs() as i64;
         let calls_json = serde_json::to_string(calls)?;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.execute(
@@ -422,7 +404,9 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![cap], |row| {
             let calls_json: String = row.get(4)?;
-            let calls: Vec<String> = serde_json::from_str(&calls_json).unwrap_or_default();
+            let calls: Vec<String> = serde_json::from_str(&calls_json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, e.into())
+            })?;
             Ok(ExecutionRecord {
                 id: row.get(0)?,
                 started_at: row.get(1)?,
@@ -440,7 +424,7 @@ impl Store {
     }
 
     pub fn kv_get(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
-        let now = now_unix_secs();
+        let now = clock::unix_secs() as i64;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let row: Option<(String, Option<i64>)> = conn
             .query_row(
@@ -448,12 +432,12 @@ impl Store {
                 params![key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()?;
         let Some((value_json, expires_at)) = row else {
             return Ok(None);
         };
         if expires_at.is_some_and(|exp| exp <= now) {
-            let _ = conn.execute("DELETE FROM kv_store WHERE key = ?1", params![key]);
+            conn.execute("DELETE FROM kv_store WHERE key = ?1", params![key])?;
             return Ok(None);
         }
         let parsed: serde_json::Value = serde_json::from_str(&value_json)?;
@@ -466,7 +450,7 @@ impl Store {
         value: &serde_json::Value,
         ttl_secs: Option<u64>,
     ) -> Result<(), StoreError> {
-        let now = now_unix_secs();
+        let now = clock::unix_secs() as i64;
         let expires_at = ttl_secs.map(|s| now.saturating_add(i64::try_from(s).unwrap_or(i64::MAX)));
         let value_json = serde_json::to_string(value)?;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
@@ -485,13 +469,13 @@ impl Store {
     }
 
     pub fn kv_list(&self, prefix: Option<&str>, limit: usize) -> Result<Vec<String>, StoreError> {
-        let now = now_unix_secs();
+        let now = clock::unix_secs() as i64;
         let cap = limit.clamp(1, 500) as i64;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let _ = conn.execute(
+        conn.execute(
             "DELETE FROM kv_store WHERE expires_at IS NOT NULL AND expires_at <= ?1",
             params![now],
-        );
+        )?;
         let prefix = prefix.unwrap_or("");
         let mut stmt = conn.prepare(
             "SELECT key FROM kv_store WHERE substr(key, 1, length(?1)) = ?1
@@ -517,11 +501,11 @@ impl Store {
                 params![server, name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()?;
         let Some((description, schema_json)) = row else {
             return Ok(None);
         };
-        let input_schema = serde_json::from_str(&schema_json).unwrap_or(serde_json::Value::Null);
+        let input_schema = serde_json::from_str(&schema_json)?;
         Ok(Some(CachedToolRecord {
             server: server.to_owned(),
             name: name.to_owned(),
@@ -536,7 +520,7 @@ impl Store {
         raw_bytes: usize,
         returned_bytes: usize,
     ) -> Result<(), StoreError> {
-        let now = now_unix_secs();
+        let now = clock::unix_secs() as i64;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.execute(
             "INSERT INTO context_savings (event_type, raw_bytes, returned_bytes, created_at)
@@ -595,13 +579,6 @@ fn query_context_savings(conn: &rusqlite::Connection) -> Result<ContextSavingsSu
         estimated_tokens_saved,
         savings_percent,
     })
-}
-
-fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -10,6 +10,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use super::{Store, StoreError, sha256_hex};
+use crate::clock::unix_millis as now_ms;
 
 /// Defines an enum stored as lowercase text in SQLite and in JSON.
 macro_rules! text_enum {
@@ -625,11 +626,4 @@ fn step_columns(
         StepOutcome::Done(value) => (StepStatus::Done, Some(to_json(value)?), None),
         StepOutcome::Failed(error) => (StepStatus::Failed, None, Some(error)),
     })
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }

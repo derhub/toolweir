@@ -1,16 +1,19 @@
+mod common;
+
+use common::{FixedGate, text_from_result};
 use std::fs;
 use std::process::Command as StdCommand;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::model::CallToolRequestParams;
 use rmcp::transport::TokioChildProcess;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::process::Command;
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, PromotionError, Proposal};
+use toolweir::promotion::ApprovalDecision;
 use toolweir::server::ToolweirServer;
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
@@ -54,26 +57,6 @@ impl UpstreamCaller for MockBillingUpstream {
     }
 }
 
-struct ApproveAllGate;
-
-#[async_trait]
-impl ApprovalGate for ApproveAllGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Approved)
-    }
-}
-
-fn text_from_result(content: &[ContentBlock]) -> String {
-    content
-        .iter()
-        .filter_map(|c| match c {
-            ContentBlock::Text(t) => Some(t.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[tokio::test]
 async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
     let dir = tempdir().expect("tempdir");
@@ -88,7 +71,7 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
         scrubber,
         store,
         Arc::new(MockBillingUpstream),
-        Some(Arc::new(ApproveAllGate)),
+        Some(Arc::new(FixedGate(ApprovalDecision::Approved))),
     )
     .await
     .expect("init server");
@@ -113,7 +96,17 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
         .await
         .expect("search");
     let hits: Value = serde_json::from_str(&text_from_result(&search_res.content)).unwrap();
-    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(
+        hits,
+        json!([{
+            "body": "mcp.billing.list_invoices({ status?: string })",
+            "kind": "tool",
+            "name": "list_invoices",
+            "score": 1.0000015714285715,
+            "server": "billing",
+            "summary": "List customer invoices by status"
+        }])
+    );
     assert_eq!(
         hits[0]["body"],
         json!("mcp.billing.list_invoices({ status?: string })")
@@ -132,8 +125,14 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
         .await
         .expect("execute 1");
     let out1: Value = serde_json::from_str(&text_from_result(&exec1.content)).unwrap();
-    assert_eq!(out1["value"], json!({ "total": 200, "auth": "[REDACTED]" }));
-    assert!(out1.get("promotion_hint").is_none());
+    assert_eq!(
+        out1,
+        json!({
+            "calls": ["mcp.billing.list_invoices"],
+            "logs": [],
+            "value": { "total": 200, "auth": "[REDACTED]" }
+        })
+    );
 
     let exec2 = client
         .call_tool(
@@ -179,10 +178,9 @@ async fn mcp_server_exposes_strictly_two_tools_and_runs_end_to_end() {
         .call_tool(CallToolRequestParams::new("not_a_tool"))
         .await
         .expect_err("unknown tool must be rejected");
-    assert!(
-        bad.to_string()
-            .contains("unknown tool \"not_a_tool\"; only 'search' and 'execute' are exposed"),
-        "unexpected error: {bad}"
+    assert_eq!(
+        bad.to_string(),
+        "Mcp error: -32602: unknown tool \"not_a_tool\"; only 'search' and 'execute' are exposed"
     );
 
     drop(client);
@@ -232,7 +230,10 @@ async fn compiled_binary_cli_import_list_and_stdio_serve() {
         .expect("run list");
     assert!(list_out.status.success());
     let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_stdout.contains("invoice_triage"));
+    assert_eq!(
+        list_stdout,
+        "Scripts (0):\nSkills (1):\n  invoice_triage - Triage overdue invoices\nStaging (0):\n"
+    );
 
     let mut cmd = Command::new(bin);
     cmd.args([

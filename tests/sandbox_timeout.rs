@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,15 +9,13 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tempfile::tempdir;
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
+use toolweir::promotion::{ApprovalDecision, Promoter};
 use toolweir::sandbox::{ExecuteOutput, Sandbox, SandboxError};
 use toolweir::store::Store;
 use toolweir::types::{AppPaths, ServerName};
 use toolweir::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
 
 const TIMEOUT_MS: u64 = 200;
-/// Outer bound on one execute, so a timeout that never fires fails the test
-/// instead of hanging the suite.
 const GUARD: Duration = Duration::from_secs(10);
 
 struct NoUpstream;
@@ -39,22 +40,10 @@ impl UpstreamCaller for NoUpstream {
     }
 }
 
-struct FixedGate;
-
-#[async_trait]
-impl ApprovalGate for FixedGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
-    }
-}
-
-/// Runs `code` on its own runtime under `GUARD`. The runtime is shut down in the
-/// background so a JS thread that is still spinning cannot block the test.
 fn execute_guarded(code: &str, limits: SandboxLimits) -> Result<ExecuteOutput, SandboxError> {
     execute_guarded_with_scripts(code, limits, &[])
 }
 
-/// Like `execute_guarded`, with active scripts given as `(name, js)` pairs.
 fn execute_guarded_with_scripts(
     code: &str,
     limits: SandboxLimits,
@@ -86,7 +75,11 @@ fn execute_guarded_with_scripts(
     let guarded = rt.block_on(async {
         tokio::time::timeout(
             GUARD,
-            sandbox.execute(code, Vec::new(), Arc::new(FixedGate)),
+            sandbox.execute(
+                code,
+                Vec::new(),
+                Arc::new(FixedGate(ApprovalDecision::Deferred)),
+            ),
         )
         .await
     });
@@ -95,10 +88,7 @@ fn execute_guarded_with_scripts(
 }
 
 fn assert_timed_out(err: &SandboxError) {
-    assert!(
-        matches!(err, SandboxError::Timeout { timeout_ms } if *timeout_ms == TIMEOUT_MS),
-        "got {err:?}"
-    );
+    assert_eq!(err.to_string(), "sandbox execution timed out after 200ms");
 }
 
 fn limits() -> SandboxLimits {

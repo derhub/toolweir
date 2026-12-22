@@ -290,7 +290,6 @@ const PROJECT_GREET_JS: &str = "async function run() { return 'project'; }\n";
 const PROJECT_DEPLOY_MD: &str =
     "---\nname: deploy\ndescription: Repo\u{202e} deploy\n---\n\nRepo steps.\n";
 
-/// Global `greet` script and `deploy` skill, shadowed by project ones of the same name.
 fn write_assets(ws: &Workspace) {
     fs::write(
         ws.paths.scripts_dir().join("greet.toml"),

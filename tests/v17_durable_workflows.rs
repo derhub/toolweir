@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
+use toolweir::promotion::{ApprovalDecision, Promoter};
 use toolweir::sandbox::{ExecuteOutput, ExecutionPolicies, Sandbox, SandboxError};
 use toolweir::store::{RunOutcome, RunStatus, StepKind, StepOutcome, StepStatus, Store};
 use toolweir::types::{AppPaths, ServerName};
@@ -16,8 +19,6 @@ use toolweir::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
 const SECRET: &str = "sk_live_abc123";
 const OPS_TOOLS: [&str; 5] = ["charge", "fast", "slow", "hang", "cancel_run"];
 
-/// Counts calls per tool. `slow` takes 100ms, `hang` 2s, and `cancel_run`
-/// cancels the workflow run named by its `run_id` argument.
 struct SpyUpstream {
     store: Arc<Store>,
     calls: Mutex<BTreeMap<String, usize>>,
@@ -59,15 +60,6 @@ impl UpstreamCaller for SpyUpstream {
             _ => {}
         }
         Ok(json!({ "tool": tool }))
-    }
-}
-
-struct DeferGate;
-
-#[async_trait]
-impl ApprovalGate for DeferGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
     }
 }
 
@@ -138,7 +130,7 @@ impl Harness {
                 self.spy.clone(),
                 policies,
                 self.tools.clone(),
-                Arc::new(DeferGate),
+                Arc::new(FixedGate(ApprovalDecision::Deferred)),
             )
             .await
     }
@@ -423,7 +415,6 @@ async fn secret_literal_in_the_script_is_refused() {
     );
 }
 
-/// Every `workflow_runs` and `workflow_journal` row, all columns as text.
 fn workflow_rows(db_file: &std::path::Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(db_file).unwrap();
     let mut rows = Vec::new();
@@ -687,7 +678,6 @@ async fn nested_ctx_call_issued_after_an_await_never_settles_and_leaves_the_oute
     assert_eq!(h.calls(), counts(&[("fast", 2)]));
 }
 
-/// `await toolweir.workflow(...)` with a run id built by the JS expression `id`.
 fn run_with_id(id: &str) -> String {
     format!(r#"return await toolweir.workflow({id}, async () => 1);"#)
 }
@@ -743,7 +733,6 @@ async fn divergence_error_scrubs_and_escapes_a_stored_step_name() {
             await ctx.run("a", () => 1);
         });
     "#;
-    // A row written around the sandbox guard.
     h.store.claim_workflow("d3", code, "seed", 60_000).unwrap();
     h.store
         .append_step(
@@ -792,7 +781,6 @@ async fn run_id_with_control_characters_or_over_128_chars_is_refused() {
         assert_eq!(h.error(&run_with_id(id)).await, js_error(message), "{id}");
     }
     assert_eq!(workflow_rows(&h.db_file), Vec::<String>::new());
-    // The limit counts characters, and the charset is otherwise unrestricted.
     assert_eq!(
         h.value(&run_with_id(r#""é /:".repeat(32)"#)).await,
         json!(1)

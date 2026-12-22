@@ -148,8 +148,14 @@ impl CallGuard {
         let total_attempts = policy.retry.max_retries.saturating_add(1);
 
         for attempt in 0..total_attempts {
-            if attempt > 0 {
-                self.take_rate_slot(server, &policy)?;
+            if attempt > 0
+                && let Err(refused) = self.take_rate_slot(server, &policy)
+            {
+                // The retryable failure that led here is this call's outcome.
+                self.policies
+                    .circuit_breaker
+                    .record_failure(server, policy.circuit_breaker);
+                return Err(refused);
             }
             let permit = Arc::clone(&self.semaphore)
                 .acquire_owned()
@@ -189,13 +195,13 @@ impl CallGuard {
                 ),
             };
 
-            let has_more_attempts = attempt + 1 < total_attempts;
-            if !retryable || !has_more_attempts {
-                if retryable {
-                    self.policies
-                        .circuit_breaker
-                        .record_failure(server, policy.circuit_breaker);
-                }
+            if !retryable {
+                return Err(err_msg);
+            }
+            if attempt + 1 == total_attempts {
+                self.policies
+                    .circuit_breaker
+                    .record_failure(server, policy.circuit_breaker);
                 return Err(err_msg);
             }
 

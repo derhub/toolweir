@@ -58,7 +58,11 @@ fn next_version_id(dir: &Path) -> Result<String, AssetError> {
             path: dir.to_path_buf(),
             source,
         })?;
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|source| AssetError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
             if let Some(num) = entry.file_name().to_str().and_then(version_number) {
                 max_num = max_num.max(num);
             }
@@ -148,7 +152,11 @@ pub fn list_versions(
     }
     let mut versions = Vec::new();
     let entries = fs::read_dir(&dir).map_err(|source| AssetError::Io { path: dir, source })?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|source| AssetError::Io {
+            path: asset_versions_dir(paths, kind, name),
+            source,
+        })?;
         if !entry.path().is_dir() {
             continue;
         }
@@ -173,12 +181,9 @@ pub fn detect_versioned_kind(
         (true, false) => Ok(Some(AssetKind::Script)),
         (false, true) => Ok(Some(AssetKind::Skill)),
         (false, false) => Ok(None),
-        (true, true) => Err(AssetError::Io {
+        (true, true) => Err(AssetError::AmbiguousVersionKind {
             path: paths.versions_dir(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("both script and skill versions exist for '{name}'; specify --kind"),
-            ),
+            name: name.clone(),
         }),
     }
 }
@@ -190,20 +195,21 @@ fn choose_version(
     name: &AssetName,
     version: Option<&str>,
 ) -> Result<String, AssetError> {
-    let not_found = |path: PathBuf, message: String| AssetError::Io {
-        path,
-        source: std::io::Error::new(std::io::ErrorKind::NotFound, message),
-    };
     let dir = asset_versions_dir(paths, kind, name);
     let mut versions = list_versions(paths, kind, name)?.into_iter();
     match version {
-        Some(v) => versions.find(|item| item == v).ok_or_else(|| {
-            let message = format!("version '{v}' not found for {} '{name}'", kind.dir_name());
-            not_found(dir.join(v), message)
-        }),
-        None => versions.next().ok_or_else(|| {
-            let message = format!("no saved versions found for {} '{name}'", kind.dir_name());
-            not_found(dir, message)
+        Some(v) => versions
+            .find(|item| item == v)
+            .ok_or_else(|| AssetError::VersionNotFound {
+                path: dir.join(v),
+                kind: kind.dir_name(),
+                name: name.clone(),
+                version: v.to_owned(),
+            }),
+        None => versions.next().ok_or_else(|| AssetError::NoVersions {
+            path: dir,
+            kind: kind.dir_name(),
+            name: name.clone(),
         }),
     }
 }

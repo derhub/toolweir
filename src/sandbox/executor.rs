@@ -5,10 +5,23 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
+use std::task::{Context as TaskContext, Poll};
 
 use boa_engine::job::{GenericJob, Job, JobExecutor, NativeAsyncJob, PromiseJob};
 use boa_engine::{Context, JsResult, JsValue};
+
+type BoxedJob<'a> = Pin<Box<dyn Future<Output = JsResult<JsValue>> + 'a>>;
+
+/// Removes and returns the output of the first job that is ready.
+fn poll_any(active: &mut Vec<BoxedJob<'_>>, cx: &mut TaskContext<'_>) -> Poll<JsResult<JsValue>> {
+    for idx in 0..active.len() {
+        if let Poll::Ready(res) = active[idx].as_mut().poll(cx) {
+            drop(active.swap_remove(idx));
+            return Poll::Ready(res);
+        }
+    }
+    Poll::Pending
+}
 
 /// Custom `boa_engine::job::JobExecutor` that bridges ECMAScript promises and
 /// `NativeAsyncJob` futures onto the active Tokio runtime.
@@ -92,7 +105,6 @@ impl JobExecutor for TokioJobExecutor {
     where
         Self: Sized,
     {
-        type BoxedJob<'a> = Pin<Box<dyn Future<Output = JsResult<JsValue>> + 'a>>;
         let mut active: Vec<BoxedJob<'_>> = Vec::new();
 
         loop {
@@ -120,13 +132,7 @@ impl JobExecutor for TokioJobExecutor {
                 if self.stop.load(Ordering::Relaxed) {
                     return Poll::Ready(None);
                 }
-                for idx in 0..active.len() {
-                    if let Poll::Ready(res) = active[idx].as_mut().poll(cx) {
-                        drop(active.swap_remove(idx));
-                        return Poll::Ready(Some(res));
-                    }
-                }
-                Poll::Pending
+                poll_any(&mut active, cx).map(Some)
             })
             .await;
 

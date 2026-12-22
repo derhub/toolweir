@@ -73,7 +73,7 @@ headers = {{ Authorization = "Bearer ${{GITHUB_TOKEN}}" }}
             "nested": [{"token": "[REDACTED]"}]
         })
     );
-    assert!(!format!("{scrubber:?}").contains("ghp_super_secret_token_999"));
+    assert_eq!(format!("{scrubber:?}"), "SecretScrubber { count: 2 }");
 }
 
 #[test]
@@ -151,7 +151,10 @@ headers = { Authorization = "Bearer ${STRIPE_SECRET_KEY}" }
         }
         other => panic!("unexpected error variant: {other:?}"),
     }
-    assert!(!err.to_string().contains("super_private_value"));
+    assert_eq!(
+        err.to_string(),
+        "missing secret ${STRIPE_SECRET_KEY} referenced in servers.stripe.headers.Authorization"
+    );
 }
 
 #[test]

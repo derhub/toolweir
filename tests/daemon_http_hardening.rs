@@ -1,7 +1,10 @@
+mod common;
+
+use common::KillOnDrop;
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,15 +20,6 @@ use toolweir::upstream::RmcpUpstreamPool;
 
 const EMPTY_TOKEN_STDERR: &str =
     "Error: bearer token is empty; set a non-empty token or leave it unset\n";
-
-struct KillOnDrop(Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn toolweir(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_toolweir"));
@@ -322,11 +316,7 @@ fn http_token_is_not_inherited_by_upstream_or_varlock_children() {
         )
     };
     assert_eq!(
-        (
-            status.code().is_some(),
-            seen(&upstream_env),
-            seen(&varlock_env)
-        ),
-        (true, (true, false), (true, false))
+        (status.code(), seen(&upstream_env), seen(&varlock_env)),
+        (Some(1), (true, false), (true, false))
     );
 }

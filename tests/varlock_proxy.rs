@@ -3,7 +3,7 @@ use std::fs;
 
 use tempfile::tempdir;
 use toolweir::AppPaths;
-use toolweir::config::{ConfigError, UpstreamTransport, VarlockMode, load_resolved_config};
+use toolweir::config::{UpstreamTransport, VarlockMode, load_resolved_config};
 use toolweir::types::ServerName;
 
 #[test]
@@ -23,7 +23,10 @@ mode = "proxy"
 
     let err = load_resolved_config(&paths, Some(&BTreeMap::new()))
         .expect_err("proxy mode without proxy_url must fail");
-    assert!(matches!(err, ConfigError::MissingProxyUrl));
+    assert_eq!(
+        err.to_string(),
+        r##"varlock mode = "proxy" requires varlock.proxy_url to be configured"##
+    );
 }
 
 #[test]

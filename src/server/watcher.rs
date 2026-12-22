@@ -32,14 +32,20 @@ pub fn start_watcher(paths: AppPaths, server: ToolweirServer) -> anyhow::Result<
     let staging_dir = paths.staging_dir();
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let Ok(event) = res else {
-            return;
+        let event = match res {
+            Ok(event) => event,
+            Err(err) => {
+                tracing::warn!(error = %err, "filesystem watcher error; a change may be missed");
+                return;
+            }
         };
         let relevant = event
             .paths
             .iter()
             .any(|p| is_watched_path(p, &config_file, &scripts_dir, &skills_dir, &staging_dir));
         if relevant {
+            // A full channel already has a reload pending, and a closed one means the
+            // watcher is being dropped.
             let _ = tx.try_send(());
         }
     })?;

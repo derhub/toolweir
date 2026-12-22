@@ -66,9 +66,9 @@ required = false
         .expect("run missing required");
     assert!(!missing_req.status.success());
     let missing_err = String::from_utf8_lossy(&missing_req.stderr);
-    assert!(
-        missing_err.contains("scripts.fetch_orders: missing required input 'since'"),
-        "unexpected stderr: {missing_err}"
+    assert_eq!(
+        missing_err,
+        "Error: JavaScript execution error: TypeError: scripts.fetch_orders: missing required input 'since' (expected string)\n"
     );
 
     let wrong_type = Command::new(bin)
@@ -86,9 +86,9 @@ required = false
         .expect("run wrong type");
     assert!(!wrong_type.status.success());
     let wrong_err = String::from_utf8_lossy(&wrong_type.stderr);
-    assert!(
-        wrong_err.contains("scripts.fetch_orders: input 'limit' expected integer, got string"),
-        "unexpected stderr: {wrong_err}"
+    assert_eq!(
+        wrong_err,
+        "Error: JavaScript execution error: TypeError: scripts.fetch_orders: input 'limit' expected integer, got string\n"
     );
 
     let ok_run = Command::new(bin)
@@ -183,7 +183,23 @@ fn validate_cli_passes_healthy_workspace_and_catches_js_and_skill_errors() {
     let fail_report: Value = serde_json::from_slice(&fail_out.stdout).expect("fail json");
     assert_eq!(fail_report["ok"], json!(false));
     let issues = fail_report["issues"].as_array().expect("issues");
-    assert_eq!(issues.len(), 2);
+    let skill = config_dir.join("skills/broken_skill.md");
+    assert_eq!(
+        issues,
+        &vec![
+            json!({
+                "message": "JavaScript syntax error: SyntaxError: unexpected token ';', primary expression at line 2, col 39 (native)",
+                "path": config_dir.join("scripts/good_job.js"),
+            }),
+            json!({
+                "message": format!(
+                    "invalid frontmatter in skill {}: missing opening --- frontmatter delimiter",
+                    skill.display()
+                ),
+                "path": skill,
+            }),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -263,8 +279,13 @@ async fn oauth_pkce_exchange_auto_refresh_and_auth_status_cli() {
         &pkce.challenge,
         "state_xyz",
     );
-    assert!(url.contains("code_challenge_method=S256"));
-    assert!(url.contains("scope=read%20write"));
+    assert_eq!(
+        url,
+        format!(
+            "https://auth.example.com/authorize?response_type=code&client_id=toolweir_test_client&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback&code_challenge={}&code_challenge_method=S256&state=state_xyz&scope=read%20write",
+            pkce.challenge
+        )
+    );
 
     let srv = ServerName::parse("linear").unwrap();
     let initial = exchange_authorization_code(
@@ -355,11 +376,7 @@ client_id = "toolweir_test_client"
         .output()
         .expect("auth logout");
     assert!(logout_out.status.success());
-    assert!(
-        load_token(&paths, &srv)
-            .expect("load after logout")
-            .is_none()
-    );
+    assert_eq!(load_token(&paths, &srv).expect("load after logout"), None);
 
     let _ = token_server.await;
 }

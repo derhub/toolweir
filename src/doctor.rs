@@ -127,24 +127,30 @@ fn check_varlock(cfg: &ToolweirConfig) -> CheckResult {
         };
     }
 
-    match Command::new(&cfg.varlock.bin)
+    let probe = Command::new(&cfg.varlock.bin)
         .arg("--version")
         .env_remove(HTTP_TOKEN_ENV)
-        .output()
-    {
-        Ok(out) if out.status.success() => CheckResult {
-            name: "varlock".to_owned(),
-            status: CheckStatus::Ok,
-            detail: format!("binary {:?} available", cfg.varlock.bin),
-        },
-        Ok(_) | Err(_) => CheckResult {
-            name: "varlock".to_owned(),
-            status: CheckStatus::Warn,
-            detail: format!(
-                "binary {:?} not found on PATH; falling back to process environment",
-                cfg.varlock.bin
-            ),
-        },
+        .output();
+    let bin = &cfg.varlock.bin;
+    let (status, detail) = match probe {
+        Ok(out) if out.status.success() => (CheckStatus::Ok, format!("binary {bin:?} available")),
+        Ok(out) => (
+            CheckStatus::Warn,
+            format!("binary {bin:?} failed `--version` ({})", out.status),
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (
+            CheckStatus::Warn,
+            format!("binary {bin:?} not found on PATH; falling back to process environment"),
+        ),
+        Err(err) => (
+            CheckStatus::Warn,
+            format!("binary {bin:?} could not be run: {err}"),
+        ),
+    };
+    CheckResult {
+        name: "varlock".to_owned(),
+        status,
+        detail,
     }
 }
 
@@ -218,7 +224,10 @@ async fn check_upstreams(
         .then_some(cfg.varlock.proxy_url.as_deref())
         .flatten();
 
-    let pool = match connector.connect(&cfg.servers, proxy_url).await {
+    let pool = match connector
+        .connect_scrubbed(&cfg.servers, proxy_url, scrubber)
+        .await
+    {
         Ok(pool) => pool,
         Err(err) => {
             return CheckResult {

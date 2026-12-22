@@ -1,10 +1,13 @@
+mod common;
+
+use common::FixedGate;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use toolweir::config::{SandboxLimits, SecretScrubber};
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
+use toolweir::promotion::{ApprovalDecision, Promoter};
 use toolweir::sandbox::Sandbox;
 use toolweir::store::{Store, ToolIndexEntry};
 use toolweir::types::{AppPaths, ServerName};
@@ -48,15 +51,6 @@ impl UpstreamCaller for TwoServerMock {
     }
 }
 
-struct DeferGate;
-
-#[async_trait]
-impl ApprovalGate for DeferGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
-    }
-}
-
 #[tokio::test]
 async fn search_supports_server_and_kind_filters_and_sandbox_describe_returns_full_schema() {
     let dir = tempdir().expect("tempdir");
@@ -83,14 +77,14 @@ async fn search_supports_server_and_kind_filters_and_sandbox_describe_returns_fu
         .expect("index");
 
     let gh_only = store.search("server:github", 10).expect("gh filter");
-    assert_eq!(gh_only.len(), 1);
-    assert_eq!(gh_only[0].server.as_deref(), Some("github"));
+    let servers: Vec<Option<&str>> = gh_only.iter().map(|h| h.server.as_deref()).collect();
+    assert_eq!(servers, vec![Some("github")]);
 
     let linear_issues = store
         .search("server:linear kind:tool issue", 10)
         .expect("combined filter");
-    assert_eq!(linear_issues.len(), 1);
-    assert_eq!(linear_issues[0].server.as_deref(), Some("linear"));
+    let servers: Vec<Option<&str>> = linear_issues.iter().map(|h| h.server.as_deref()).collect();
+    assert_eq!(servers, vec![Some("linear")]);
 
     let no_scripts = store.search("kind:script", 10).expect("script filter");
     assert!(no_scripts.is_empty());
@@ -123,7 +117,7 @@ async fn search_supports_server_and_kind_filters_and_sandbox_describe_returns_fu
             return { required: schema.input_schema.required, missing };
             "#,
             tools,
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("describe");

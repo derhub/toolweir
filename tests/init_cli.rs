@@ -1,7 +1,42 @@
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use tempfile::tempdir;
+
+fn next_steps(config: &Path) -> String {
+    format!(
+        "\nNext: edit {} and run `toolweir doctor`.\n{CLIENT_SNIPPETS}",
+        config.display()
+    )
+}
+
+const CLIENT_SNIPPETS: &str = r#"
+--- Claude Code / Cursor (.mcp.json or mcp.json) ---
+{
+  "mcpServers": {
+    "toolweir": {
+      "args": [
+        "serve"
+      ],
+      "command": "toolweir"
+    }
+  }
+}
+
+--- OpenCode (opencode.json) ---
+{
+  "mcp": {
+    "toolweir": {
+      "command": [
+        "toolweir",
+        "serve"
+      ],
+      "type": "local"
+    }
+  }
+}
+"#;
 
 #[test]
 fn init_scaffolds_files_idempotently_and_respects_force() {
@@ -26,13 +61,27 @@ fn init_scaffolds_files_idempotently_and_respects_force() {
         String::from_utf8_lossy(&first.stderr)
     );
     let stdout1 = String::from_utf8_lossy(&first.stdout);
-    assert!(stdout1.contains("\"mcpServers\""));
-    assert!(stdout1.contains("opencode.json"));
+    assert_eq!(
+        stdout1,
+        format!(
+            "Wrote: {config}\nWrote: {schema}\n{next}",
+            config = cfg_dir.join("config.toml").display(),
+            schema = cfg_dir.join(".env.schema").display(),
+            next = next_steps(&cfg_dir.join("config.toml"))
+        )
+    );
 
     let config_path = cfg_dir.join("config.toml");
     let schema_path = cfg_dir.join(".env.schema");
-    assert!(config_path.exists());
-    assert!(schema_path.exists());
+    let template = fs::read_to_string(&config_path).expect("read template");
+    let schema = fs::read_to_string(&schema_path).expect("read schema");
+    assert_eq!(
+        (template.as_str(), schema.as_str()),
+        (
+            include_str!("../examples/config.toml"),
+            include_str!("../examples/env.schema.example")
+        )
+    );
 
     fs::write(&config_path, "# custom user config\n").expect("write custom");
     let second = Command::new(bin)
@@ -47,7 +96,15 @@ fn init_scaffolds_files_idempotently_and_respects_force() {
         .expect("run init 2");
     assert!(second.status.success());
     let stdout2 = String::from_utf8_lossy(&second.stdout);
-    assert!(stdout2.contains("Skipped (exists)"));
+    assert_eq!(
+        stdout2,
+        format!(
+            "Skipped (exists): {config}\nSkipped (exists): {schema}\n{next}",
+            config = config_path.display(),
+            schema = schema_path.display(),
+            next = next_steps(&config_path)
+        )
+    );
     assert_eq!(
         fs::read_to_string(&config_path).expect("read custom"),
         "# custom user config\n"
@@ -66,5 +123,5 @@ fn init_scaffolds_files_idempotently_and_respects_force() {
         .expect("run init 3");
     assert!(third.status.success());
     let restored = fs::read_to_string(&config_path).expect("read restored");
-    assert!(restored.contains("[servers.github]"));
+    assert_eq!(restored, template);
 }

@@ -224,25 +224,27 @@ async fn resilient_pool_degrades_optional_failures_and_rejects_required_failures
 
     let statuses = pool.server_statuses().await;
     assert_eq!(statuses.get(&good), Some(&ServerStatus::Connected));
-    assert!(matches!(
+    assert_eq!(
         statuses.get(&bad),
-        Some(ServerStatus::Degraded(_))
-    ));
+        Some(&ServerStatus::Degraded(
+            "failed to connect to upstream server bad: No such file or directory (os error 2)"
+                .to_owned()
+        ))
+    );
 
     let tools = pool.list_tools().await.expect("list_tools");
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].server, good);
-    assert_eq!(tools[0].name, "ping_pid");
+    let listed: Vec<(&ServerName, &str)> =
+        tools.iter().map(|t| (&t.server, t.name.as_str())).collect();
+    assert_eq!(listed, vec![(&good, "ping_pid")]);
 
     servers.get_mut(&bad).unwrap().required = true;
     let err = RmcpUpstreamPool::connect_resilient(&servers, None)
         .await
         .err()
         .expect("required failure must abort startup");
-    assert!(
-        err.to_string()
-            .contains("failed to connect to upstream server bad"),
-        "unexpected error: {err}"
+    assert_eq!(
+        err.to_string(),
+        "failed to connect to upstream server bad: No such file or directory (os error 2)"
     );
 }
 
@@ -294,8 +296,8 @@ async fn lazy_server_defers_spawn_until_first_call_while_cached_tools_are_search
 
     assert!(!marker.exists());
     let hits = store.search("ping_pid", 5).expect("search cached tool");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].name, "ping_pid");
+    let hit_names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(hit_names, vec!["ping_pid"]);
 
     let pool = RmcpUpstreamPool::connect_resilient(&servers, None)
         .await

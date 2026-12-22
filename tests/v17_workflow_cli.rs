@@ -8,8 +8,6 @@ use toolweir::store::{RunOutcome, StepKind, Store};
 
 const ARGS: &str = r#"{"id":"order-1","n":21}"#;
 
-/// A config dir with the active script `flow`, which journals one step and then
-/// waits for the signal `approve`.
 struct Cli {
     dir: TempDir,
 }
@@ -58,7 +56,6 @@ impl Cli {
         self.command(args).output().expect("spawn toolweir")
     }
 
-    /// Stdout of a command that must succeed.
     fn ok(&self, args: &[&str]) -> String {
         stdout(self.output(args))
     }
@@ -67,7 +64,6 @@ impl Cli {
         serde_json::from_str(&self.ok(args)).expect("json stdout")
     }
 
-    /// Stderr of a command that must fail.
     fn err(&self, args: &[&str]) -> String {
         let out = self.output(args);
         assert!(!out.status.success(), "{args:?} succeeded");
@@ -88,7 +84,6 @@ fn stdout(out: Output) -> String {
     String::from_utf8(out.stdout).expect("utf8 stdout")
 }
 
-/// The list rows without their trailing `updated_at_ms` column.
 fn list_rows(listing: &str) -> Vec<String> {
     listing
         .lines()
@@ -224,7 +219,6 @@ fn resolve_scrubs_secrets_before_storing_them() {
     ] {
         let cli = Cli::new();
         cli.suspend();
-        // Written after the run so no command tries to start this server.
         let config = cli.config_dir().join("config.toml");
         fs::write(
             &config,
@@ -237,7 +231,6 @@ fn resolve_scrubs_secrets_before_storing_them() {
                 .output()
                 .expect("spawn toolweir"),
         );
-        // Read back without the secret, so only the stored form can redact it.
         fs::remove_file(&config).expect("remove config");
         let detail = cli.json(&["workflow", "inspect", "order-1"]);
         assert_eq!(detail["journal"][1][field], stored, "{flag}");
@@ -250,8 +243,6 @@ const ESC_STEP: &str = "st\r\n\tep";
 const ESC_STEP_SHOWN: &str = "st\\r\\n\\tep";
 
 impl Cli {
-    /// Writes a suspended run with one pending signal straight to the store, as a
-    /// row that predates the naming rule.
     fn seed(&self, run_id: &str, step: &str) {
         let data = self.dir.path().join("data");
         fs::create_dir_all(&data).expect("data dir");

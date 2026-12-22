@@ -16,8 +16,10 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::process::Command;
 
-use crate::auth::load_valid_access_token;
-use crate::config::{HTTP_TOKEN_ENV, OAuthConfig, UpstreamServerConfig, UpstreamTransport};
+use crate::auth::{AuthError, load_token, load_valid_access_token};
+use crate::config::{
+    HTTP_TOKEN_ENV, OAuthConfig, SecretScrubber, UpstreamServerConfig, UpstreamTransport,
+};
 use crate::store::{CachedToolRecord, ToolIndexEntry};
 use crate::types::{AppPaths, ServerName};
 pub use circuit::{CircuitBreaker, RateLimiter};
@@ -71,6 +73,20 @@ pub enum UpstreamError {
     },
     #[error("HTTP upstream transport for {server} failed: {reason}")]
     HttpFailed { server: ServerName, reason: String },
+}
+
+impl UpstreamError {
+    /// Upstream and transport error text can echo URLs, headers and tokens.
+    fn redacted(mut self, scrubber: &SecretScrubber) -> Self {
+        match &mut self {
+            Self::UnknownServer(_) => {}
+            Self::Connect { reason, .. }
+            | Self::CallFailed { reason, .. }
+            | Self::ToolError { reason, .. }
+            | Self::HttpFailed { reason, .. } => *reason = scrubber.scrub_str(reason),
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +203,19 @@ pub trait UpstreamConnector: Send + Sync {
         servers: &BTreeMap<ServerName, UpstreamServerConfig>,
         proxy_url: Option<&str>,
     ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError>;
+
+    /// `connect`, additionally redacting the values of `scrubber` (the configured
+    /// secrets) from the error text the pool stores, logs and returns.
+    async fn connect_scrubbed(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+        scrubber: &SecretScrubber,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
+        self.connect(servers, proxy_url)
+            .await
+            .map_err(|err| err.redacted(scrubber))
+    }
 }
 
 /// Production strict connector backed by `RmcpUpstreamPool::connect_all` (used by `doctor`).
@@ -201,6 +230,17 @@ impl UpstreamConnector for RmcpUpstreamConnector {
         proxy_url: Option<&str>,
     ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
         let pool = RmcpUpstreamPool::connect_all(servers, proxy_url).await?;
+        Ok(Arc::new(pool))
+    }
+
+    async fn connect_scrubbed(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+        scrubber: &SecretScrubber,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
+        let pool =
+            RmcpUpstreamPool::connect_all_scrubbed(servers, proxy_url, scrubber.clone()).await?;
         Ok(Arc::new(pool))
     }
 }
@@ -227,6 +267,22 @@ impl UpstreamConnector for ResilientUpstreamConnector {
         let pool =
             RmcpUpstreamPool::connect_resilient_with_paths(servers, proxy_url, self.paths.clone())
                 .await?;
+        Ok(Arc::new(pool))
+    }
+
+    async fn connect_scrubbed(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+        scrubber: &SecretScrubber,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
+        let pool = RmcpUpstreamPool::connect_resilient_scrubbed(
+            servers,
+            proxy_url,
+            self.paths.clone(),
+            scrubber.clone(),
+        )
+        .await?;
         Ok(Arc::new(pool))
     }
 }
@@ -256,15 +312,28 @@ pub struct RmcpUpstreamPool {
     proxy_url: Option<String>,
     paths: Option<AppPaths>,
     secrets: Mutex<Vec<String>>,
+    /// Configured secrets, redacted from error text only.
+    scrubber: SecretScrubber,
 }
 
 impl RmcpUpstreamPool {
+    /// Redacts the values of `scrubber` from the error text of later connects.
+    pub fn with_scrubber(mut self, scrubber: SecretScrubber) -> Self {
+        self.scrubber = scrubber;
+        self
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redactor(&self.scrubber, &self.secrets).scrub_str(text)
+    }
+
     pub fn empty() -> Self {
         Self {
             entries: BTreeMap::new(),
             proxy_url: None,
             paths: None,
             secrets: Mutex::default(),
+            scrubber: SecretScrubber::default(),
         }
     }
 
@@ -291,6 +360,7 @@ impl RmcpUpstreamPool {
             proxy_url: proxy_url.map(ToOwned::to_owned),
             paths: None,
             secrets: Mutex::default(),
+            scrubber: SecretScrubber::default(),
         }
     }
 
@@ -298,10 +368,18 @@ impl RmcpUpstreamPool {
         servers: &BTreeMap<ServerName, UpstreamServerConfig>,
         proxy_url: Option<&str>,
     ) -> Result<Self, UpstreamError> {
+        Self::connect_all_scrubbed(servers, proxy_url, SecretScrubber::default()).await
+    }
+
+    async fn connect_all_scrubbed(
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+        scrubber: SecretScrubber,
+    ) -> Result<Self, UpstreamError> {
         let mut entries = BTreeMap::new();
         let secrets = Mutex::default();
         for (name, cfg) in servers {
-            let service = connect_one(name, cfg, proxy_url, None, &secrets).await?;
+            let service = connect_one(name, cfg, proxy_url, None, &secrets, &scrubber).await?;
             entries.insert(
                 name.clone(),
                 Arc::new(ServerEntry {
@@ -315,6 +393,7 @@ impl RmcpUpstreamPool {
             proxy_url: proxy_url.map(ToOwned::to_owned),
             paths: None,
             secrets,
+            scrubber,
         })
     }
 
@@ -333,13 +412,26 @@ impl RmcpUpstreamPool {
         proxy_url: Option<&str>,
         paths: Option<AppPaths>,
     ) -> Result<Self, UpstreamError> {
+        let scrubber = SecretScrubber::default();
+        Self::connect_resilient_scrubbed(servers, proxy_url, paths, scrubber).await
+    }
+
+    /// [`Self::connect_resilient_with_paths`], redacting the values of `scrubber` from
+    /// upstream error text.
+    pub async fn connect_resilient_scrubbed(
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        proxy_url: Option<&str>,
+        paths: Option<AppPaths>,
+        scrubber: SecretScrubber,
+    ) -> Result<Self, UpstreamError> {
         let mut entries = BTreeMap::new();
         let secrets = Mutex::default();
         for (name, cfg) in servers {
             let slot = if cfg.lazy {
                 ServerSlot::Lazy
             } else {
-                match connect_one(name, cfg, proxy_url, paths.as_ref(), &secrets).await {
+                let paths = paths.as_ref();
+                match connect_one(name, cfg, proxy_url, paths, &secrets, &scrubber).await {
                     Ok(service) => ServerSlot::Connected(Arc::new(service)),
                     Err(err) if cfg.required => return Err(err),
                     Err(err) => {
@@ -367,6 +459,7 @@ impl RmcpUpstreamPool {
             proxy_url: proxy_url.map(ToOwned::to_owned),
             paths,
             secrets,
+            scrubber,
         })
     }
 
@@ -403,6 +496,7 @@ impl RmcpUpstreamPool {
             self.proxy_url.as_deref(),
             self.paths.as_ref(),
             &self.secrets,
+            &self.scrubber,
         )
         .await
         {
@@ -433,14 +527,33 @@ impl RmcpUpstreamPool {
             && Arc::ptr_eq(current, client)
         {
             *guard = ServerSlot::Degraded {
-                last_error: reason.to_owned(),
+                last_error: self.redact(reason),
             };
         }
     }
 }
 
-/// Connects one server. An OAuth access token loaded or refreshed for it is added to `secrets`.
+fn redactor(scrubber: &SecretScrubber, secrets: &Mutex<Vec<String>>) -> SecretScrubber {
+    let known = secrets.lock().unwrap_or_else(PoisonError::into_inner);
+    scrubber.clone().with_extra(known.iter().cloned())
+}
+
+/// Connects one server. Its OAuth tokens are added to `secrets`, and the error is
+/// redacted of them and of the values of `scrubber`.
 async fn connect_one(
+    name: &ServerName,
+    cfg: &UpstreamServerConfig,
+    proxy_url: Option<&str>,
+    paths: Option<&AppPaths>,
+    secrets: &Mutex<Vec<String>>,
+    scrubber: &SecretScrubber,
+) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
+    open_client(name, cfg, proxy_url, paths, secrets)
+        .await
+        .map_err(|err| err.redacted(&redactor(scrubber, secrets)))
+}
+
+async fn open_client(
     name: &ServerName,
     cfg: &UpstreamServerConfig,
     proxy_url: Option<&str>,
@@ -452,25 +565,22 @@ async fn connect_one(
             connect_stdio(name, command, args, env).await
         }
         UpstreamTransport::Http { url, headers } => {
-            let access_token = load_oauth_token(name, headers, cfg.oauth.as_ref(), paths).await?;
-            if let Some(token) = &access_token {
-                let mut known = secrets.lock().unwrap_or_else(PoisonError::into_inner);
-                if !known.contains(token) {
-                    known.push(token.clone());
-                }
-            }
+            let access_token =
+                load_oauth_token(name, headers, cfg.oauth.as_ref(), paths, secrets).await?;
             connect_http(name, url, headers, access_token, proxy_url).await
         }
     }
 }
 
 /// Loads the stored OAuth access token of an HTTP server, refreshing it when expired.
+/// Every token seen is added to `secrets`, the stored ones before the refresh request.
 /// Servers with an explicit `Authorization` header or no data dir use none.
 async fn load_oauth_token(
     name: &ServerName,
     headers: &BTreeMap<String, String>,
     oauth: Option<&OAuthConfig>,
     paths: Option<&AppPaths>,
+    secrets: &Mutex<Vec<String>>,
 ) -> Result<Option<String>, UpstreamError> {
     let has_explicit_auth = headers
         .keys()
@@ -478,12 +588,34 @@ async fn load_oauth_token(
     let Some(app_paths) = paths.filter(|_| !has_explicit_auth) else {
         return Ok(None);
     };
-    load_valid_access_token(app_paths, name, oauth)
+    let failed = |err: AuthError| UpstreamError::HttpFailed {
+        server: name.clone(),
+        reason: format!("OAuth token load/refresh failed: {err}"),
+    };
+    register_stored_tokens(app_paths, name, secrets).map_err(failed)?;
+    let access_token = load_valid_access_token(app_paths, name, oauth)
         .await
-        .map_err(|err| UpstreamError::HttpFailed {
-            server: name.clone(),
-            reason: format!("OAuth token load/refresh failed: {err}"),
-        })
+        .map_err(failed)?;
+    // A refresh stores new tokens, the refresh token included.
+    register_stored_tokens(app_paths, name, secrets).map_err(failed)?;
+    Ok(access_token)
+}
+
+fn register_stored_tokens(
+    paths: &AppPaths,
+    name: &ServerName,
+    secrets: &Mutex<Vec<String>>,
+) -> Result<(), AuthError> {
+    let Some(token) = load_token(paths, name)? else {
+        return Ok(());
+    };
+    let mut known = secrets.lock().unwrap_or_else(PoisonError::into_inner);
+    for value in std::iter::once(token.access_token).chain(token.refresh_token) {
+        if !value.is_empty() && !known.contains(&value) {
+            known.push(value);
+        }
+    }
+    Ok(())
 }
 
 async fn connect_stdio(
@@ -632,6 +764,7 @@ async fn invoke_client_tool(
         return ClientCallOutcome::Ok(structured);
     }
     let text = extract_content_text(&result.content);
+    // Text that is not JSON is not an error: it is handed to the script as a string.
     if let Ok(parsed) = serde_json::from_str::<Value>(&text) {
         return ClientCallOutcome::Ok(parsed);
     }
@@ -648,7 +781,7 @@ async fn list_client_tools(
         .into_iter()
         .map(|tool| UpstreamTool {
             server: server.clone(),
-            input_schema: serde_json::to_value(tool.input_schema.as_ref()).unwrap_or(Value::Null),
+            input_schema: Value::Object(tool.input_schema.as_ref().clone()),
             name: tool.name.into_owned(),
             description: tool.description.map(|d| d.into_owned()).unwrap_or_default(),
         })
@@ -674,7 +807,7 @@ impl UpstreamCaller for RmcpUpstreamPool {
                 Err(err) => {
                     tracing::warn!(
                         server = %server,
-                        error = %err,
+                        error = %self.redact(&err.to_string()),
                         "upstream tools/list failed; marking degraded"
                     );
                     self.invalidate(entry, &client, &err.to_string()).await;
@@ -698,7 +831,7 @@ impl UpstreamCaller for RmcpUpstreamPool {
             .map_err(|err| UpstreamError::CallFailed {
                 server: server.clone(),
                 tool: "tools/list".to_owned(),
-                reason: err.to_string(),
+                reason: self.redact(&err.to_string()),
             })
     }
 
@@ -727,7 +860,7 @@ impl UpstreamCaller for RmcpUpstreamPool {
                 tracing::warn!(
                     server = %server,
                     tool = tool,
-                    error = %reason,
+                    error = %self.redact(&reason),
                     "upstream transport call failed; reconnecting on the next call"
                 );
                 self.invalidate(entry, &client, &reason).await;

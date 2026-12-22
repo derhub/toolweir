@@ -2,8 +2,9 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use bytes::Bytes;
-use http::{Request, Response, StatusCode, header};
+use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -13,7 +14,7 @@ use rmcp::transport::streamable_http_server::session::local::LocalSessionManager
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use super::ToolweirServer;
 
@@ -83,59 +84,61 @@ pub async fn serve_http(
     loop {
         let accept = tokio::select! {
             res = listener.accept() => res?,
-            () = shutdown_signal() => {
-                tracing::info!("received shutdown signal; stopping HTTP server");
+            signal = shutdown_signal() => {
+                if signal.is_ok() {
+                    tracing::info!("received shutdown signal; stopping HTTP server");
+                }
                 shutdown_server.shutdown().await;
-                return Ok(());
+                return signal.context("failed to listen for shutdown signals");
             }
         };
         let (stream, peer_addr) = accept;
-        let io = TokioIo::new(stream);
-        let svc = Arc::clone(&mcp_service);
-        let auth = expected_auth.clone();
-        let health = health_server.clone();
-
-        tokio::spawn(async move {
-            let service = service_fn(move |req: Request<Incoming>| {
-                let svc = Arc::clone(&svc);
-                let auth = auth.clone();
-                let health = health.clone();
-                async move {
-                    Ok::<_, Infallible>(route_request(req, &svc, &health, auth.as_deref()).await)
-                }
-            });
-
-            if let Err(err) = AutoBuilder::new(TokioExecutor::new())
-                .serve_connection(io, service)
-                .await
-            {
-                tracing::debug!(peer = %peer_addr, error = %err, "HTTP connection closed");
-            }
-        });
+        tokio::spawn(serve_connection(
+            stream,
+            peer_addr,
+            Arc::clone(&mcp_service),
+            health_server.clone(),
+            expected_auth.clone(),
+        ));
     }
 }
 
-async fn shutdown_signal() {
+async fn serve_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    mcp_service: Arc<StreamableHttpService<ToolweirServer, LocalSessionManager>>,
+    health_server: ToolweirServer,
+    expected_auth: Option<Arc<String>>,
+) {
+    let service = service_fn(move |req: Request<Incoming>| {
+        let svc = Arc::clone(&mcp_service);
+        let auth = expected_auth.clone();
+        let health = health_server.clone();
+        async move { Ok::<_, Infallible>(route_request(req, &svc, &health, auth.as_deref()).await) }
+    });
+
+    if let Err(err) = AutoBuilder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        tracing::debug!(peer = %peer_addr, error = %err, "HTTP connection closed");
+    }
+}
+
+/// Resolves on SIGINT or SIGTERM, or with the error of a handler that cannot be installed.
+async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                let _ = sig.recv().await;
-            }
-        };
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            () = ctrl_c => {}
-            () = terminate => {}
+            res = tokio::signal::ctrl_c() => res,
+            _ = terminate.recv() => Ok(()),
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::signal::ctrl_c().await
     }
 }
 
@@ -151,11 +154,7 @@ async fn route_request(
             "tools": health_server.current_tools().len(),
         })
         .to_string();
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(payload)).boxed())
-            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()));
+        return response(StatusCode::OK, "application/json", Bytes::from(payload));
     }
 
     if req.uri().path() != "/mcp" {
@@ -185,15 +184,30 @@ fn text_response(
     body: &'static str,
     www_auth: Option<&'static str>,
 ) -> Response<BoxBody<Bytes, Infallible>> {
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    let mut response = response(
+        status,
+        "text/plain; charset=utf-8",
+        Bytes::from_static(body.as_bytes()),
+    );
     if let Some(scheme) = www_auth {
-        builder = builder.header(header::WWW_AUTHENTICATE, scheme);
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(scheme));
     }
-    builder
-        .body(Full::new(Bytes::from_static(body.as_bytes())).boxed())
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
+    response
+}
+
+fn response(
+    status: StatusCode,
+    content_type: &'static str,
+    body: Bytes,
+) -> Response<BoxBody<Bytes, Infallible>> {
+    let mut response = Response::new(Full::new(body).boxed());
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
 }
 
 #[cfg(test)]

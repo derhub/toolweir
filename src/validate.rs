@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use boa_engine::{Context, Script, Source};
 use serde::Serialize;
@@ -72,10 +73,34 @@ pub fn validate_workspace(paths: &AppPaths) -> ValidationReport {
     }
 }
 
+/// The body of the async function a script runs as: `code`, then its `run(args)` if it has one.
+pub(crate) fn run_entry_body(code: &str) -> String {
+    format!("{code}\nif (typeof run === 'function') {{ return await run(args); }}")
+}
+
+/// Paths of the entries of `dir`. A missing directory is empty; one that cannot be
+/// listed is an issue.
+fn list_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> Vec<PathBuf> {
+    let listed = fs::read_dir(dir).and_then(|entries| {
+        entries
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()
+    });
+    match listed {
+        Ok(paths) => paths,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            issues.push(ValidationIssue {
+                path: dir.display().to_string(),
+                message: format!("failed to read directory: {err}"),
+            });
+            Vec::new()
+        }
+    }
+}
+
 pub fn check_js_syntax(code: &str) -> Result<(), String> {
-    let wrapped = format!(
-        "(async (args) => {{\n{code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})"
-    );
+    let wrapped = format!("(async (args) => {{\n{}\n}})", run_entry_body(code));
     let mut ctx = Context::default();
     Script::parse(Source::from_bytes(wrapped.as_bytes()), None, &mut ctx)
         .map(|_| ())
@@ -104,12 +129,8 @@ fn validate_config_file(path: &Path, issues: &mut Vec<ValidationIssue>) -> bool 
 }
 
 fn validate_scripts_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
     let mut count = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in list_dir(dir, issues) {
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
             continue;
         }
@@ -216,12 +237,8 @@ fn validate_project(paths: &AppPaths, issues: &mut Vec<ValidationIssue>) -> (usi
 }
 
 fn validate_skills_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
     let mut count = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in list_dir(dir, issues) {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
@@ -247,12 +264,8 @@ fn validate_skills_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> usize {
 }
 
 fn validate_staging_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> usize {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
     let mut count = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for path in list_dir(dir, issues) {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }

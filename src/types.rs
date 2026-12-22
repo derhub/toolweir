@@ -91,6 +91,15 @@ impl<'de> Deserialize<'de> for AssetName {
     }
 }
 
+/// The platform gives no location for one of Toolweir's user directories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum PathsError {
+    #[error("unable to resolve user config directory")]
+    NoConfigDir,
+    #[error("unable to resolve user local data directory")]
+    NoDataDir,
+}
+
 /// Filesystem layout for Toolweir config, promoted assets, staging, project overlays, and SQLite DB.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -101,12 +110,12 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    pub fn default_system() -> anyhow::Result<Self> {
+    pub fn default_system() -> Result<Self, PathsError> {
         let config_dir = dirs::config_dir()
-            .ok_or_else(|| anyhow::anyhow!("unable to resolve user config directory"))?
+            .ok_or(PathsError::NoConfigDir)?
             .join("toolweir");
         let data_dir = dirs::data_local_dir()
-            .ok_or_else(|| anyhow::anyhow!("unable to resolve user local data directory"))?
+            .ok_or(PathsError::NoDataDir)?
             .join("toolweir");
         Ok(Self {
             config_dir,

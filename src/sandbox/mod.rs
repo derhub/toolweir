@@ -128,7 +128,7 @@ impl Sandbox {
         if limits.verify_script_integrity {
             for script in &active_scripts {
                 verify_script_hash(&self.paths, &script.manifest.name, &script.code)
-                    .map_err(SandboxError::WorkerFailed)?;
+                    .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
             }
         }
         let available_servers: BTreeSet<ServerName> =
@@ -170,9 +170,7 @@ impl Sandbox {
                 let value = scrubber.scrub_json(&raw_value);
                 if let Err(err) = enforce_result_size_cap(&value, max_result_bytes) {
                     let msg = err.to_string();
-                    let _ = self
-                        .store
-                        .record_execution(duration_ms, false, &calls, Some(&msg));
+                    self.log_execution(duration_ms, false, &calls, Some(&msg));
                     return Err(err);
                 }
                 let logs: Vec<String> = raw_logs
@@ -180,8 +178,14 @@ impl Sandbox {
                     .map(|line| scrubber.scrub_str(&line))
                     .collect();
 
-                let promotion_hint = self.store.record_call_sequence(&calls, true).ok().flatten();
-                let _ = self.store.record_execution(duration_ms, true, &calls, None);
+                let promotion_hint = self
+                    .store
+                    .record_call_sequence(&calls, true)
+                    .unwrap_or_else(|err| {
+                        tracing::warn!(error = %err, "failed to record the call sequence");
+                        None
+                    });
+                self.log_execution(duration_ms, true, &calls, None);
 
                 Ok(ExecuteOutput {
                     value,
@@ -194,18 +198,31 @@ impl Sandbox {
                 let scrubbed = scrubber.scrub_str(&msg);
                 let err = SandboxError::JsException(scrubbed);
                 let summary = err.to_string();
-                let _ = self
-                    .store
-                    .record_execution(duration_ms, false, &[], Some(&summary));
+                self.log_execution(duration_ms, false, &[], Some(&summary));
                 Err(err)
             }
             Err(other) => {
                 let summary = scrubber.scrub_str(&other.to_string());
-                let _ = self
-                    .store
-                    .record_execution(duration_ms, false, &[], Some(&summary));
+                self.log_execution(duration_ms, false, &[], Some(&summary));
                 Err(other)
             }
+        }
+    }
+
+    /// Telemetry is written after the run's side effects happened, so a failed write is
+    /// reported and does not fail the run: a failure would invite the caller to repeat it.
+    fn log_execution(
+        &self,
+        duration_ms: u64,
+        succeeded: bool,
+        calls: &[String],
+        error_summary: Option<&str>,
+    ) {
+        if let Err(err) = self
+            .store
+            .record_execution(duration_ms, succeeded, calls, error_summary)
+        {
+            tracing::warn!(error = %err, "failed to record the execution");
         }
     }
 }

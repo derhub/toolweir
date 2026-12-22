@@ -1,8 +1,11 @@
+mod common;
+
+use common::text_from_result;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::model::CallToolRequestParams;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
@@ -15,17 +18,6 @@ use toolweir::server::http::{HttpBindConfig, HttpServerError, serve_http, valida
 use toolweir::store::Store;
 use toolweir::types::AppPaths;
 use toolweir::upstream::RmcpUpstreamPool;
-
-fn text_from_result(content: &[ContentBlock]) -> String {
-    content
-        .iter()
-        .filter_map(|c| match c {
-            ContentBlock::Text(t) => Some(t.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 #[test]
 fn non_loopback_bind_is_refused_unless_opted_in() {

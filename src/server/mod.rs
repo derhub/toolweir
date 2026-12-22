@@ -2,7 +2,7 @@ pub mod http;
 pub mod watcher;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use async_trait::async_trait;
 use rmcp::ErrorData as McpError;
@@ -14,7 +14,7 @@ use rmcp::model::{
 };
 use rmcp::service::{Peer, RequestContext, RoleServer};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::config::{
     SandboxLimits, SecretScrubber, UpstreamServerConfig, VarlockMode, load_resolved_config,
@@ -169,38 +169,38 @@ impl McpElicitationGate {
         };
 
         match self.peer.create_elicitation(params).await {
-            Ok(result) => match result.action {
-                ElicitationAction::Accept => {
-                    let approved = result
-                        .content
-                        .as_ref()
-                        .and_then(|c| c.get("approve"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let reason = result
-                        .content
-                        .as_ref()
-                        .and_then(|c| c.get("reason"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToOwned::to_owned);
-                    if approved {
-                        Some(Ok(ApprovalDecision::Approved))
-                    } else {
-                        Some(Ok(ApprovalDecision::Declined { reason }))
-                    }
-                }
-                ElicitationAction::Decline => Some(Ok(ApprovalDecision::Declined {
-                    reason: Some("declined in MCP client".to_owned()),
-                })),
-                ElicitationAction::Cancel | _ => Some(Ok(ApprovalDecision::Deferred)),
-            },
+            Ok(result) => Some(Ok(elicited_decision(
+                result.action,
+                result.content.as_ref(),
+            ))),
             Err(err) => {
                 tracing::warn!(error = %err, "MCP elicitation failed; falling back to native gate");
                 None
             }
         }
     }
+}
+
+/// An accepted form approves only with an explicit `approve: true`.
+fn elicited_decision(action: ElicitationAction, content: Option<&Value>) -> ApprovalDecision {
+    match action {
+        ElicitationAction::Accept => {}
+        ElicitationAction::Decline => {
+            return ApprovalDecision::Declined {
+                reason: Some("declined in MCP client".to_owned()),
+            };
+        }
+        ElicitationAction::Cancel | _ => return ApprovalDecision::Deferred,
+    }
+    let field = |name| content.and_then(|c| c.get(name));
+    if field("approve").and_then(Value::as_bool) == Some(true) {
+        return ApprovalDecision::Approved;
+    }
+    let reason = field("reason")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned);
+    ApprovalDecision::Declined { reason }
 }
 
 #[async_trait]
@@ -374,10 +374,10 @@ impl ToolweirServer {
             .collect();
         store.replace_tools(&index_entries)?;
 
-        let lazy_upstream: Arc<dyn UpstreamCaller> = Arc::new(RmcpUpstreamPool::new_lazy(
-            &servers_cfg,
-            proxy_url.as_deref(),
-        ));
+        let lazy_upstream: Arc<dyn UpstreamCaller> = Arc::new(
+            RmcpUpstreamPool::new_lazy(&servers_cfg, proxy_url.as_deref())
+                .with_scrubber(scrubber.clone()),
+        );
         let promotion = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
         let sandbox = Arc::new(Sandbox::new(
             paths.clone(),
@@ -414,49 +414,53 @@ impl ToolweirServer {
         let Some(connector) = &self.connector else {
             return Ok(self.current_tools().len());
         };
-        let (servers_cfg, proxy_url) = {
+        let (servers_cfg, proxy_url, scrubber) = {
             let guard = self
                 .snapshot
                 .read()
                 .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
-            (guard.servers_cfg.clone(), guard.proxy_url.clone())
+            (
+                guard.servers_cfg.clone(),
+                guard.proxy_url.clone(),
+                guard.scrubber.clone(),
+            )
         };
 
         let new_upstream = connector
-            .connect(&servers_cfg, proxy_url.as_deref())
+            .connect_scrubbed(&servers_cfg, proxy_url.as_deref(), &scrubber)
             .await?;
         let merged = load_tool_catalog(&self.store, &servers_cfg, new_upstream.as_ref()).await?;
         let entries: Vec<_> = merged.iter().map(UpstreamTool::to_index_entry).collect();
         self.store.replace_tools(&entries)?;
         let count = merged.len();
 
-        if let Ok(mut guard) = self.snapshot.write() {
-            guard.upstream = new_upstream;
-            guard.tools = merged;
-        }
+        let mut guard = self
+            .snapshot
+            .write()
+            .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
+        guard.upstream = new_upstream;
+        guard.tools = merged;
         Ok(count)
     }
 
     pub fn current_limits(&self) -> SandboxLimits {
-        self.snapshot
-            .read()
-            .map(|s| s.limits.clone())
-            .unwrap_or_default()
+        self.read_snapshot().limits.clone()
     }
 
     pub fn current_tools(&self) -> Vec<UpstreamTool> {
-        self.snapshot
-            .read()
-            .map(|s| s.tools.clone())
-            .unwrap_or_default()
+        self.read_snapshot().tools.clone()
+    }
+
+    /// The snapshot is only ever assigned field by field, so it stays readable after a
+    /// writer panicked.
+    fn read_snapshot(&self) -> RwLockReadGuard<'_, RuntimeSnapshot> {
+        self.snapshot.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gracefully shuts down all connected upstream MCP clients.
     pub async fn shutdown(&self) {
-        let upstream = self.snapshot.read().ok().map(|s| Arc::clone(&s.upstream));
-        if let Some(pool) = upstream {
-            pool.shutdown().await;
-        }
+        let upstream = Arc::clone(&self.read_snapshot().upstream);
+        upstream.shutdown().await;
     }
 
     /// Reloads active `scripts/`, `skills/`, and `config.toml` (limits, scrubber, and
@@ -489,7 +493,7 @@ impl ToolweirServer {
             if upstreams_changed && let Some(connector) = &self.connector {
                 // Two-phase atomic swap: connect and list_tools before mutating live state.
                 let new_upstream = connector
-                    .connect(&cfg.servers, new_proxy.as_deref())
+                    .connect_scrubbed(&cfg.servers, new_proxy.as_deref(), &scrubber)
                     .await?;
                 let new_tools =
                     load_tool_catalog(&self.store, &cfg.servers, new_upstream.as_ref()).await?;
@@ -497,16 +501,22 @@ impl ToolweirServer {
                 self.store.replace_tools(&entries)?;
                 tools_count = new_tools.len();
 
-                if let Ok(mut guard) = self.snapshot.write() {
-                    guard.limits = cfg.sandbox;
-                    guard.scrubber = scrubber;
-                    guard.upstream = new_upstream;
-                    guard.tools = new_tools;
-                    guard.servers_cfg = cfg.servers;
-                    guard.proxy_url = new_proxy;
-                }
+                let mut guard = self
+                    .snapshot
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
+                guard.limits = cfg.sandbox;
+                guard.scrubber = scrubber;
+                guard.upstream = new_upstream;
+                guard.tools = new_tools;
+                guard.servers_cfg = cfg.servers;
+                guard.proxy_url = new_proxy;
                 upstreams_reloaded = true;
-            } else if let Ok(mut guard) = self.snapshot.write() {
+            } else {
+                let mut guard = self
+                    .snapshot
+                    .write()
+                    .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
                 guard.limits = cfg.sandbox;
                 guard.scrubber = scrubber;
                 guard.servers_cfg = cfg.servers;
@@ -524,7 +534,7 @@ impl ToolweirServer {
     }
 
     fn exposed_tools() -> Vec<Tool> {
-        let search_schema: JsonObject = serde_json::from_value(json!({
+        let search_schema: JsonObject = rmcp::object!({
             "type": "object",
             "properties": {
                 "query": {
@@ -539,10 +549,9 @@ impl ToolweirServer {
                 }
             },
             "required": ["query"]
-        }))
-        .unwrap_or_default();
+        });
 
-        let execute_schema: JsonObject = serde_json::from_value(json!({
+        let execute_schema: JsonObject = rmcp::object!({
             "type": "object",
             "properties": {
                 "code": {
@@ -551,8 +560,7 @@ impl ToolweirServer {
                 }
             },
             "required": ["code"]
-        }))
-        .unwrap_or_default();
+        });
 
         vec![
             Tool::new(
@@ -614,16 +622,19 @@ impl ToolweirServer {
             .store
             .search(&args.query, args.limit)
             .map_err(|e| McpError::internal_error(format!("search failed: {e}"), None))?;
-        let payload = serde_json::to_string_pretty(&hits).unwrap_or_else(|_| "[]".to_owned());
-        if let Ok(snap) = self.snapshot.read() {
-            let raw_bytes = serde_json::to_vec(&snap.tools)
-                .map(|v| v.len())
-                .unwrap_or(0);
-            if raw_bytes > 0 {
-                let _ = self
-                    .store
-                    .record_context_saving("search", raw_bytes, payload.len());
-            }
+        let encode_error = |e: serde_json::Error| {
+            McpError::internal_error(format!("failed to encode search results: {e}"), None)
+        };
+        let payload = serde_json::to_string_pretty(&hits).map_err(encode_error)?;
+        let raw_bytes = serde_json::to_vec(&self.read_snapshot().tools)
+            .map_err(encode_error)?
+            .len();
+        // Telemetry only: the search itself succeeded.
+        if let Err(err) = self
+            .store
+            .record_context_saving("search", raw_bytes, payload.len())
+        {
+            tracing::warn!(error = %err, "failed to record the context saving");
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
     }
@@ -664,8 +675,9 @@ impl ToolweirServer {
             .await
         {
             Ok(output) => {
-                let payload =
-                    serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_owned());
+                let payload = serde_json::to_string_pretty(&output).map_err(|e| {
+                    McpError::internal_error(format!("failed to encode the result: {e}"), None)
+                })?;
                 Ok(CallToolResult::success(vec![ContentBlock::text(payload)]).into())
             }
             Err(err) => Ok(CallToolResult::error(vec![ContentBlock::text(err.to_string())]).into()),

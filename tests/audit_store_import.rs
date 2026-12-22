@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde_json::json;
 use tempfile::tempdir;
 use toolweir::config::{ToolweirConfig, UpstreamTransport};
-use toolweir::migrate::{MigrateError, apply_migration, parse_mcp_client_config};
+use toolweir::migrate::{apply_migration, parse_mcp_client_config};
 use toolweir::promotion::{Promoter, Proposal, ProposalKind};
 use toolweir::store::{
     AssetKind, SkillAsset, StepKind, StepOutcome, Store, diff_asset, list_versions,
@@ -105,7 +105,13 @@ fn import_mcp_apply_leaves_a_config_it_cannot_append_to() {
 
     let result = apply_migration(&paths, &plan);
 
-    assert!(matches!(result, Err(MigrateError::Append { .. })));
+    assert_eq!(
+        result.map_err(|err| err.to_string()).map(|_| ()),
+        Err(format!(
+            "cannot add servers to {} without rewriting it: TOML parse error at line 3, column 2\n  |\n3 | [servers.new]\n  |  ^^^^^^^\ncannot extend value of type inline table with a dotted key\n",
+            paths.config_file().display()
+        ))
+    );
     assert_eq!(
         fs::read_to_string(paths.config_file()).expect("read"),
         original

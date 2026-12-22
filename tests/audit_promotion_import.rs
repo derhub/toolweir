@@ -124,12 +124,25 @@ fn failed_promotion_leaves_previous_active_files() {
     assert_eq!(read_tree(&paths.scripts_dir()), scripts_before);
     assert_eq!(read_tree(&paths.skills_dir()), skills_before);
     assert_eq!(
-        verify_script_hash(&paths, &AssetName::parse("kept").unwrap(), "return 1;"),
+        verify_script_hash(&paths, &AssetName::parse("kept").unwrap(), "return 1;")
+            .map_err(|err| err.to_string()),
         Ok(())
     );
     fs::remove_file(paths.skills_dir().join("broken.md")).expect("remove");
-    assert_eq!(load_active_scripts(&paths).expect("scripts").len(), 1);
-    assert_eq!(load_active_skills(&paths).expect("skills").len(), 1);
+    let scripts: Vec<String> = load_active_scripts(&paths)
+        .expect("scripts")
+        .into_iter()
+        .map(|s| s.manifest.name.to_string())
+        .collect();
+    let skills: Vec<String> = load_active_skills(&paths)
+        .expect("skills")
+        .into_iter()
+        .map(|s| s.name.to_string())
+        .collect();
+    assert_eq!(
+        (scripts, skills),
+        (vec!["kept".to_owned()], vec!["kept".to_owned()])
+    );
 }
 
 #[test]

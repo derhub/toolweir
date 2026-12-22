@@ -1,3 +1,6 @@
+mod common;
+
+use common::text_from_result;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -5,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use toolweir::config::{SandboxLimits, SecretScrubber, UpstreamServerConfig, UpstreamTransport};
@@ -69,17 +72,6 @@ impl UpstreamConnector for CountingConnector {
             servers: servers.keys().cloned().collect(),
         }))
     }
-}
-
-fn text_from_result(content: &[ContentBlock]) -> String {
-    content
-        .iter()
-        .filter_map(|c| match c {
-            ContentBlock::Text(t) => Some(t.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 #[tokio::test]
@@ -185,7 +177,13 @@ command = "echo"
     assert!(summary2.upstreams_reloaded);
     assert_eq!(summary2.tools_count, 2);
     assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(store.search("beta", 5).expect("search beta").len(), 1);
+    let beta: Vec<String> = store
+        .search("beta", 5)
+        .expect("search beta")
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(beta, vec!["ping"]);
 
     let (client_io, server_io) = tokio::io::duplex(65_536);
     let srv_clone = server.clone();
@@ -223,15 +221,19 @@ command = "echo"
         .reload_from_disk_async()
         .await
         .expect_err("broken upstream must fail reload");
-    assert!(err.to_string().contains("broken"));
-    assert_eq!(server.current_tools().len(), 2);
     assert_eq!(
-        store
-            .search("beta", 5)
-            .expect("search beta still there")
-            .len(),
-        1
+        err.to_string(),
+        "failed to connect to upstream server broken: simulated connection failure"
     );
+    let current: Vec<String> = server.current_tools().into_iter().map(|t| t.name).collect();
+    assert_eq!(current, vec!["ping", "ping"]);
+    let kept: Vec<String> = store
+        .search("beta", 5)
+        .expect("search beta still there")
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(kept, vec!["ping"]);
 
     fs::write(
         paths.config_file(),

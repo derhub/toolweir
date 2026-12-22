@@ -6,7 +6,6 @@ use toolweir::store::{
 };
 
 const SCRIPT: &str = "toolweir.workflow('r1', async () => 1)";
-/// `printf '%s' "$SCRIPT" | shasum -a 256`
 const SCRIPT_SHA: &str = "528cf238e9640d96712247cedd1726e89cd5938a8198dde8291c83a13ef1eb86";
 const LEASE_MS: u64 = 60_000;
 
@@ -28,7 +27,6 @@ fn status(store: &Store) -> RunStatus {
     store.inspect_workflow("r1").unwrap().run.status
 }
 
-/// Returns the journal with timestamps zeroed so it compares as one value.
 fn untimed(mut journal: Vec<JournalEntry>) -> Vec<JournalEntry> {
     for entry in &mut journal {
         entry.updated_at_ms = 0;

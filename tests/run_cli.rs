@@ -79,9 +79,12 @@ fn run_executes_active_and_staged_scripts_and_rejects_invalid_inputs() {
         .expect("run staged without flag");
     assert!(!missing_active.status.success());
     let missing_err = String::from_utf8_lossy(&missing_active.stderr);
-    assert!(
-        missing_err.contains("active script 'draft_sum' not found"),
-        "unexpected stderr: {missing_err}"
+    assert_eq!(
+        missing_err,
+        format!(
+            "Error: active script 'draft_sum' not found in {} (pass --staged to run a draft from staging/)\n",
+            config_dir.join("scripts").display()
+        )
     );
 
     let staged_out = Command::new(bin)
@@ -122,8 +125,8 @@ fn run_executes_active_and_staged_scripts_and_rejects_invalid_inputs() {
         .expect("run bad args");
     assert!(!bad_args.status.success());
     let bad_err = String::from_utf8_lossy(&bad_args.stderr);
-    assert!(
-        bad_err.contains("invalid --args JSON"),
-        "unexpected stderr: {bad_err}"
+    assert_eq!(
+        bad_err,
+        "Error: invalid --args JSON: {not-json\n\nCaused by:\n    key must be a string at line 1 column 2\n"
     );
 }

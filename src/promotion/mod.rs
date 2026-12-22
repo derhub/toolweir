@@ -11,6 +11,7 @@ use thiserror::Error;
 
 pub use approval::{ApprovalGate, NativePromptGate};
 
+use crate::clock;
 use crate::config::trust::load_approved_project;
 use crate::store::assets::{lock_file, script_hash, set_script_hash};
 use crate::store::{
@@ -366,10 +367,7 @@ impl Promoter {
         proposal: &Proposal,
         decision: ApprovalDecision,
     ) -> Result<PathBuf, PromotionError> {
-        let staged_at_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let staged_at_unix = clock::unix_secs();
         let record = StagedProposal {
             proposal: proposal.clone(),
             decision,
@@ -433,8 +431,12 @@ impl Promoter {
         let path = self.paths.staging_dir().join(format!("{name}.json"));
         let staged = self.load_staged(name)?;
         let files = self.commit_active(&staged.proposal)?;
-        let _ = fs::remove_file(&path);
-        Ok(files)
+        match fs::remove_file(&path) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => {
+                Err(AssetError::Io { path, source }.into())
+            }
+            _ => Ok(files),
+        }
     }
 
     pub fn discard_staged(&self, name: &AssetName) -> Result<(), PromotionError> {

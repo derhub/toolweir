@@ -1,25 +1,15 @@
+mod common;
+
+use common::FixedGate;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use tempfile::tempdir;
-use toolweir::promotion::{
-    ApprovalDecision, ApprovalGate, Promoter, PromotionError, PromotionOutcome, Proposal,
-    ProposalKind,
-};
+use toolweir::promotion::{ApprovalDecision, Promoter, PromotionOutcome, Proposal, ProposalKind};
 use toolweir::store::{
     IndexKind, InputParamSpec, Store, ToolIndexEntry, load_active_scripts, load_active_skills,
 };
 use toolweir::types::{AppPaths, AssetName, ServerName};
-
-struct FixedGate(ApprovalDecision);
-
-#[async_trait]
-impl ApprovalGate for FixedGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(self.0.clone())
-    }
-}
 
 fn sample_proposal(name: &str, kind: ProposalKind) -> Proposal {
     Proposal {
@@ -74,7 +64,14 @@ async fn approved_proposal_commits_atomically_and_ranks_above_upstream_tools() {
     match outcome {
         PromotionOutcome::Promoted { name, files } => {
             assert_eq!(name.as_str(), "sync_invoices");
-            assert_eq!(files.len(), 3);
+            assert_eq!(
+                files,
+                vec![
+                    paths.scripts_dir().join("sync_invoices.toml"),
+                    paths.scripts_dir().join("sync_invoices.js"),
+                    paths.skills_dir().join("sync_invoices.md"),
+                ]
+            );
             assert!(files.iter().all(|p| p.exists()));
         }
         other => panic!("expected promoted, got {other:?}"),
@@ -82,14 +79,23 @@ async fn approved_proposal_commits_atomically_and_ranks_above_upstream_tools() {
 
     let scripts = load_active_scripts(&paths).expect("load scripts");
     let skills = load_active_skills(&paths).expect("load skills");
-    assert_eq!(scripts.len(), 1);
-    assert_eq!(skills.len(), 1);
+    let script_names: Vec<&str> = scripts.iter().map(|s| s.manifest.name.as_str()).collect();
+    let skill_names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        (script_names, skill_names),
+        (vec!["sync_invoices"], vec!["sync_invoices"])
+    );
 
     let hits = store.search("unpaid invoices", 10).expect("search");
-    assert_eq!(hits.len(), 3);
-    assert_eq!(hits[0].kind, IndexKind::Script);
-    assert_eq!(hits[1].kind, IndexKind::Skill);
-    assert_eq!(hits[2].kind, IndexKind::Tool);
+    let hit_keys: Vec<(IndexKind, &str)> = hits.iter().map(|h| (h.kind, h.name.as_str())).collect();
+    assert_eq!(
+        hit_keys,
+        vec![
+            (IndexKind::Script, "sync_invoices"),
+            (IndexKind::Skill, "sync_invoices"),
+            (IndexKind::Tool, "list_invoices"),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -139,20 +145,32 @@ async fn declined_proposal_is_quarantined_and_never_auto_loaded() {
     );
 
     let staged = svc.list_staged().expect("list staged");
-    assert_eq!(staged.len(), 1);
+    let staged_names: Vec<&str> = staged.iter().map(|s| s.proposal.name.as_str()).collect();
+    assert_eq!(staged_names, vec!["draft_invoice_macro"]);
     let promoted_files = svc
         .promote_staged(&AssetName::parse("draft_invoice_macro").unwrap())
         .expect("promote staged");
-    assert_eq!(promoted_files.len(), 2);
-    assert!(svc.list_staged().expect("list staged").is_empty());
-    assert_eq!(load_active_scripts(&paths).expect("scripts").len(), 1);
     assert_eq!(
-        store
-            .search("draft_invoice_macro", 10)
-            .expect("search")
-            .len(),
-        1
+        promoted_files,
+        vec![
+            paths.scripts_dir().join("draft_invoice_macro.toml"),
+            paths.scripts_dir().join("draft_invoice_macro.js"),
+        ]
     );
+    assert!(svc.list_staged().expect("list staged").is_empty());
+    let active: Vec<String> = load_active_scripts(&paths)
+        .expect("scripts")
+        .into_iter()
+        .map(|s| s.manifest.name.to_string())
+        .collect();
+    assert_eq!(active, vec!["draft_invoice_macro"]);
+    let indexed: Vec<String> = store
+        .search("draft_invoice_macro", 10)
+        .expect("search")
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(indexed, vec!["draft_invoice_macro"]);
 }
 
 #[test]
@@ -181,5 +199,12 @@ fn call_sequence_telemetry_emits_hint_on_repeat_or_multi_step_chain() {
         )
         .expect("record chain")
         .expect("expected multi-step hint");
-    assert_eq!(chain.steps.len(), 3);
+    assert_eq!(
+        chain.steps,
+        vec![
+            "mcp.stripe.list_invoices",
+            "mcp.notion.query_db",
+            "mcp.slack.post_message",
+        ]
+    );
 }

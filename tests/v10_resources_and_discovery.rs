@@ -1,3 +1,6 @@
+mod common;
+
+use common::FixedGate;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,7 +19,7 @@ use tempfile::tempdir;
 use tokio::net::TcpListener;
 use toolweir::auth::discover_oauth_config;
 use toolweir::config::{CircuitBreakerConfig, SandboxLimits, SecretScrubber};
-use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
+use toolweir::promotion::{ApprovalDecision, Promoter};
 use toolweir::sandbox::{ExecutionPolicies, Sandbox, ServerCallPolicy};
 use toolweir::store::{Store, ToolIndexEntry};
 use toolweir::types::{AppPaths, ServerName};
@@ -82,15 +85,6 @@ impl UpstreamCaller for FullSpecMockUpstream {
     }
 }
 
-struct DeferGate;
-
-#[async_trait]
-impl ApprovalGate for DeferGate {
-    async fn request(&self, _proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        Ok(ApprovalDecision::Deferred)
-    }
-}
-
 #[tokio::test]
 async fn sandbox_exposes_resources_prompts_search_and_server_status() {
     let dir = tempdir().expect("tempdir");
@@ -138,7 +132,7 @@ async fn sandbox_exposes_resources_prompts_search_and_server_status() {
             };
             "#,
             tools,
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("execute");
@@ -234,8 +228,6 @@ async fn oauth_auto_discovery_follows_rfc9728_rfc8414_and_rfc7591() {
     server_task.abort();
 }
 
-/// Counts every request that reaches the upstream; resource reads of
-/// `docs://broken` fail.
 #[derive(Default)]
 struct CountingUpstream {
     calls: AtomicUsize,
@@ -327,7 +319,7 @@ async fn run_guarded(code: &str, policies: ExecutionPolicies) -> (Value, usize) 
             upstream.clone(),
             policies,
             tools,
-            Arc::new(DeferGate),
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
         )
         .await
         .expect("execute");
@@ -385,9 +377,11 @@ async fn resource_calls_fast_fail_while_breaker_open() {
         json!("HTTP upstream transport for docs failed: 503")
     );
     let second = value[1].as_str().expect("second call rejects");
-    assert!(
-        second.starts_with("circuit breaker open for server 'docs'; retry after "),
-        "unexpected error: {second}"
+    let (prefix, rest) = second.split_once("retry after ").expect("retry delay");
+    let (delay, unit) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(0));
+    assert_eq!(
+        (prefix, delay.parse::<u64>().is_ok(), unit),
+        ("circuit breaker open for server 'docs'; ", true, "ms")
     );
     assert_eq!(upstream_calls, 1);
 }

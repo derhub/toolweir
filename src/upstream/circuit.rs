@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::config::CircuitBreakerConfig;
@@ -29,9 +29,7 @@ impl CircuitBreaker {
         if cfg.circuit_breaker_threshold == 0 {
             return Ok(());
         }
-        let Ok(mut states) = self.states.lock() else {
-            return Ok(());
-        };
+        let mut states = self.states();
         let Some(state) = states.get_mut(server) else {
             return Ok(());
         };
@@ -52,23 +50,19 @@ impl CircuitBreaker {
         if cfg.circuit_breaker_threshold == 0 {
             return;
         }
-        if let Ok(mut states) = self.states.lock() {
-            states.insert(
-                server.clone(),
-                CircuitState::Closed {
-                    consecutive_failures: 0,
-                },
-            );
-        }
+        self.states().insert(
+            server.clone(),
+            CircuitState::Closed {
+                consecutive_failures: 0,
+            },
+        );
     }
 
     pub fn record_failure(&self, server: &ServerName, cfg: CircuitBreakerConfig) {
         if cfg.circuit_breaker_threshold == 0 {
             return;
         }
-        let Ok(mut states) = self.states.lock() else {
-            return;
-        };
+        let mut states = self.states();
         let next = match states.get(server).copied() {
             Some(CircuitState::HalfOpen) => CircuitState::Open {
                 opened_at: Instant::now(),
@@ -104,6 +98,12 @@ impl CircuitBreaker {
         };
         states.insert(server.clone(), next);
     }
+
+    /// Every update is a single insert, so the map stays consistent after a panic and the
+    /// breaker keeps enforcing instead of failing open.
+    fn states(&self) -> MutexGuard<'_, BTreeMap<ServerName, CircuitState>> {
+        self.states.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Sliding-window (60s) per-server rate limiter shared across `execute` runs.
@@ -121,9 +121,8 @@ impl RateLimiter {
         if max_per_min == 0 {
             return Ok(());
         }
-        let Ok(mut map) = self.windows.lock() else {
-            return Ok(());
-        };
+        // A poisoned window is still a valid list of call times: keep limiting.
+        let mut map = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let window = Duration::from_secs(60);
         let deque = map.entry(server.clone()).or_default();

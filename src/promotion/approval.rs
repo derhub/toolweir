@@ -72,7 +72,8 @@ pub(crate) fn tool_call_message(
     tool: &str,
     args: &serde_json::Value,
 ) -> String {
-    let args_str = serde_json::to_string_pretty(args).unwrap_or_else(|_| "{}".to_owned());
+    // `{:#}` on a `Value` is its pretty JSON and cannot fail.
+    let args_str = format!("{args:#}");
     // A tool name comes from the upstream server, so it may not add lines of its own.
     format!(
         "Approve Toolweir upstream call mcp.{server}.{}?\nArgs:\n{}",
@@ -177,9 +178,7 @@ impl FullTextFile {
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
+        let nanos = crate::clock::unix_nanos();
         let path = std::env::temp_dir().join(format!(
             "toolweir-approval-{}-{nanos}-{}.txt",
             std::process::id(),
@@ -205,7 +204,9 @@ impl FullTextFile {
 #[cfg(any(target_os = "macos", all(test, unix)))]
 impl Drop for FullTextFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Err(err) = std::fs::remove_file(&self.0) {
+            tracing::warn!(path = %self.0.display(), error = %err, "failed to remove the approval text");
+        }
     }
 }
 
@@ -251,7 +252,10 @@ fn prompt_operator(summary: &str, overflow: Overflow) -> ApprovalDecision {
 /// private file until the operator answers.
 #[cfg(target_os = "macos")]
 fn prompt_macos_overflow_dialog(summary: &str) -> Option<ApprovalDecision> {
-    let full_text = FullTextFile::write(summary).ok()?;
+    // Without the dialog the decision stays deferred, so nothing is approved.
+    let full_text = FullTextFile::write(summary)
+        .inspect_err(|err| tracing::warn!(error = %err, "failed to write the approval text"))
+        .ok()?;
     prompt_macos_dialog(&overflow_dialog_text(summary, full_text.path()))
 }
 
@@ -267,6 +271,7 @@ fn prompt_macos_dialog(summary: &str) -> Option<ApprovalDecision> {
     let output = Command::new("osascript")
         .args(["-e", &script])
         .output()
+        .inspect_err(|err| tracing::warn!(error = %err, "failed to run osascript"))
         .ok()?;
     if !output.status.success() {
         return None;
@@ -289,9 +294,13 @@ fn prompt_tty(summary: &str) -> Option<ApprovalDecision> {
     }
     eprintln!("\n--- Toolweir Promotion Request ---\n{summary}");
     eprint!("Approve? [y/N/d(efer)]: ");
+    // stderr is unbuffered, so a failed flush loses nothing.
     let _ = io::stderr().flush();
     let mut line = String::new();
-    io::stdin().read_line(&mut line).ok()?;
+    io::stdin()
+        .read_line(&mut line)
+        .inspect_err(|err| tracing::warn!(error = %err, "failed to read the approval answer"))
+        .ok()?;
     let decision = match line.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => ApprovalDecision::Approved,
         "n" | "no" => ApprovalDecision::Declined {

@@ -4,8 +4,8 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use toolweir::config::load_resolved_config;
 use toolweir::config::trust::{approve_project, read_project};
-use toolweir::config::{ConfigError, load_resolved_config};
 use toolweir::store::{load_active_scripts, load_active_skills};
 use toolweir::types::{AppPaths, ServerName};
 
@@ -71,7 +71,10 @@ exclude_servers = ["personal_notes"]
 
     let bad_paths = paths.with_profile(Some("missing_profile".to_owned()));
     let err = load_resolved_config(&bad_paths, Some(&BTreeMap::new())).unwrap_err();
-    assert!(matches!(err, ConfigError::UnknownProfile(ref p) if p == "missing_profile"));
+    assert_eq!(
+        err.to_string(),
+        r##"unknown profile "missing_profile" (not defined under [profiles.*] in config.toml)"##
+    );
 }
 
 #[test]
@@ -150,12 +153,15 @@ command = "echo"
     );
 
     let scripts = load_active_scripts(&paths).expect("scripts");
-    assert_eq!(scripts.len(), 1);
-    assert_eq!(scripts[0].manifest.description, "Project greet");
+    let descriptions: Vec<&str> = scripts
+        .iter()
+        .map(|s| s.manifest.description.as_str())
+        .collect();
+    assert_eq!(descriptions, vec!["Project greet"]);
 
     let skills = load_active_skills(&paths).expect("skills");
-    assert_eq!(skills.len(), 1);
-    assert_eq!(skills[0].description, "Repo deploy");
+    let descriptions: Vec<&str> = skills.iter().map(|s| s.description.as_str()).collect();
+    assert_eq!(descriptions, vec!["Repo deploy"]);
 
     let bin = env!("CARGO_BIN_EXE_toolweir");
     let run_out = Command::new(bin)

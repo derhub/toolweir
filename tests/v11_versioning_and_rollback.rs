@@ -81,8 +81,10 @@ fn overwriting_script_snapshots_previous_version_and_supports_diff_and_reversibl
         .expect("diff");
     assert!(diff_out.status.success());
     let diff_text = String::from_utf8_lossy(&diff_out.stdout);
-    assert!(diff_text.contains("-async function run() { return 1; }"));
-    assert!(diff_text.contains("+async function run() { return 2; }"));
+    assert_eq!(
+        diff_text,
+        "--- v0001/invoice_total.toml\n+++ active/invoice_total.toml\n name = \"invoice_total\"\n-description = \"Version 1 description\"\n+description = \"Version 2 description\"\n requires_mcp = []\n \n [inputs]\n--- v0001/invoice_total.js\n+++ active/invoice_total.js\n-async function run() { return 1; }\n+async function run() { return 2; }\n"
+    );
 
     let rb_out = Command::new(bin)
         .args([
@@ -101,16 +103,18 @@ fn overwriting_script_snapshots_previous_version_and_supports_diff_and_reversibl
         String::from_utf8_lossy(&rb_out.stderr)
     );
     let rb_stdout = String::from_utf8_lossy(&rb_out.stdout);
-    assert!(rb_stdout.contains("Rolled back scripts 'invoice_total' to v0001"));
-    assert!(rb_stdout.contains("previous active saved as v0002"));
+    assert_eq!(
+        rb_stdout,
+        "Rolled back scripts 'invoice_total' to v0001 (previous active saved as v0002).\n"
+    );
 
     let restored_js =
         fs::read_to_string(paths.scripts_dir().join("invoice_total.js")).expect("read js");
-    assert!(restored_js.contains("return 1;"));
+    assert_eq!(restored_js, "async function run() { return 1; }\n");
 
     let hits = store.search("Version 1", 5).expect("search after rollback");
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].name, "invoice_total");
+    let hit_names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(hit_names, vec!["invoice_total"]);
 
     let versions_after = list_versions(&paths, AssetKind::Script, &name).unwrap();
     assert_eq!(versions_after, vec!["v0002".to_owned(), "v0001".to_owned()]);
@@ -180,5 +184,8 @@ fn import_overwriting_skill_creates_snapshot_and_allows_rollback() {
     assert!(rb.status.success());
 
     let active_md = fs::read_to_string(config_dir.join("skills/triage.md")).expect("read skill");
-    assert!(active_md.contains("Original triage"));
+    assert_eq!(
+        active_md,
+        "---\nname: triage\ndescription: Original triage\n---\n\nStep 1.\n"
+    );
 }

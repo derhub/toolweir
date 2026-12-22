@@ -123,6 +123,7 @@ pub fn read_project(project_dir: &Path) -> Result<Option<ProjectFiles>, TrustErr
     };
     let mut manifest = String::new();
     for file in project.files() {
+        // Writing to a `String` cannot fail.
         let _ = writeln!(manifest, "{}  {}", file.sha256, file.rel_path);
     }
     project.sha256 = sha256_hex(manifest.as_bytes());

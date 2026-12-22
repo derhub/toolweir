@@ -20,6 +20,7 @@ use crate::promotion::{ApprovalGate, Promoter, Proposal, ProposalKind};
 use crate::store::{InputParamSpec, ScriptAsset, Store};
 use crate::types::{AssetName, ServerName};
 use crate::upstream::{ServerStatus, UpstreamCaller, UpstreamTool};
+use crate::validate::run_entry_body;
 
 /// Bounded in-memory log buffer for `console.log`/`warn`/`error`.
 pub struct LogBuffer {
@@ -90,6 +91,8 @@ fn format_js_arg(val: &JsValue, ctx: &mut Context) -> JsResult<String> {
     if let Some(s) = val.as_string() {
         return Ok(s.to_std_string_escaped());
     }
+    // A value with no JSON form (cyclic, BigInt) is not an error: it falls back to the
+    // JavaScript string conversion below.
     if val.is_object()
         && let Ok(Some(json)) = val.to_json(ctx)
         && let Ok(text) = serde_json::to_string(&json)
@@ -375,7 +378,7 @@ const SCRIPT_WRAPPER: &str = r#"(enter, body, name) => {
 /// constructor, which parses the code as a function body on its own, so it
 /// cannot close the function and run at registration.
 fn compile_script_body(code: &str, ctx: &mut Context) -> JsResult<JsObject> {
-    let body = format!("{code}\nif (typeof run === 'function') {{ return await run(args); }}");
+    let body = run_entry_body(code);
     let ctor = ctx
         .intrinsics()
         .constructors()
@@ -558,8 +561,8 @@ pub fn register_toolweir_bindings(ctx: &mut Context, cfg: ToolweirBindingConfig)
                     let result = promo
                         .submit(proposal, approval_gate.as_ref())
                         .await
-                        .map(|res| serde_json::to_value(&res).unwrap_or(Value::Null))
-                        .map_err(|err| err.to_string());
+                        .map_err(|err| err.to_string())
+                        .and_then(|res| serde_json::to_value(&res).map_err(|err| err.to_string()));
                     let mut ctx_ref = ctx_cell.borrow_mut();
                     settle_js_result(&resolvers, result, &mut ctx_ref)?;
                     Ok(JsValue::undefined())
@@ -587,25 +590,32 @@ pub fn register_toolweir_bindings(ctx: &mut Context, cfg: ToolweirBindingConfig)
             let hits = search_store
                 .search(&query, limit)
                 .map_err(|e| JsNativeError::error().with_message(format!("search failed: {e}")))?;
-            let json = serde_json::to_value(&hits).unwrap_or(Value::Array(Vec::new()));
+            let json = serde_json::to_value(&hits)
+                .map_err(|e| JsNativeError::error().with_message(format!("search failed: {e}")))?;
             JsValue::from_json(&json, ctx)
         })
     };
 
+    let status_scrubber = scrubber.clone();
     // SAFETY: captured Rust Arc holds no Boa GC-traceable values.
     let status_fn = unsafe {
         NativeFunction::from_closure(move |_this, _args, ctx| {
             let (promise, resolvers) = JsPromise::new_pending(ctx);
             let caller = Arc::clone(&upstream);
+            let scrubber = status_scrubber.clone();
             ctx.enqueue_job(
                 NativeAsyncJob::new(async move |ctx_cell| {
                     let map = caller.statuses().await;
+                    // The reason is upstream text the script could transform before returning.
+                    let scrubber = scrubber.with_extra(caller.secrets());
                     let mut servers = serde_json::Map::new();
                     for (name, st) in map {
                         let label = match st {
                             ServerStatus::Connected => "connected".to_owned(),
                             ServerStatus::Lazy => "lazy".to_owned(),
-                            ServerStatus::Degraded(err) => format!("degraded: {err}"),
+                            ServerStatus::Degraded(err) => {
+                                format!("degraded: {}", scrubber.scrub_str(&err))
+                            }
                         };
                         servers.insert(name.to_string(), Value::String(label));
                     }
@@ -672,7 +682,9 @@ pub fn register_toolweir_bindings(ctx: &mut Context, cfg: ToolweirBindingConfig)
             }
             match describe_store.describe_tool(srv, tool_name) {
                 Ok(Some(rec)) => {
-                    let json = serde_json::to_value(&rec).unwrap_or(Value::Null);
+                    let json = serde_json::to_value(&rec).map_err(|e| {
+                        JsNativeError::error().with_message(format!("describe failed: {e}"))
+                    })?;
                     JsValue::from_json(&json, ctx)
                 }
                 Ok(None) => Ok(JsValue::null()),
@@ -738,7 +750,8 @@ fn build_kv_object(
                 .to_json(ctx)?
                 .unwrap_or(Value::Null);
             let scrubbed = scrubber.scrub_json(&val);
-            let serialized_len = serde_json::to_vec(&scrubbed).map(|v| v.len()).unwrap_or(0);
+            // The compact JSON of a `Value` cannot fail.
+            let serialized_len = scrubbed.to_string().len();
             if serialized_len > 65_536 {
                 return Err(JsNativeError::range()
                     .with_message("kv.set value exceeds 65536 bytes")
@@ -785,7 +798,8 @@ fn build_kv_object(
             let keys = list_store
                 .kv_list(prefix.as_deref(), limit)
                 .map_err(|e| JsNativeError::error().with_message(format!("kv.list failed: {e}")))?;
-            let json = serde_json::to_value(&keys).unwrap_or(Value::Array(Vec::new()));
+            let json = serde_json::to_value(&keys)
+                .map_err(|e| JsNativeError::error().with_message(format!("kv.list failed: {e}")))?;
             JsValue::from_json(&json, ctx)
         })
     };
@@ -848,6 +862,17 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn base64_value(b: u8) -> Result<u32, String> {
+    Ok(match b {
+        b'A'..=b'Z' => (b - b'A') as u32,
+        b'a'..=b'z' => (b - b'a' + 26) as u32,
+        b'0'..=b'9' => (b - b'0' + 52) as u32,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return Err(format!("invalid base64 byte: {}", b as char)),
+    })
+}
+
 fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !cleaned.len().is_multiple_of(4) {
@@ -862,14 +887,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
                 pad += 1;
                 continue;
             }
-            vals[idx] = match b {
-                b'A'..=b'Z' => (b - b'A') as u32,
-                b'a'..=b'z' => (b - b'a' + 26) as u32,
-                b'0'..=b'9' => (b - b'0' + 52) as u32,
-                b'+' => 62,
-                b'/' => 63,
-                _ => return Err(format!("invalid base64 byte: {}", b as char)),
-            };
+            vals[idx] = base64_value(b)?;
         }
         let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
         out.push(((n >> 16) & 0xff) as u8);

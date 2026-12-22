@@ -88,6 +88,8 @@ fn stats_cli_reports_call_counts_sequences_and_promotion_candidates() {
         .expect("stats human");
     assert!(human_out.status.success());
     let human = String::from_utf8_lossy(&human_out.stdout);
-    assert!(human.contains("Runs: 3 total (2 succeeded, 1 failed)"));
-    assert!(human.contains("mcp.stripe.list_invoices -> mcp.slack.post_message [candidate]"));
+    assert_eq!(
+        human,
+        "Assets: 0 script(s), 0 skill(s), 0 staged\nRuns: 3 total (2 succeeded, 1 failed)\n\nTop calls:\n     2  mcp.slack.post_message\n     2  mcp.stripe.list_invoices\n     1  mcp.github.get_issue\n\nTop sequences:\n     2x  mcp.stripe.list_invoices -> mcp.slack.post_message [candidate]\n"
+    );
 }

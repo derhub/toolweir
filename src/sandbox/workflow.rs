@@ -18,6 +18,7 @@ use boa_engine::object::ObjectInitializer;
 use boa_engine::{Context, JsArgs, JsNativeError, JsResult, JsValue, NativeFunction, Source};
 use serde_json::{Value, json};
 
+use crate::clock::{self, unix_millis as now_ms};
 use crate::config::SecretScrubber;
 use crate::store::{
     Claim, JournalEntry, RunOutcome, StepKind, StepOutcome, StepStatus, Store, WaitingStep,
@@ -514,20 +515,10 @@ fn to_js(result: Result<Value, String>, ctx: &mut Context) -> JsResult<JsValue> 
 
 fn new_owner() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = clock::unix_nanos();
     format!(
         "{}-{nanos}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }

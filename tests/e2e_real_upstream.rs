@@ -1,8 +1,11 @@
+mod common;
+
+use common::text_from_result;
 use std::fs;
 use std::process::Command as StdCommand;
 
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ContentBlock};
+use rmcp::model::CallToolRequestParams;
 use rmcp::transport::TokioChildProcess;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -69,17 +72,6 @@ for raw in sys.stdin:
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 "#;
-
-fn text_from_result(content: &[ContentBlock]) -> String {
-    content
-        .iter()
-        .filter_map(|c| match c {
-            ContentBlock::Text(t) => Some(t.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 #[tokio::test]
 async fn real_binary_connects_to_real_child_upstream_injects_and_scrubs_secrets() {
