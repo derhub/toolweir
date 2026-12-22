@@ -1,0 +1,188 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use serde_json::json;
+use tw_model::{Class, Decision, SchemaHash, ServerName, Target, ToolName};
+use tw_policy::{Annotations, Classification, Policy, classify};
+
+fn target(tool: &str) -> Target {
+    Target::Tool {
+        server: ServerName::parse("github").unwrap(),
+        tool: ToolName::parse(tool).unwrap(),
+    }
+}
+
+fn schema_x() -> SchemaHash {
+    SchemaHash::of_tool(Some("List issues"), &json!({"type": "object"}))
+}
+
+fn schema_y() -> SchemaHash {
+    SchemaHash::of_tool(
+        Some("List issues, now with labels"),
+        &json!({"type": "object"}),
+    )
+}
+
+fn policy_pinned_to_x(class: &str, decision: &str) -> Policy {
+    Policy::parse(&format!(
+        "[server.github.tool.list_issues]\nclass = \"{class}\"\ndecision = \"{decision}\"\nschema = \"{}\"\n",
+        schema_x()
+    ))
+    .unwrap()
+}
+
+const WRITE_APPROVE: Classification = Classification {
+    class: Class::Write,
+    decision: Decision::Approve,
+};
+
+#[test]
+fn unannotated_tool_is_write() {
+    let policy = Policy::parse("").unwrap();
+    let claims_read_only = Annotations {
+        read_only_hint: Some(true),
+        destructive_hint: None,
+    };
+
+    let got = classify(
+        &policy,
+        &target("list_issues"),
+        &schema_x(),
+        &claims_read_only,
+    );
+
+    assert_eq!(got, WRITE_APPROVE);
+}
+
+#[test]
+fn schema_change_resets_class() {
+    let policy = policy_pinned_to_x("read", "allow");
+
+    let got = classify(
+        &policy,
+        &target("list_issues"),
+        &schema_y(),
+        &Annotations::default(),
+    );
+
+    assert_eq!(got, WRITE_APPROVE);
+}
+
+#[test]
+fn matching_pin_applies_entry() {
+    let policy = policy_pinned_to_x("read", "allow");
+
+    let got = classify(
+        &policy,
+        &target("list_issues"),
+        &schema_x(),
+        &Annotations::default(),
+    );
+
+    assert_eq!(
+        got,
+        Classification {
+            class: Class::Read,
+            decision: Decision::Allow
+        }
+    );
+}
+
+#[test]
+fn destructive_hint_raises_allow_to_approve() {
+    let policy = policy_pinned_to_x("write", "allow");
+    let destructive = Annotations {
+        read_only_hint: None,
+        destructive_hint: Some(true),
+    };
+
+    let got = classify(&policy, &target("list_issues"), &schema_x(), &destructive);
+
+    assert_eq!(got, WRITE_APPROVE);
+}
+
+#[test]
+fn deny_survives_schema_change() {
+    let policy = policy_pinned_to_x("read", "deny");
+
+    let got = classify(
+        &policy,
+        &target("list_issues"),
+        &schema_y(),
+        &Annotations::default(),
+    );
+
+    assert_eq!(
+        got,
+        Classification {
+            class: Class::Write,
+            decision: Decision::Deny
+        }
+    );
+}
+
+#[test]
+fn unpinned_entry_is_unclassified() {
+    let policy =
+        Policy::parse("[server.github.tool.list_issues]\nclass = \"read\"\ndecision = \"allow\"\n")
+            .unwrap();
+
+    let got = classify(
+        &policy,
+        &target("list_issues"),
+        &schema_x(),
+        &Annotations::default(),
+    );
+
+    assert_eq!(got, WRITE_APPROVE);
+}
+
+#[test]
+fn contract_example_parses_with_unused_fields() {
+    let text = format!(
+        r#"
+[server.github.tool.create_issue]
+class        = "write"
+decision     = "approve"
+schema       = "{}"
+secrets      = ["github"]
+upstream_key = {{ arg = "/idempotency_key", window_hours = 24 }}
+compensate   = {{ tool = "close_issue", args = {{ repo = "$args/repo", number = "$result/number" }} }}
+probe        = {{ tool = "search_issues", args = {{ q = "$upstream_key" }}, done_if = "$result/items/0" }}
+dry_run      = {{ result = {{ number = 0 }} }}
+"#,
+        schema_x()
+    );
+
+    let policy = Policy::parse(&text).unwrap();
+    let entry = policy.entry(&target("create_issue")).unwrap();
+
+    assert_eq!(
+        (
+            entry.secrets.clone(),
+            entry
+                .upstream_key
+                .as_ref()
+                .map(|slot| (slot.arg.as_str(), slot.window_hours)),
+            entry.compensate.as_ref().map(|c| c.tool.as_str()),
+            entry.probe.as_ref().map(|p| p.done_if.as_str()),
+            entry.dry_run.is_some(),
+        ),
+        (
+            vec!["github".to_owned()],
+            Some(("/idempotency_key", 24)),
+            Some("close_issue"),
+            Some("$result/items/0"),
+            true,
+        )
+    );
+}
+
+#[test]
+fn unknown_policy_key_is_refused() {
+    let err = Policy::parse("[server.github.tool.list_issues]\nclas = \"read\"\n").unwrap_err();
+
+    assert!(
+        err.to_string().contains("unknown field `clas`"),
+        "got {err}"
+    );
+}

@@ -1,0 +1,58 @@
+//! Class and decision of one call. Default Write; annotations are untrusted and may
+//! only tighten (MCP 2026-07-28 Tools).
+
+use tw_model::{Class, Decision, SchemaHash, Target};
+
+use crate::file::Policy;
+
+/// The upstream's tool annotations, as listed; never a reason to relax.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Annotations {
+    pub read_only_hint: Option<bool>,
+    pub destructive_hint: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Classification {
+    pub class: Class,
+    pub decision: Decision,
+}
+
+/// Unreviewed calls: Write, and approval before every send.
+const UNREVIEWED: Classification = Classification {
+    class: Class::Write,
+    decision: Decision::Approve,
+};
+
+/// An entry applies in full only while its pinned `schema` equals the tool's current
+/// hash. An entry with no pin or a stale pin is unclassified: Write, and its
+/// decision raised to at least `approve`, so a `deny` still holds.
+/// `readOnlyHint` is never read; `destructiveHint: true` raises `allow` to `approve`.
+pub fn classify(
+    policy: &Policy,
+    target: &Target,
+    schema: &SchemaHash,
+    annotations: &Annotations,
+) -> Classification {
+    let reviewed = match policy.entry(target) {
+        None => UNREVIEWED,
+        Some(entry) if entry.schema.as_ref() == Some(schema) => Classification {
+            class: entry.class.unwrap_or(Class::Write),
+            decision: entry.decision.unwrap_or(Decision::Approve),
+        },
+        Some(entry) => Classification {
+            class: Class::Write,
+            decision: entry
+                .decision
+                .unwrap_or(Decision::Approve)
+                .max(Decision::Approve),
+        },
+    };
+    if annotations.destructive_hint == Some(true) {
+        return Classification {
+            decision: reviewed.decision.max(Decision::Approve),
+            ..reviewed
+        };
+    }
+    reviewed
+}

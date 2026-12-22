@@ -1,0 +1,153 @@
+//! Cross-run effect ledger: one payload-free row per class Write effect, keyed by
+//! `effect_key`. The primary key is the duplicate guard; no lock is taken.
+
+use rusqlite::{OptionalExtension, Transaction, params};
+use tw_model::{CallId, ContentKey, EffectKey, LineageId, RunId, WallMs};
+
+use crate::{Store, StoreError, corrupt};
+
+/// Projection of a write's lifecycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EffectState {
+    Intended,
+    Done,
+    /// The tool reported `isError`.
+    Error,
+    /// The transport proved nothing was written; the same key may be reserved again.
+    NotSent,
+    Unknown,
+    NotDone,
+    Compensated,
+    CompStuck,
+}
+
+impl EffectState {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Intended => "intended",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::NotSent => "not_sent",
+            Self::Unknown => "unknown",
+            Self::NotDone => "not_done",
+            Self::Compensated => "compensated",
+            Self::CompStuck => "comp_stuck",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, StoreError> {
+        Ok(match raw {
+            "intended" => Self::Intended,
+            "done" => Self::Done,
+            "error" => Self::Error,
+            "not_sent" => Self::NotSent,
+            "unknown" => Self::Unknown,
+            "not_done" => Self::NotDone,
+            "compensated" => Self::Compensated,
+            "comp_stuck" => Self::CompStuck,
+            other => return Err(corrupt("effect state", other)),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectRow {
+    pub effect: EffectKey,
+    pub content: ContentKey,
+    pub lineage: LineageId,
+    pub run: RunId,
+    pub call: CallId,
+    pub state: EffectState,
+    pub at: WallMs,
+}
+
+pub(crate) enum Reservation {
+    Reserved,
+    DuplicateBlocked,
+}
+
+/// Inserts the ledger row for a write, or takes over a row whose send proved
+/// `NotSent`. Any other existing row blocks the write.
+pub(crate) fn reserve(tx: &Transaction<'_>, row: &EffectRow) -> Result<Reservation, StoreError> {
+    let changed = tx.execute(
+        "INSERT INTO effects (effect_key, content_key, lineage, run, call, state, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'intended', ?6)
+         ON CONFLICT (effect_key) DO UPDATE SET
+             content_key = excluded.content_key, run = excluded.run, call = excluded.call,
+             state = 'intended', at = excluded.at
+         WHERE effects.state = 'not_sent'",
+        params![
+            row.effect.as_bytes(),
+            row.content.as_bytes(),
+            row.lineage.as_str(),
+            row.run.as_str(),
+            row.call.as_str(),
+            row.at.get(),
+        ],
+    )?;
+    Ok(if changed == 1 {
+        Reservation::Reserved
+    } else {
+        Reservation::DuplicateBlocked
+    })
+}
+
+/// Moves the ledger row of `(run, call)` from `from` to `to`; false when no row in
+/// state `from` exists.
+pub(crate) fn set_state(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    call: &CallId,
+    from: EffectState,
+    to: EffectState,
+    at: WallMs,
+) -> Result<bool, StoreError> {
+    let changed = tx.execute(
+        "UPDATE effects SET state = ?1, at = ?2 WHERE run = ?3 AND call = ?4 AND state = ?5",
+        params![
+            to.as_str(),
+            at.get(),
+            run.as_str(),
+            call.as_str(),
+            from.as_str()
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+impl Store {
+    pub fn effect(&self, effect: &EffectKey) -> Result<Option<EffectRow>, StoreError> {
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT content_key, lineage, run, call, state, at FROM effects WHERE effect_key = ?1",
+                params![effect.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((content, lineage, run, call, state, at)) = raw else {
+            return Ok(None);
+        };
+        let content: [u8; 32] = content
+            .try_into()
+            .map_err(|bytes: Vec<u8>| corrupt("content key", format!("{bytes:?}")))?;
+        Ok(Some(EffectRow {
+            effect: *effect,
+            content: ContentKey::from_bytes(content),
+            lineage: LineageId::parse(&lineage).map_err(|_| corrupt("lineage id", lineage))?,
+            run: RunId::parse(&run).map_err(|_| corrupt("run id", run))?,
+            call: CallId::parse(&call).map_err(|_| corrupt("call id", call))?,
+            state: EffectState::parse(&state)?,
+            at: WallMs::new(at),
+        }))
+    }
+}

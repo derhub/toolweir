@@ -1,0 +1,19 @@
+[package]
+name = "tw-store"
+version = "0.1.0"
+edition = "2024"
+description = "Append-only event log, effect ledger, and run leases for the toolweir core"
+license = "MIT"
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tw-model = { path = "../tw-model" }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

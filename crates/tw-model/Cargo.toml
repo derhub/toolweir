@@ -1,0 +1,17 @@
+[package]
+name = "tw-model"
+version = "0.1.0"
+edition = "2024"
+description = "Event model and keys for the toolweir event-sourced core; no I/O"
+license = "MIT"
+publish = false
+
+[dependencies]
+hmac = "0.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+thiserror = "2.0"
+
+[lints]
+workspace = true

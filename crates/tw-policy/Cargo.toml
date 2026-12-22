@@ -1,0 +1,19 @@
+[package]
+name = "tw-policy"
+version = "0.1.0"
+edition = "2024"
+description = "policy.toml parsing and call classification for the toolweir core"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "1.2"
+tw-model = { path = "../tw-model" }
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[lints]
+workspace = true
