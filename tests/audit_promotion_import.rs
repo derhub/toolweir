@@ -8,8 +8,8 @@ use toolweir::config::UpstreamTransport;
 use toolweir::migrate::parse_mcp_client_config;
 use toolweir::promotion::{Promoter, Proposal, ProposalKind};
 use toolweir::store::{
-    SkillAsset, Store, load_active_scripts, load_active_skills, parse_skill_markdown,
-    render_skill_markdown, verify_script_hash,
+    InputParamSpec, SkillAsset, Store, load_active_scripts, load_active_skills,
+    parse_skill_markdown, render_skill_markdown, verify_script_hash,
 };
 use toolweir::types::{AppPaths, AssetName, ServerName};
 
@@ -375,5 +375,204 @@ fn list_and_review_escape_control_characters_in_descriptions() {
             "Scripts (1):\n  scripts.greet({}) - Greets \\u{1b}[2J\nSkills (1):\n  deploy - Deploy\\u{202e}txt.exe\nStaging (1):\n  draft [skill] - line one\\nline two\\u{7}\n".to_owned(),
             "draft [skill] - line one\\nline two\\u{7}\n".to_owned(),
         )
+    );
+}
+
+#[test]
+fn approval_message_escapes_invisible_and_format_characters() {
+    let hidden = [
+        '\u{ad}',
+        '\u{34f}',
+        '\u{600}',
+        '\u{605}',
+        '\u{61c}',
+        '\u{6dd}',
+        '\u{70f}',
+        '\u{890}',
+        '\u{8e2}',
+        '\u{115f}',
+        '\u{1160}',
+        '\u{17b4}',
+        '\u{17b5}',
+        '\u{180b}',
+        '\u{180f}',
+        '\u{200b}',
+        '\u{200f}',
+        '\u{2028}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{206f}',
+        '\u{3164}',
+        '\u{fe00}',
+        '\u{fe0f}',
+        '\u{feff}',
+        '\u{ffa0}',
+        '\u{fff0}',
+        '\u{fffb}',
+        '\u{110bd}',
+        '\u{110cd}',
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{1bca0}',
+        '\u{1bca3}',
+        '\u{1d173}',
+        '\u{1d17a}',
+        '\u{e0000}',
+        '\u{e0fff}',
+    ];
+    let p = proposal(
+        "hidden",
+        "d",
+        ProposalKind::Script {
+            code: hidden.iter().collect(),
+        },
+    );
+
+    assert_eq!(
+        p.approval_message(),
+        "Approve promoting script 'hidden'?\nDescription: d\nRequires MCP: none\n\nCode:\n\
+         \\u{ad}\\u{34f}\\u{600}\\u{605}\\u{61c}\\u{6dd}\\u{70f}\\u{890}\\u{8e2}\\u{115f}\\u{1160}\
+         \\u{17b4}\\u{17b5}\\u{180b}\\u{180f}\\u{200b}\\u{200f}\\u{2028}\\u{202e}\\u{2060}\\u{206f}\
+         \\u{3164}\\u{fe00}\\u{fe0f}\\u{feff}\\u{ffa0}\\u{fff0}\\u{fffb}\\u{110bd}\\u{110cd}\
+         \\u{13430}\\u{1343f}\\u{1bca0}\\u{1bca3}\\u{1d173}\\u{1d17a}\\u{e0000}\\u{e0fff}"
+    );
+}
+
+fn input(param_type: &str, required: bool, description: &str) -> InputParamSpec {
+    InputParamSpec {
+        param_type: param_type.to_owned(),
+        required,
+        description: description.to_owned(),
+    }
+}
+
+#[test]
+fn approval_message_lists_inputs_with_every_field_escaped() {
+    let mut p = proposal(
+        "pay",
+        "d",
+        ProposalKind::Script {
+            code: "a();".to_owned(),
+        },
+    );
+    p.inputs = BTreeMap::from([
+        (
+            "amount".to_owned(),
+            input("number", true, "cents\nCode:\u{200b}"),
+        ),
+        ("note\u{202e}".to_owned(), input("string\r", false, "")),
+    ]);
+
+    assert_eq!(
+        p.approval_message(),
+        "Approve promoting script 'pay'?\n\
+         Description: d\n\
+         Requires MCP: none\n\
+         Inputs:\n  amount (number, required): cents\\nCode:\\u{200b}\n  \
+         note\\u{202e} (string\\r, optional): \n\n\
+         Code:\na();"
+    );
+}
+
+#[test]
+fn validate_rejects_inputs_that_are_not_identifiers_or_known_types() {
+    let check = |name: &str, param_type: &str| {
+        let mut p = proposal(
+            "pay",
+            "d",
+            ProposalKind::Script {
+                code: "a();".to_owned(),
+            },
+        );
+        p.inputs = BTreeMap::from([(name.to_owned(), input(param_type, true, ""))]);
+        Promoter::validate(&p).err().map(|e| e.to_string())
+    };
+    let bad_name = |shown: &str| {
+        Some(format!(
+            "invalid proposal: input name {shown} must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$"
+        ))
+    };
+
+    assert_eq!(
+        [
+            check("customerId_2", "Integer"),
+            check("_x", "any"),
+            check("", "string"),
+            check("1a", "string"),
+            check("a b", "string"),
+            check("a\u{200b}", "string"),
+            check(&"a".repeat(65), "string"),
+            check("a", "text"),
+        ],
+        [
+            None,
+            None,
+            bad_name("\"\""),
+            bad_name("\"1a\""),
+            bad_name("\"a b\""),
+            bad_name("\"a\\u{200b}\""),
+            bad_name(&format!("\"{}\"", "a".repeat(65))),
+            Some(
+                "invalid proposal: input \"a\" has unknown type \"text\"; expected one of \
+                 string, number, integer, int, boolean, bool, array, object, any"
+                    .to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn review_of_one_proposal_escapes_format_characters() {
+    use toolweir::promotion::{ApprovalDecision, StagedProposal};
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().unwrap();
+    let staged = StagedProposal {
+        proposal: proposal(
+            "draft",
+            "a\u{200b}b",
+            ProposalKind::Skill {
+                instructions: "c\u{e0041}".to_owned(),
+            },
+        ),
+        decision: ApprovalDecision::Deferred,
+        staged_at_unix: 0,
+    };
+    fs::write(
+        paths.staging_dir().join("draft.json"),
+        serde_json::to_vec(&staged).unwrap(),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_toolweir"))
+        .arg("--config-dir")
+        .arg(&paths.config_dir)
+        .arg("--data-dir")
+        .arg(&paths.data_dir)
+        .args(["review", "draft"])
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .env_remove("TOOLWEIR_PROFILE")
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        r#"{
+  "proposal": {
+    "name": "draft",
+    "description": "a\u{200b}b",
+    "inputs": {},
+    "requires_mcp": [],
+    "kind": "skill",
+    "instructions": "c\u{e0041}"
+  },
+  "decision": {
+    "decision": "deferred"
+  },
+  "staged_at_unix": 0
+}
+"#
     );
 }

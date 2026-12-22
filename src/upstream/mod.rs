@@ -2,7 +2,7 @@ pub mod circuit;
 pub mod signature;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use rmcp::ServiceExt;
@@ -23,7 +23,11 @@ use crate::types::{AppPaths, ServerName};
 pub use circuit::{CircuitBreaker, RateLimiter};
 pub use signature::format_compact_signature;
 
-/// Filters discovered upstream tools against each server's `allow_tools`/`deny_tools` rules.
+/// Keys of `mcp.<server>` that hold the resource and prompt helpers, so no tool can bind them.
+pub const RESERVED_TOOL_NAMES: [&str; 2] = ["$resources", "$prompts"];
+
+/// Filters discovered upstream tools against each server's `allow_tools`/`deny_tools` rules
+/// and drops tools named like the `$resources`/`$prompts` helpers, which could not be called.
 pub fn filter_tools(
     servers: &BTreeMap<ServerName, UpstreamServerConfig>,
     tools: Vec<UpstreamTool>,
@@ -31,6 +35,14 @@ pub fn filter_tools(
     tools
         .into_iter()
         .filter(|tool| {
+            if RESERVED_TOOL_NAMES.contains(&tool.name.as_str()) {
+                tracing::warn!(
+                    server = %tool.server,
+                    tool = %tool.name,
+                    "upstream tool name is reserved for the mcp.<server> helpers; skipping it"
+                );
+                return false;
+            }
             servers
                 .get(&tool.server)
                 .is_none_or(|cfg| cfg.tool_filter.is_allowed(&tool.name))
@@ -46,6 +58,13 @@ pub enum UpstreamError {
     Connect { server: ServerName, reason: String },
     #[error("upstream call mcp.{server}.{tool} failed: {reason}")]
     CallFailed {
+        server: ServerName,
+        tool: String,
+        reason: String,
+    },
+    /// The server answered the call with a tool-level error (`isError`).
+    #[error("upstream call mcp.{server}.{tool} failed: {reason}")]
+    ToolError {
         server: ServerName,
         tool: String,
         reason: String,
@@ -100,7 +119,16 @@ impl UpstreamTool {
 /// against both real `rmcp` child processes and deterministic in-process test doubles.
 #[async_trait]
 pub trait UpstreamCaller: Send + Sync {
+    /// Lists the tools of servers that are already connected.
     async fn list_tools(&self) -> Result<Vec<UpstreamTool>, UpstreamError>;
+    /// Lists the tools of `server`, connecting it first when it is not connected.
+    async fn list_server_tools(
+        &self,
+        server: &ServerName,
+    ) -> Result<Vec<UpstreamTool>, UpstreamError> {
+        let tools = self.list_tools().await?;
+        Ok(tools.into_iter().filter(|t| &t.server == server).collect())
+    }
     async fn call_tool(
         &self,
         server: &ServerName,
@@ -142,6 +170,11 @@ pub trait UpstreamCaller: Send + Sync {
     }
     async fn statuses(&self) -> BTreeMap<ServerName, ServerStatus> {
         BTreeMap::new()
+    }
+    /// Credentials the caller obtained while connecting (such as refreshed OAuth
+    /// tokens), which output scrubbing must redact.
+    fn secrets(&self) -> Vec<String> {
+        Vec::new()
     }
     async fn shutdown(&self) {}
 }
@@ -222,6 +255,7 @@ pub struct RmcpUpstreamPool {
     entries: BTreeMap<ServerName, Arc<ServerEntry>>,
     proxy_url: Option<String>,
     paths: Option<AppPaths>,
+    secrets: Mutex<Vec<String>>,
 }
 
 impl RmcpUpstreamPool {
@@ -230,6 +264,7 @@ impl RmcpUpstreamPool {
             entries: BTreeMap::new(),
             proxy_url: None,
             paths: None,
+            secrets: Mutex::default(),
         }
     }
 
@@ -255,6 +290,7 @@ impl RmcpUpstreamPool {
             entries,
             proxy_url: proxy_url.map(ToOwned::to_owned),
             paths: None,
+            secrets: Mutex::default(),
         }
     }
 
@@ -263,8 +299,9 @@ impl RmcpUpstreamPool {
         proxy_url: Option<&str>,
     ) -> Result<Self, UpstreamError> {
         let mut entries = BTreeMap::new();
+        let secrets = Mutex::default();
         for (name, cfg) in servers {
-            let service = connect_one(name, cfg, proxy_url, None).await?;
+            let service = connect_one(name, cfg, proxy_url, None, &secrets).await?;
             entries.insert(
                 name.clone(),
                 Arc::new(ServerEntry {
@@ -277,6 +314,7 @@ impl RmcpUpstreamPool {
             entries,
             proxy_url: proxy_url.map(ToOwned::to_owned),
             paths: None,
+            secrets,
         })
     }
 
@@ -296,11 +334,12 @@ impl RmcpUpstreamPool {
         paths: Option<AppPaths>,
     ) -> Result<Self, UpstreamError> {
         let mut entries = BTreeMap::new();
+        let secrets = Mutex::default();
         for (name, cfg) in servers {
             let slot = if cfg.lazy {
                 ServerSlot::Lazy
             } else {
-                match connect_one(name, cfg, proxy_url, paths.as_ref()).await {
+                match connect_one(name, cfg, proxy_url, paths.as_ref(), &secrets).await {
                     Ok(service) => ServerSlot::Connected(Arc::new(service)),
                     Err(err) if cfg.required => return Err(err),
                     Err(err) => {
@@ -327,6 +366,7 @@ impl RmcpUpstreamPool {
             entries,
             proxy_url: proxy_url.map(ToOwned::to_owned),
             paths,
+            secrets,
         })
     }
 
@@ -343,13 +383,18 @@ impl RmcpUpstreamPool {
         out
     }
 
+    /// Returns the live client of `server`, connecting it when it is lazy, degraded, or its
+    /// transport has closed. The slot lock makes concurrent callers share one connect.
     async fn ensure_connected(
         &self,
         server: &ServerName,
         entry: &ServerEntry,
     ) -> Result<Arc<RunningService<RoleClient, ()>>, UpstreamError> {
         let mut guard = entry.slot.lock().await;
-        if let ServerSlot::Connected(client) = &*guard {
+        if let ServerSlot::Connected(client) = &*guard
+            && !client.is_closed()
+            && !client.is_transport_closed()
+        {
             return Ok(Arc::clone(client));
         }
         match connect_one(
@@ -357,6 +402,7 @@ impl RmcpUpstreamPool {
             &entry.cfg,
             self.proxy_url.as_deref(),
             self.paths.as_ref(),
+            &self.secrets,
         )
         .await
         {
@@ -374,49 +420,70 @@ impl RmcpUpstreamPool {
         }
     }
 
-    async fn reconnect(
+    /// Marks `client` broken so the next call reconnects. A slot that already holds a
+    /// newer client is left alone.
+    async fn invalidate(
         &self,
-        server: &ServerName,
         entry: &ServerEntry,
-    ) -> Result<Arc<RunningService<RoleClient, ()>>, UpstreamError> {
+        client: &Arc<RunningService<RoleClient, ()>>,
+        reason: &str,
+    ) {
         let mut guard = entry.slot.lock().await;
-        match connect_one(
-            server,
-            &entry.cfg,
-            self.proxy_url.as_deref(),
-            self.paths.as_ref(),
-        )
-        .await
+        if let ServerSlot::Connected(current) = &*guard
+            && Arc::ptr_eq(current, client)
         {
-            Ok(svc) => {
-                let arc = Arc::new(svc);
-                *guard = ServerSlot::Connected(Arc::clone(&arc));
-                Ok(arc)
-            }
-            Err(err) => {
-                *guard = ServerSlot::Degraded {
-                    last_error: err.to_string(),
-                };
-                Err(err)
-            }
+            *guard = ServerSlot::Degraded {
+                last_error: reason.to_owned(),
+            };
         }
     }
 }
 
+/// Connects one server. An OAuth access token loaded or refreshed for it is added to `secrets`.
 async fn connect_one(
     name: &ServerName,
     cfg: &UpstreamServerConfig,
     proxy_url: Option<&str>,
     paths: Option<&AppPaths>,
+    secrets: &Mutex<Vec<String>>,
 ) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
     match &cfg.transport {
         UpstreamTransport::Stdio { command, args, env } => {
             connect_stdio(name, command, args, env).await
         }
         UpstreamTransport::Http { url, headers } => {
-            connect_http(name, url, headers, cfg.oauth.as_ref(), proxy_url, paths).await
+            let access_token = load_oauth_token(name, headers, cfg.oauth.as_ref(), paths).await?;
+            if let Some(token) = &access_token {
+                let mut known = secrets.lock().unwrap_or_else(PoisonError::into_inner);
+                if !known.contains(token) {
+                    known.push(token.clone());
+                }
+            }
+            connect_http(name, url, headers, access_token, proxy_url).await
         }
     }
+}
+
+/// Loads the stored OAuth access token of an HTTP server, refreshing it when expired.
+/// Servers with an explicit `Authorization` header or no data dir use none.
+async fn load_oauth_token(
+    name: &ServerName,
+    headers: &BTreeMap<String, String>,
+    oauth: Option<&OAuthConfig>,
+    paths: Option<&AppPaths>,
+) -> Result<Option<String>, UpstreamError> {
+    let has_explicit_auth = headers
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("authorization"));
+    let Some(app_paths) = paths.filter(|_| !has_explicit_auth) else {
+        return Ok(None);
+    };
+    load_valid_access_token(app_paths, name, oauth)
+        .await
+        .map_err(|err| UpstreamError::HttpFailed {
+            server: name.clone(),
+            reason: format!("OAuth token load/refresh failed: {err}"),
+        })
 }
 
 async fn connect_stdio(
@@ -450,23 +517,20 @@ async fn connect_http(
     name: &ServerName,
     url: &str,
     headers: &BTreeMap<String, String>,
-    oauth: Option<&OAuthConfig>,
+    access_token: Option<String>,
     proxy_url: Option<&str>,
-    paths: Option<&AppPaths>,
 ) -> Result<RunningService<RoleClient, ()>, UpstreamError> {
     use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 
     let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
     let mut extra_headers = reqwest::header::HeaderMap::new();
-    let mut has_explicit_auth = false;
 
     for (raw_name, raw_val) in headers {
-        if raw_name.eq_ignore_ascii_case("authorization") {
-            has_explicit_auth = true;
-            if let Some(bearer_token) = raw_val.strip_prefix("Bearer ") {
-                config = config.auth_header(bearer_token.to_owned());
-                continue;
-            }
+        if raw_name.eq_ignore_ascii_case("authorization")
+            && let Some(bearer_token) = raw_val.strip_prefix("Bearer ")
+        {
+            config = config.auth_header(bearer_token.to_owned());
+            continue;
         }
         let header_name =
             reqwest::header::HeaderName::from_bytes(raw_name.as_bytes()).map_err(|err| {
@@ -484,19 +548,8 @@ async fn connect_http(
         extra_headers.insert(header_name, header_val);
     }
 
-    if !has_explicit_auth && let Some(app_paths) = paths {
-        match load_valid_access_token(app_paths, name, oauth).await {
-            Ok(Some(access_token)) => {
-                config = config.auth_header(access_token);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                return Err(UpstreamError::HttpFailed {
-                    server: name.clone(),
-                    reason: format!("OAuth token load/refresh failed: {err}"),
-                });
-            }
-        }
+    if let Some(token) = access_token {
+        config = config.auth_header(token);
     }
 
     let transport = build_http_transport(name, config, extra_headers, proxy_url)?;
@@ -585,8 +638,26 @@ async fn invoke_client_tool(
     ClientCallOutcome::Ok(Value::String(text))
 }
 
+/// Lists the tools of one connected client.
+async fn list_client_tools(
+    server: &ServerName,
+    client: &RunningService<RoleClient, ()>,
+) -> Result<Vec<UpstreamTool>, rmcp::ServiceError> {
+    let tools = client.list_all_tools().await?;
+    Ok(tools
+        .into_iter()
+        .map(|tool| UpstreamTool {
+            server: server.clone(),
+            input_schema: serde_json::to_value(tool.input_schema.as_ref()).unwrap_or(Value::Null),
+            name: tool.name.into_owned(),
+            description: tool.description.map(|d| d.into_owned()).unwrap_or_default(),
+        })
+        .collect())
+}
+
 #[async_trait]
 impl UpstreamCaller for RmcpUpstreamPool {
+    /// Lazy and degraded servers are skipped; a server whose listing fails is marked degraded.
     async fn list_tools(&self) -> Result<Vec<UpstreamTool>, UpstreamError> {
         let mut all_tools = Vec::new();
         for (server, entry) in &self.entries {
@@ -598,35 +669,37 @@ impl UpstreamCaller for RmcpUpstreamPool {
                 }
             };
 
-            match client.list_all_tools().await {
-                Ok(tools) => {
-                    for tool in tools {
-                        let schema =
-                            serde_json::to_value(tool.input_schema.as_ref()).unwrap_or(Value::Null);
-                        all_tools.push(UpstreamTool {
-                            server: server.clone(),
-                            name: tool.name.into_owned(),
-                            description: tool
-                                .description
-                                .map(|d| d.into_owned())
-                                .unwrap_or_default(),
-                            input_schema: schema,
-                        });
-                    }
-                }
+            match list_client_tools(server, &client).await {
+                Ok(tools) => all_tools.extend(tools),
                 Err(err) => {
                     tracing::warn!(
                         server = %server,
                         error = %err,
                         "upstream tools/list failed; marking degraded"
                     );
-                    *entry.slot.lock().await = ServerSlot::Degraded {
-                        last_error: err.to_string(),
-                    };
+                    self.invalidate(entry, &client, &err.to_string()).await;
                 }
             }
         }
         Ok(all_tools)
+    }
+
+    async fn list_server_tools(
+        &self,
+        server: &ServerName,
+    ) -> Result<Vec<UpstreamTool>, UpstreamError> {
+        let entry = self
+            .entries
+            .get(server)
+            .ok_or_else(|| UpstreamError::UnknownServer(server.clone()))?;
+        let client = self.ensure_connected(server, entry).await?;
+        list_client_tools(server, &client)
+            .await
+            .map_err(|err| UpstreamError::CallFailed {
+                server: server.clone(),
+                tool: "tools/list".to_owned(),
+                reason: err.to_string(),
+            })
     }
 
     async fn call_tool(
@@ -643,28 +716,26 @@ impl UpstreamCaller for RmcpUpstreamPool {
         let client = self.ensure_connected(server, entry).await?;
         match invoke_client_tool(&client, tool, &args).await {
             ClientCallOutcome::Ok(val) => Ok(val),
-            ClientCallOutcome::ToolError(reason) => Err(UpstreamError::CallFailed {
+            ClientCallOutcome::ToolError(reason) => Err(UpstreamError::ToolError {
                 server: server.clone(),
                 tool: tool.to_owned(),
                 reason,
             }),
-            ClientCallOutcome::TransportError(first_err) => {
+            // The request may have reached the server, so it is not resent here; only the
+            // caller's retry policy may repeat it. The next call reconnects.
+            ClientCallOutcome::TransportError(reason) => {
                 tracing::warn!(
                     server = %server,
                     tool = tool,
-                    error = %first_err,
-                    "upstream transport call failed; attempting transparent reconnect"
+                    error = %reason,
+                    "upstream transport call failed; reconnecting on the next call"
                 );
-                let fresh_client = self.reconnect(server, entry).await?;
-                match invoke_client_tool(&fresh_client, tool, &args).await {
-                    ClientCallOutcome::Ok(val) => Ok(val),
-                    ClientCallOutcome::ToolError(reason)
-                    | ClientCallOutcome::TransportError(reason) => Err(UpstreamError::CallFailed {
-                        server: server.clone(),
-                        tool: tool.to_owned(),
-                        reason,
-                    }),
-                }
+                self.invalidate(entry, &client, &reason).await;
+                Err(UpstreamError::CallFailed {
+                    server: server.clone(),
+                    tool: tool.to_owned(),
+                    reason,
+                })
             }
         }
     }
@@ -767,6 +838,13 @@ impl UpstreamCaller for RmcpUpstreamPool {
 
     async fn statuses(&self) -> BTreeMap<ServerName, ServerStatus> {
         self.server_statuses().await
+    }
+
+    fn secrets(&self) -> Vec<String> {
+        self.secrets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     async fn shutdown(&self) {

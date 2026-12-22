@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,18 +22,18 @@ use crate::migrate::{apply_migration, parse_mcp_client_config};
 use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
 use crate::sandbox::workflow::refuse_secret_name;
 use crate::sandbox::{ExecutionPolicies, Sandbox};
-use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
+use crate::server::{ToolweirServer, load_tool_catalog};
 use crate::store::{
     AssetKind, RunStatus, StepOutcome, Store, atomic_write, detect_versioned_kind, diff_asset,
-    escape_control, list_versions, load_active_scripts, load_active_skills, parse_skill_markdown,
-    record_script_hash, rollback_asset, snapshot_script, snapshot_skill,
+    escape_control, escape_keeping_layout, list_versions, load_active_scripts, load_active_skills,
+    parse_skill_markdown, record_script_hash, rollback_asset, snapshot_script, snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, ServerName};
 use crate::upstream::{
     CircuitBreaker, RateLimiter, ResilientUpstreamConnector, RmcpUpstreamConnector,
-    RmcpUpstreamPool, UpstreamCaller, filter_tools,
+    RmcpUpstreamPool, UpstreamCaller,
 };
 use crate::validate::validate_workspace;
 
@@ -414,6 +415,12 @@ async fn cmd_serve(
         .flatten();
     let has_required_server = cfg.servers.values().any(|s| s.required);
     let has_eager_server = cfg.servers.values().any(|s| !s.lazy);
+    let lazy_servers: Vec<ServerName> = cfg
+        .servers
+        .iter()
+        .filter(|(_, s)| s.lazy)
+        .map(|(name, _)| name.clone())
+        .collect();
 
     let server = ToolweirServer::initialize_deferred(
         paths.clone(),
@@ -426,10 +433,18 @@ async fn cmd_serve(
         None,
     )?;
 
-    let warm_cache = !server.current_tools().is_empty();
-    if has_required_server || (has_eager_server && !warm_cache) {
+    let cached_servers: BTreeSet<ServerName> = server
+        .current_tools()
+        .into_iter()
+        .map(|t| t.server)
+        .collect();
+    let warm_cache = !cached_servers.is_empty();
+    // A lazy server with no cached tools has to be listed once before it can be called.
+    let needs_refresh =
+        has_eager_server || lazy_servers.iter().any(|s| !cached_servers.contains(s));
+    if has_required_server || (needs_refresh && !warm_cache) {
         server.refresh_upstreams_once().await?;
-    } else if has_eager_server {
+    } else if needs_refresh {
         let bg_server = server.clone();
         tokio::spawn(async move {
             if let Err(err) = bg_server.refresh_upstreams_once().await {
@@ -497,7 +512,10 @@ fn cmd_review(
         let Some(item) = staged.into_iter().find(|s| s.proposal.name == asset_name) else {
             bail!("staged proposal '{asset_name}' not found");
         };
-        println!("{}", serde_json::to_string_pretty(&item)?);
+        println!(
+            "{}",
+            escape_keeping_layout(&serde_json::to_string_pretty(&item)?)
+        );
         return Ok(());
     }
 
@@ -742,7 +760,7 @@ async fn execute_code(
         )
         .await?,
     );
-    let tools = filter_tools(&cfg.servers, upstream.list_tools().await?);
+    let tools = load_tool_catalog(&store, &cfg.servers, upstream.as_ref()).await?;
 
     let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
 
@@ -920,7 +938,7 @@ fn cmd_stats(paths: &AppPaths, json_mode: bool, limit: usize) -> anyhow::Result<
             "staged_proposals": staged_count,
             "telemetry": telemetry,
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!("{}", terminal_safe_json(&report)?);
         return Ok(());
     }
 
@@ -946,7 +964,7 @@ fn cmd_stats(paths: &AppPaths, json_mode: bool, limit: usize) -> anyhow::Result<
         println!("  (none)");
     } else {
         for item in &telemetry.top_calls {
-            println!("  {:>4}  {}", item.count, item.call);
+            println!("  {:>4}  {}", item.count, escape_control(&item.call));
         }
     }
 
@@ -960,7 +978,12 @@ fn cmd_stats(paths: &AppPaths, json_mode: bool, limit: usize) -> anyhow::Result<
             } else {
                 ""
             };
-            println!("  {:>4}x  {}{}", seq.run_count, seq.steps.join(" -> "), tag);
+            println!(
+                "  {:>4}x  {}{}",
+                seq.run_count,
+                escape_control(&seq.steps.join(" -> ")),
+                tag
+            );
         }
     }
     Ok(())
@@ -1018,7 +1041,7 @@ fn cmd_search(paths: &AppPaths, query: &str, limit: usize, json_mode: bool) -> a
 
     let hits = store.search(query, limit)?;
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
+        println!("{}", terminal_safe_json(&hits)?);
         return Ok(());
     }
     if hits.is_empty() {
@@ -1029,18 +1052,18 @@ fn cmd_search(paths: &AppPaths, query: &str, limit: usize, json_mode: bool) -> a
         let origin = hit
             .server
             .as_deref()
-            .map(|s| format!(" ({s})"))
+            .map(|s| format!(" ({})", escape_control(s)))
             .unwrap_or_default();
         println!(
             "[{}] {}{} - {}",
             hit.kind.as_str(),
-            hit.name,
+            escape_control(&hit.name),
             origin,
-            hit.summary
+            escape_control(&hit.summary)
         );
         let first_line = hit.body.lines().next().unwrap_or_default();
         if !first_line.is_empty() {
-            println!("  {first_line}");
+            println!("  {}", escape_control(first_line));
         }
     }
     Ok(())
@@ -1075,7 +1098,7 @@ fn cmd_history(
     }
 
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(&records)?);
+        println!("{}", terminal_safe_json(&records)?);
         return Ok(());
     }
     if records.is_empty() {
@@ -1099,11 +1122,11 @@ fn cmd_history(
         let calls = if rec.calls.is_empty() {
             "(no upstream calls)".to_owned()
         } else {
-            rec.calls.join(" -> ")
+            escape_control(&rec.calls.join(" -> "))
         };
         println!("#{} [{}] {}ms  {}", rec.id, status, rec.duration_ms, calls);
         if let Some(err) = &rec.error_summary {
-            println!("  error: {err}");
+            println!("  error: {}", escape_control(err));
         }
     }
     Ok(())

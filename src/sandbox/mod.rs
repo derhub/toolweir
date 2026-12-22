@@ -134,6 +134,7 @@ impl Sandbox {
         let available_servers: BTreeSet<ServerName> =
             tools.iter().map(|t| t.server.clone()).collect();
         let max_result_bytes = limits.max_result_bytes;
+        let scrubber = scrubber.with_extra(upstream.secrets());
 
         let run_input = IsolatedRunInput {
             code: code.to_owned(),
@@ -141,7 +142,7 @@ impl Sandbox {
             tools,
             active_scripts,
             available_servers,
-            upstream,
+            upstream: Arc::clone(&upstream),
             policies: Arc::new(policies),
             scrubber: scrubber.clone(),
             store: Arc::clone(&self.store),
@@ -161,6 +162,8 @@ impl Sandbox {
         .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
 
         let duration_ms = started.elapsed().as_millis() as u64;
+        // Servers connected during the run may have brought new credentials.
+        let scrubber = scrubber.with_extra(upstream.secrets());
 
         match run_result {
             Ok((raw_value, raw_logs, calls)) => {

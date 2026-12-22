@@ -7,7 +7,7 @@
 - **Sandbox isolation**: each `execute` call runs in a fresh JavaScript context with bounded loop iterations, recursion depth, stack size, log buffer size, result size, and wall-clock timeout. Only `mcp.*` (tools plus `$resources` and `$prompts`), `scripts.*`, `toolweir.{propose,search,describe,status,sleep,kv,workflow}`, `btoa`/`atob`, and captured `console.log` are exposed.
 - **Quarantine boundary**: `staging/` is write-only during `execute`; neither `search` nor `scripts.*` nor hot-reload reads from `staging/`.
 - **Fail-safe hot-reload**: filesystem changes to `config.toml`, `scripts/`, and `skills/` refresh the search index, runtime limits, scrubber, and upstream MCP server connections live. Invalid edits or failed upstream reconnects log a warning and keep the last valid snapshot active.
-- **Resilient startup & schema cache**: discovered upstream tool schemas are persisted in SQLite (`cached_tools`). Warm starts serve MCP `initialize` and `search` immediately from the cache while connecting non-lazy upstreams in the background; optional failing servers start degraded instead of blocking healthy servers.
+- **Resilient startup & schema cache**: discovered upstream tool schemas are persisted in SQLite (`cached_tools`). Warm starts serve MCP `initialize` and `search` immediately from the cache while connecting non-lazy upstreams, and lazy ones with no cached schemas, in the background; optional failing servers start degraded instead of blocking healthy servers.
 
 ## Decisions
 
@@ -21,7 +21,7 @@
 ## Caveats
 
 - `[sandbox] timeout_ms` is enforced only where the JS context yields to the runtime, because [Boa](https://github.com/boa-dev/boa) 0.22 offers no interrupt handle, only a budgeted async evaluation of a script. The timeout ends:
-  - the first synchronous segment of the code (everything before its first `await`), including nested JS function calls and `scripts.<name>()` calls (a script body is compiled as a JS function and runs in the caller's frame up to its own first `await`), which yields every few thousand VM instructions;
+  - the first synchronous segment of the code (everything before its first `await`), including nested JS function calls and `scripts.<name>()` calls (a script body is compiled as a JS function and runs in the caller's frame up to its own first `await`; a script that does not compile throws its `SyntaxError` when called and none of its code runs), which yields every few thousand VM instructions;
   - a promise job queue that keeps refilling itself, which yields between batches of jobs;
   - pending `mcp.*` and other host calls.
 

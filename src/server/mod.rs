@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::config::{
     SandboxLimits, SecretScrubber, UpstreamServerConfig, VarlockMode, load_resolved_config,
 };
+use crate::promotion::approval::tool_call_message;
 use crate::promotion::{
     ApprovalDecision, ApprovalGate, NativePromptGate, Promoter, PromotionError, Proposal,
 };
@@ -41,6 +42,40 @@ fn load_filtered_cached_tools(
         .filter_map(UpstreamTool::from_cached_record)
         .collect();
     Ok(filter_tools(servers_cfg, cached))
+}
+
+/// Builds the tool catalog of `upstream`: live tools of connected servers, plus the
+/// cached schemas of lazy and degraded ones. A lazy server with no cached schemas is
+/// connected once to list its tools, so it can be called; the live tools are cached.
+pub async fn load_tool_catalog(
+    store: &Store,
+    servers_cfg: &BTreeMap<ServerName, UpstreamServerConfig>,
+    upstream: &dyn UpstreamCaller,
+) -> anyhow::Result<Vec<UpstreamTool>> {
+    let mut live_tools = upstream.list_tools().await?;
+    let configured: BTreeSet<String> = servers_cfg.keys().map(ToString::to_string).collect();
+    let cached_servers: BTreeSet<String> = store
+        .load_cached_tools(&configured)?
+        .into_iter()
+        .map(|rec| rec.server)
+        .collect();
+    let undiscovered: Vec<&ServerName> = servers_cfg
+        .iter()
+        .filter(|(name, cfg)| cfg.lazy && !cached_servers.contains(name.as_str()))
+        .map(|(name, _)| name)
+        .filter(|name| !live_tools.iter().any(|t| &t.server == *name))
+        .collect();
+    for name in undiscovered {
+        match upstream.list_server_tools(name).await {
+            Ok(tools) => live_tools.extend(tools),
+            Err(err) => tracing::warn!(
+                server = %name,
+                error = %err,
+                "lazy server has no cached tools and listing them failed; it stays out of the catalog until a refresh succeeds"
+            ),
+        }
+    }
+    merge_and_cache_tools(store, servers_cfg, live_tools)
 }
 
 fn merge_and_cache_tools(
@@ -184,9 +219,7 @@ impl ApprovalGate for McpElicitationGate {
         tool: &str,
         args: &Value,
     ) -> Result<ApprovalDecision, PromotionError> {
-        let args_str = serde_json::to_string_pretty(args).unwrap_or_else(|_| "{}".to_owned());
-        let message =
-            format!("Approve Toolweir upstream call mcp.{server}.{tool}?\nArgs:\n{args_str}");
+        let message = tool_call_message(server, tool, args);
         match self.elicit_approval(message).await {
             Some(res) => res,
             None => self.fallback.confirm_tool_call(server, tool, args).await,
@@ -278,8 +311,7 @@ impl ToolweirServer {
         let skills = load_active_skills(&paths)?;
         store.replace_skills(&skills)?;
 
-        let live_tools = upstream.list_tools().await?;
-        let upstream_tools = merge_and_cache_tools(&store, &servers_cfg, live_tools)?;
+        let upstream_tools = load_tool_catalog(&store, &servers_cfg, upstream.as_ref()).await?;
         let index_entries: Vec<_> = upstream_tools
             .iter()
             .map(UpstreamTool::to_index_entry)
@@ -393,8 +425,7 @@ impl ToolweirServer {
         let new_upstream = connector
             .connect(&servers_cfg, proxy_url.as_deref())
             .await?;
-        let live_tools = new_upstream.list_tools().await?;
-        let merged = merge_and_cache_tools(&self.store, &servers_cfg, live_tools)?;
+        let merged = load_tool_catalog(&self.store, &servers_cfg, new_upstream.as_ref()).await?;
         let entries: Vec<_> = merged.iter().map(UpstreamTool::to_index_entry).collect();
         self.store.replace_tools(&entries)?;
         let count = merged.len();
@@ -460,8 +491,8 @@ impl ToolweirServer {
                 let new_upstream = connector
                     .connect(&cfg.servers, new_proxy.as_deref())
                     .await?;
-                let live_tools = new_upstream.list_tools().await?;
-                let new_tools = merge_and_cache_tools(&self.store, &cfg.servers, live_tools)?;
+                let new_tools =
+                    load_tool_catalog(&self.store, &cfg.servers, new_upstream.as_ref()).await?;
                 let entries: Vec<_> = new_tools.iter().map(UpstreamTool::to_index_entry).collect();
                 self.store.replace_tools(&entries)?;
                 tools_count = new_tools.len();

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
@@ -46,6 +47,10 @@ fn asset_versions_dir(paths: &AppPaths, kind: AssetKind, name: &AssetName) -> Pa
         .join(name.as_str())
 }
 
+fn version_number(dir_name: &str) -> Option<u32> {
+    dir_name.strip_prefix('v')?.parse().ok()
+}
+
 fn next_version_id(dir: &Path) -> Result<String, AssetError> {
     let mut max_num = 0u32;
     if dir.exists() {
@@ -54,17 +59,40 @@ fn next_version_id(dir: &Path) -> Result<String, AssetError> {
             source,
         })?;
         for entry in entries.flatten() {
-            if let Some(num) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.strip_prefix('v'))
-                .and_then(|s| s.parse::<u32>().ok())
-            {
+            if let Some(num) = entry.file_name().to_str().and_then(version_number) {
                 max_num = max_num.max(num);
             }
         }
     }
     Ok(format!("v{:04}", max_num + 1))
+}
+
+/// Writes `files` as a new version under `dir`. The directory is renamed into place, so
+/// it appears complete and concurrent writers never share a version.
+fn save_version(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<String, AssetError> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let staging = dir.join(format!(
+        ".staging.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    for (file_name, bytes) in files {
+        atomic_write(&staging.join(file_name), bytes)?;
+    }
+    loop {
+        let version = next_version_id(dir)?;
+        let target = dir.join(&version);
+        match fs::rename(&staging, &target) {
+            Ok(()) => return Ok(version),
+            Err(_) if target.exists() => continue,
+            Err(source) => {
+                return Err(AssetError::Io {
+                    path: target,
+                    source,
+                });
+            }
+        }
+    }
 }
 
 /// Snapshots an existing active script (`<name>.toml` + `<name>.js`) before overwriting.
@@ -75,25 +103,22 @@ pub fn snapshot_script(paths: &AppPaths, name: &AssetName) -> Result<Option<Stri
     if !toml_path.exists() && !js_path.exists() {
         return Ok(None);
     }
-    let dir = asset_versions_dir(paths, AssetKind::Script, name);
-    let ver = next_version_id(&dir)?;
-    let target_dir = dir.join(&ver);
-
-    if toml_path.exists() {
-        let bytes = fs::read(&toml_path).map_err(|source| AssetError::Io {
-            path: toml_path,
+    let mut files = Vec::new();
+    for path in [toml_path, js_path] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = fs::read(&path).map_err(|source| AssetError::Io {
+            path: path.clone(),
             source,
         })?;
-        atomic_write(&target_dir.join(format!("{name}.toml")), &bytes)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        files.push((format!("{name}.{ext}"), bytes));
     }
-    if js_path.exists() {
-        let bytes = fs::read(&js_path).map_err(|source| AssetError::Io {
-            path: js_path,
-            source,
-        })?;
-        atomic_write(&target_dir.join(format!("{name}.js")), &bytes)?;
-    }
-    Ok(Some(ver))
+    save_version(&asset_versions_dir(paths, AssetKind::Script, name), &files).map(Some)
 }
 
 /// Snapshots an existing active skill (`<name>.md`) before overwriting.
@@ -103,16 +128,12 @@ pub fn snapshot_skill(paths: &AppPaths, name: &AssetName) -> Result<Option<Strin
     if !md_path.exists() {
         return Ok(None);
     }
-    let dir = asset_versions_dir(paths, AssetKind::Skill, name);
-    let ver = next_version_id(&dir)?;
-    let target_dir = dir.join(&ver);
-
     let bytes = fs::read(&md_path).map_err(|source| AssetError::Io {
         path: md_path,
         source,
     })?;
-    atomic_write(&target_dir.join(format!("{name}.md")), &bytes)?;
-    Ok(Some(ver))
+    let dir = asset_versions_dir(paths, AssetKind::Skill, name);
+    save_version(&dir, &[(format!("{name}.md"), bytes)]).map(Some)
 }
 
 /// Lists saved snapshot version IDs newest-first (e.g. `["v0002", "v0001"]`).
@@ -132,13 +153,13 @@ pub fn list_versions(
             continue;
         }
         if let Some(name) = entry.file_name().to_str()
-            && name.starts_with('v')
+            && let Some(number) = version_number(name)
         {
-            versions.push(name.to_owned());
+            versions.push((number, name.to_owned()));
         }
     }
     versions.sort_by(|a, b| b.cmp(a));
-    Ok(versions)
+    Ok(versions.into_iter().map(|(_, name)| name).collect())
 }
 
 /// Auto-detects whether `name` has saved snapshots as a script or skill.
@@ -162,6 +183,31 @@ pub fn detect_versioned_kind(
     }
 }
 
+/// Returns `version` if it is a saved snapshot, or the latest one if `None`.
+fn choose_version(
+    paths: &AppPaths,
+    kind: AssetKind,
+    name: &AssetName,
+    version: Option<&str>,
+) -> Result<String, AssetError> {
+    let not_found = |path: PathBuf, message: String| AssetError::Io {
+        path,
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, message),
+    };
+    let dir = asset_versions_dir(paths, kind, name);
+    let mut versions = list_versions(paths, kind, name)?.into_iter();
+    match version {
+        Some(v) => versions.find(|item| item == v).ok_or_else(|| {
+            let message = format!("version '{v}' not found for {} '{name}'", kind.dir_name());
+            not_found(dir.join(v), message)
+        }),
+        None => versions.next().ok_or_else(|| {
+            let message = format!("no saved versions found for {} '{name}'", kind.dir_name());
+            not_found(dir, message)
+        }),
+    }
+}
+
 /// Restores `version` (or the latest snapshot if `None`) into active storage, first
 /// snapshotting the current active asset so rollback itself is reversible.
 pub fn rollback_asset(
@@ -170,28 +216,7 @@ pub fn rollback_asset(
     name: &AssetName,
     version: Option<&str>,
 ) -> Result<RollbackResult, AssetError> {
-    let versions = list_versions(paths, kind, name)?;
-    let chosen = match version {
-        Some(v) => {
-            if !versions.iter().any(|item| item == v) {
-                return Err(AssetError::Io {
-                    path: asset_versions_dir(paths, kind, name).join(v),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("version '{v}' not found for {} '{name}'", kind.dir_name()),
-                    ),
-                });
-            }
-            v.to_owned()
-        }
-        None => versions.into_iter().next().ok_or_else(|| AssetError::Io {
-            path: asset_versions_dir(paths, kind, name),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no saved versions found for {} '{name}'", kind.dir_name()),
-            ),
-        })?,
-    };
+    let chosen = choose_version(paths, kind, name, version)?;
 
     let backup_version = match kind {
         AssetKind::Script => snapshot_script(paths, name)?,
@@ -239,17 +264,7 @@ pub fn diff_asset(
     name: &AssetName,
     version: Option<&str>,
 ) -> Result<String, AssetError> {
-    let versions = list_versions(paths, kind, name)?;
-    let chosen = match version {
-        Some(v) => v.to_owned(),
-        None => versions.into_iter().next().ok_or_else(|| AssetError::Io {
-            path: asset_versions_dir(paths, kind, name),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no saved versions found for {} '{name}'", kind.dir_name()),
-            ),
-        })?,
-    };
+    let chosen = choose_version(paths, kind, name, version)?;
 
     let snap_dir = asset_versions_dir(paths, kind, name).join(&chosen);
     let pairs: Vec<(String, PathBuf, PathBuf)> = match kind {

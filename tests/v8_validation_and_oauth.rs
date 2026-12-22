@@ -256,7 +256,7 @@ async fn oauth_pkce_exchange_auto_refresh_and_auth_status_cli() {
         redirect_port: None,
     };
 
-    let pkce = generate_pkce_pair();
+    let pkce = generate_pkce_pair().expect("pkce");
     let url = build_authorization_url(
         &oauth_cfg,
         "http://127.0.0.1:9999/callback",

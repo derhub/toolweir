@@ -94,8 +94,10 @@ impl UpstreamOp {
     }
 }
 
-/// Applies dry-run, confirmation, circuit breaker, rate limit, retry, timeout,
-/// concurrency and scrubbing to upstream calls of one sandbox run.
+/// Applies dry-run, circuit breaker, rate limit, confirmation, retry, timeout,
+/// concurrency and scrubbing, in that order, to upstream calls of one sandbox run.
+/// Every attempt, retries included, takes a rate-limit slot; tool-level errors are
+/// neither retried nor counted as breaker failures.
 pub(crate) struct CallGuard {
     pub(crate) policies: Arc<ExecutionPolicies>,
     pub(crate) caller: Arc<dyn UpstreamCaller>,
@@ -113,7 +115,7 @@ impl CallGuard {
                 "__dry_run": true,
                 "server": server.to_string(),
                 "tool": label,
-                "args": self.scrubber.scrub_json(&op.args()),
+                "args": self.scrubber().scrub_json(&op.args()),
             }));
         }
 
@@ -124,12 +126,6 @@ impl CallGuard {
             .cloned()
             .unwrap_or_default();
 
-        if let UpstreamOp::CallTool { tool, args } = &op
-            && policy.tool_filter.requires_confirmation(tool)
-        {
-            self.confirm(server, tool, args).await?;
-        }
-
         if let Err(remaining_ms) = self
             .policies
             .circuit_breaker
@@ -139,20 +135,22 @@ impl CallGuard {
                 "circuit breaker open for server '{server}'; retry after {remaining_ms}ms"
             ));
         }
+        // The first attempt takes its rate-limit slot before the approval prompt, so an
+        // exhausted limit fails without asking the operator.
+        self.take_rate_slot(server, &policy)?;
 
-        if let Err(limit) = self
-            .policies
-            .rate_limiter
-            .check_and_record(server, policy.max_calls_per_minute)
+        if let UpstreamOp::CallTool { tool, args } = &op
+            && policy.tool_filter.requires_confirmation(tool)
         {
-            return Err(format!(
-                "rate limit exceeded for server '{server}' (max {limit} calls/min)"
-            ));
+            self.confirm(server, tool, args).await?;
         }
 
         let total_attempts = policy.retry.max_retries.saturating_add(1);
 
         for attempt in 0..total_attempts {
+            if attempt > 0 {
+                self.take_rate_slot(server, &policy)?;
+            }
             let permit = Arc::clone(&self.semaphore)
                 .acquire_owned()
                 .await
@@ -169,10 +167,17 @@ impl CallGuard {
                     self.policies
                         .circuit_breaker
                         .record_success(server, policy.circuit_breaker);
-                    return Ok(self.scrubber.scrub_json(&val));
+                    return Ok(self.scrubber().scrub_json(&val));
+                }
+                // The server answered, so it counts as healthy and the call is not repeated.
+                Ok(Err(err @ UpstreamError::ToolError { .. })) => {
+                    self.policies
+                        .circuit_breaker
+                        .record_success(server, policy.circuit_breaker);
+                    return Err(self.scrubber().scrub_str(&err.to_string()));
                 }
                 Ok(Err(err)) => (
-                    self.scrubber.scrub_str(&err.to_string()),
+                    self.scrubber().scrub_str(&err.to_string()),
                     !matches!(err, UpstreamError::UnknownServer(_)),
                 ),
                 Err(_) => (
@@ -207,10 +212,29 @@ impl CallGuard {
         Err(format!("upstream call mcp.{server}.{label} failed"))
     }
 
+    /// Records one upstream request against the server's per-minute limit.
+    fn take_rate_slot(&self, server: &ServerName, policy: &ServerCallPolicy) -> Result<(), String> {
+        self.policies
+            .rate_limiter
+            .check_and_record(server, policy.max_calls_per_minute)
+            .map_err(|limit| {
+                format!("rate limit exceeded for server '{server}' (max {limit} calls/min)")
+            })
+    }
+
+    /// The run's scrubber plus credentials the upstream obtained since the run started.
+    fn scrubber(&self) -> SecretScrubber {
+        let live = self.caller.secrets();
+        if live.is_empty() {
+            return self.scrubber.clone();
+        }
+        self.scrubber.clone().with_extra(live)
+    }
+
     async fn confirm(&self, server: &ServerName, tool: &str, args: &Value) -> Result<(), String> {
         let decision = self
             .gate
-            .confirm_tool_call(server, tool, &self.scrubber.scrub_json(args))
+            .confirm_tool_call(server, tool, &self.scrubber().scrub_json(args))
             .await
             .map_err(|e| format!("approval gate failed for mcp.{server}.{tool}: {e}"))?;
         match decision {

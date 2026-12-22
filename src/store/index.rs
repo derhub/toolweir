@@ -125,6 +125,10 @@ impl Store {
         let fts_query = sanitize_fts_query(&text_query);
 
         if fts_query.is_empty() {
+            // Text with nothing searchable in it matches nothing; only no text browses.
+            if !text_query.is_empty() {
+                return Ok(Vec::new());
+            }
             let mut stmt = conn.prepare(
                 "SELECT kind, name, server, summary, body,
                         CASE kind WHEN 'script' THEN 3.0 WHEN 'skill' THEN 2.0 ELSE 1.0 END AS boost
@@ -463,7 +467,7 @@ impl Store {
         ttl_secs: Option<u64>,
     ) -> Result<(), StoreError> {
         let now = now_unix_secs();
-        let expires_at = ttl_secs.map(|s| now.saturating_add(s as i64));
+        let expires_at = ttl_secs.map(|s| now.saturating_add(i64::try_from(s).unwrap_or(i64::MAX)));
         let value_json = serde_json::to_string(value)?;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.execute(
@@ -488,10 +492,12 @@ impl Store {
             "DELETE FROM kv_store WHERE expires_at IS NOT NULL AND expires_at <= ?1",
             params![now],
         );
-        let pattern = format!("{}%", prefix.unwrap_or(""));
-        let mut stmt =
-            conn.prepare("SELECT key FROM kv_store WHERE key LIKE ?1 ORDER BY key ASC LIMIT ?2")?;
-        let rows = stmt.query_map(params![pattern, cap], |r| r.get::<_, String>(0))?;
+        let prefix = prefix.unwrap_or("");
+        let mut stmt = conn.prepare(
+            "SELECT key FROM kv_store WHERE substr(key, 1, length(?1)) = ?1
+             ORDER BY key ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![prefix, cap], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -673,7 +679,7 @@ fn row_to_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
 /// Converts a free-form query into safe FTS5 prefix tokens joined by OR/AND.
 fn sanitize_fts_query(raw: &str) -> String {
     let tokens: Vec<String> = raw
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|tok| !tok.is_empty())
         .map(|tok| format!("\"{tok}\"*"))
         .collect();

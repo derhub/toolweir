@@ -25,7 +25,7 @@ cargo install --path .
 toolweir init
 ```
 
-This scaffolds `~/.config/toolweir/config.toml` and `~/.config/toolweir/.env.schema` and prints ready-to-paste MCP client snippets. Reference credentials with `${VAR_NAME}` placeholders instead of plaintext tokens:
+This scaffolds `config.toml` and `.env.schema` in the config directory (`~/.config/toolweir/` on Linux, `~/Library/Application Support/toolweir/` on macOS) and prints ready-to-paste MCP client snippets. Reference credentials with `${VAR_NAME}` placeholders instead of plaintext tokens:
 
 ```toml
 [servers.github]

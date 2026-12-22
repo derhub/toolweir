@@ -11,6 +11,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use tokio::net::TcpListener;
 
@@ -166,12 +167,17 @@ async fn route_request(
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        if provided != Some(expected.as_str()) {
+        if !provided.is_some_and(|provided| matches_secret(provided, expected)) {
             return text_response(StatusCode::UNAUTHORIZED, "unauthorized", Some("Bearer"));
         }
     }
 
     mcp_service.handle(req).await
+}
+
+/// Compares in time independent of where the values first differ; only the length can leak.
+fn matches_secret(provided: &str, expected: &str) -> bool {
+    provided.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
 fn text_response(
@@ -188,4 +194,17 @@ fn text_response(
     builder
         .body(Full::new(Bytes::from_static(body.as_bytes())).boxed())
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()).boxed()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_secret;
+
+    #[test]
+    fn only_the_exact_value_matches_the_secret() {
+        let matched = ["Bearer abc", "Bearer abd", "Bearer ab", "Bearer abcd", ""]
+            .map(|provided| matches_secret(provided, "Bearer abc"));
+
+        assert_eq!(matched, [true, false, false, false, false]);
+    }
 }

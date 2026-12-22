@@ -156,18 +156,61 @@ pub enum RunOutcome {
     Suspended,
 }
 
-/// Renders control and bidirectional override characters as Rust escapes, so a stored
-/// name cannot drive or reorder the terminal it is printed on.
+/// Renders control, format and default-ignorable characters as Rust escapes, so shown
+/// text cannot hide content or drive or reorder the terminal or prompt it appears in.
 pub fn escape_control(text: &str) -> String {
+    escape_where(text, is_hidden)
+}
+
+/// [`escape_control`] for multi-line text: newlines and tabs keep their layout.
+pub fn escape_keeping_layout(text: &str) -> String {
+    escape_where(text, |c| c != '\n' && c != '\t' && is_hidden(c))
+}
+
+fn escape_where(text: &str, escape: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+        if escape(c) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// Control characters, plus Unicode format (Cf), line and paragraph separator, and
+/// default-ignorable characters.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{600}'..='\u{605}'
+                | '\u{61c}'
+                | '\u{6dd}'
+                | '\u{70f}'
+                | '\u{890}'..='\u{891}'
+                | '\u{8e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
 /// Errors from workflow store operations.
@@ -217,6 +260,12 @@ pub enum WorkflowError {
         escape_control(name)
     )]
     NoPendingStep { run_id: String, name: String },
+    #[error(
+        "workflow run \"{}\" is {}; its steps cannot be resolved",
+        escape_control(run_id),
+        status.as_str()
+    )]
+    NotResolvable { run_id: String, status: RunStatus },
     #[error("workflow run \"{}\" not found", escape_control(run_id))]
     NotFound { run_id: String },
     #[error(transparent)]
@@ -393,7 +442,7 @@ impl Store {
         Ok(released == 1)
     }
 
-    /// Settles the pending step called `name`.
+    /// Settles the pending step called `name` of a running or suspended run.
     pub fn resolve_step(
         &self,
         run_id: &str,
@@ -405,7 +454,10 @@ impl Store {
         let resolved = conn.execute(
             "UPDATE workflow_journal
              SET status = ?1, value_json = ?2, error = ?3, updated_at_ms = ?4
-             WHERE run_id = ?5 AND name = ?6 AND status = ?7",
+             WHERE run_id = ?5 AND name = ?6 AND status = ?7
+               AND EXISTS (
+                   SELECT 1 FROM workflow_runs WHERE run_id = ?5 AND status IN (?8, ?9)
+               )",
             params![
                 status,
                 value_json,
@@ -413,13 +465,21 @@ impl Store {
                 now_ms(),
                 run_id,
                 name,
-                StepStatus::Pending
+                StepStatus::Pending,
+                RunStatus::Running,
+                RunStatus::Suspended
             ],
         )?;
         if resolved == 1 {
             return Ok(());
         }
-        run(&conn, run_id)?;
+        let run = run(&conn, run_id)?;
+        if !matches!(run.status, RunStatus::Running | RunStatus::Suspended) {
+            return Err(WorkflowError::NotResolvable {
+                run_id: run.run_id,
+                status: run.status,
+            });
+        }
         Err(WorkflowError::NoPendingStep {
             run_id: run_id.to_owned(),
             name: name.to_owned(),

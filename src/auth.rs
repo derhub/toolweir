@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +21,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
 
 use crate::config::{OAuthConfig, UpstreamServerConfig};
-use crate::store::atomic_write;
+use crate::store::AssetError;
 use crate::types::{AppPaths, ServerName};
+
+const CALLBACK_PATH: &str = "/callback";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -47,6 +51,8 @@ pub enum AuthError {
     TokenEndpoint(String),
     #[error("OAuth metadata discovery failed: {0}")]
     Discovery(String),
+    #[error("failed to read OS randomness: {0}")]
+    Random(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,14 +96,14 @@ pub struct PkcePair {
     pub challenge: String,
 }
 
-pub fn generate_pkce_pair() -> PkcePair {
-    let verifier = base64url_encode(&random_bytes(32));
+pub fn generate_pkce_pair() -> Result<PkcePair, AuthError> {
+    let verifier = base64url_encode(&random_bytes::<32>()?);
     let digest = Sha256::digest(verifier.as_bytes());
     let challenge = base64url_encode(&digest);
-    PkcePair {
+    Ok(PkcePair {
         verifier,
         challenge,
-    }
+    })
 }
 
 pub fn build_authorization_url(
@@ -141,12 +147,7 @@ pub fn save_token(
 ) -> Result<PathBuf, AuthError> {
     let path = token_path(paths, server);
     let bytes = serde_json::to_vec_pretty(token)?;
-    atomic_write(&path, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    write_private(&path, &bytes)?;
     Ok(path)
 }
 
@@ -458,7 +459,7 @@ pub async fn run_pkce_login(
         .local_addr()
         .map_err(|e| AuthError::CallbackListener(e.to_string()))?
         .port();
-    let redirect_uri = format!("http://127.0.0.1:{actual_port}/callback");
+    let redirect_uri = format!("http://127.0.0.1:{actual_port}{CALLBACK_PATH}");
 
     let (cfg, was_discovered) = match explicit_cfg {
         Some(c) => (c.clone(), false),
@@ -468,8 +469,8 @@ pub async fn run_pkce_login(
         }
     };
 
-    let pkce = generate_pkce_pair();
-    let expected_state = base64url_encode(&random_bytes(16));
+    let pkce = generate_pkce_pair()?;
+    let expected_state = base64url_encode(&random_bytes::<16>()?);
     let auth_url = build_authorization_url(&cfg, &redirect_uri, &pkce.challenge, &expected_state);
 
     eprintln!("Open this URL to authorize '{server}':\n{auth_url}");
@@ -490,6 +491,7 @@ pub async fn run_pkce_login(
     Ok(token)
 }
 
+/// Waits for the first request on `/callback`; other paths get 404 and do not end the wait.
 async fn wait_for_callback(
     listener: TcpListener,
     timeout: Duration,
@@ -498,54 +500,63 @@ async fn wait_for_callback(
     let sender = Arc::new(Mutex::new(Some(tx)));
 
     let accept_task = tokio::spawn(async move {
-        if let Ok((stream, _)) = listener.accept().await {
-            let io = TokioIo::new(stream);
-            let tx_holder = Arc::clone(&sender);
-            let _ = http1::Builder::new()
-                .serve_connection(
-                    io,
-                    service_fn(move |req: Request<Incoming>| {
-                        let tx_holder = Arc::clone(&tx_holder);
-                        async move {
-                            let query = req.uri().query().unwrap_or_default();
-                            let params = parse_query_params(query);
-                            let result = if let Some(err) = params.get("error") {
-                                Err(err.clone())
-                            } else if let (Some(code), Some(state)) =
-                                (params.get("code"), params.get("state"))
-                            {
-                                Ok((code.clone(), state.clone()))
-                            } else {
-                                Err("missing code or state in callback".to_owned())
-                            };
-                            let body = if result.is_ok() {
-                                "Authorization complete. You may close this tab."
-                            } else {
-                                "Authorization failed. Check the toolweir terminal output."
-                            };
-                            if let Some(tx) = tx_holder.lock().await.take() {
-                                let _ = tx.send(result);
-                            }
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/plain")
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap_or_else(|_| Response::new(Full::new(Bytes::new()))),
-                            )
-                        }
-                    }),
-                )
-                .await;
+        while let Ok((stream, _)) = listener.accept().await {
+            let sender = Arc::clone(&sender);
+            // One task per connection: an idle one must not hold back the redirect.
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let sender = Arc::clone(&sender);
+                    async move { Ok::<_, Infallible>(answer_callback(&req, &sender).await) }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
         }
     });
 
-    let outcome = tokio::time::timeout(timeout, rx)
-        .await
-        .map_err(|_| AuthError::CallbackTimeout)?
-        .map_err(|_| AuthError::CallbackListener("callback channel closed".to_owned()))?;
+    let received = tokio::time::timeout(timeout, rx).await;
     accept_task.abort();
-    outcome.map_err(AuthError::CallbackError)
+    received
+        .map_err(|_| AuthError::CallbackTimeout)?
+        .map_err(|_| AuthError::CallbackListener("callback channel closed".to_owned()))?
+        .map_err(AuthError::CallbackError)
+}
+
+type CallbackSender = Mutex<Option<oneshot::Sender<Result<(String, String), String>>>>;
+
+async fn answer_callback(
+    req: &Request<Incoming>,
+    sender: &CallbackSender,
+) -> Response<Full<Bytes>> {
+    if req.uri().path() != CALLBACK_PATH {
+        return callback_response(StatusCode::NOT_FOUND, "not found");
+    }
+    let params = parse_query_params(req.uri().query().unwrap_or_default());
+    let result = if let Some(err) = params.get("error") {
+        Err(err.clone())
+    } else if let (Some(code), Some(state)) = (params.get("code"), params.get("state")) {
+        Ok((code.clone(), state.clone()))
+    } else {
+        Err("missing code or state in callback".to_owned())
+    };
+    let body = if result.is_ok() {
+        "Authorization complete. You may close this tab."
+    } else {
+        "Authorization failed. Check the toolweir terminal output."
+    };
+    if let Some(tx) = sender.lock().await.take() {
+        let _ = tx.send(result);
+    }
+    callback_response(StatusCode::OK, body)
+}
+
+fn callback_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 pub fn auth_statuses(
@@ -602,6 +613,43 @@ fn try_open_browser(url: &str) {
         .spawn();
 }
 
+/// Atomically writes a secret to a file that is owner-only from the moment it exists.
+pub(crate) fn write_private(path: &Path, content: &[u8]) -> Result<(), AssetError> {
+    let io_error = |path: &Path, source| AssetError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| io_error(parent, source))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|source| io_error(&tmp_path, source))?;
+    file.write_all(content)
+        .and_then(|()| fs::rename(&tmp_path, path))
+        .map_err(|source| {
+            let _ = fs::remove_file(&tmp_path);
+            io_error(path, source)
+        })
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -609,25 +657,10 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
-    #[cfg(unix)]
-    if let Ok(mut file) = fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        let mut buf = vec![0u8; len];
-        if file.read_exact(&mut buf).is_ok() {
-            return buf;
-        }
-    }
-    let seed = format!("{:?}-{}", SystemTime::now(), std::process::id());
-    let mut out = Vec::with_capacity(len);
-    let mut counter = 0u64;
-    while out.len() < len {
-        let digest = Sha256::digest(format!("{seed}-{counter}").as_bytes());
-        out.extend_from_slice(&digest);
-        counter += 1;
-    }
-    out.truncate(len);
-    out
+fn random_bytes<const N: usize>() -> Result<[u8; N], AuthError> {
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|e| AuthError::Random(e.to_string()))?;
+    Ok(bytes)
 }
 
 fn base64url_encode(input: &[u8]) -> String {
@@ -696,4 +729,70 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::wait_for_callback;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only_without_a_later_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tokens/linear.json");
+
+        super::write_private(&path, b"first").expect("create");
+        super::write_private(&path, b"secret").expect("replace");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        let entries = std::fs::read_dir(dir.path().join("tokens"))
+            .expect("read dir")
+            .count();
+        assert_eq!(
+            (mode & 0o777, std::fs::read(&path).expect("read"), entries),
+            (0o600, b"secret".to_vec(), 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_listener_answers_only_the_callback_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let waiting = tokio::spawn(wait_for_callback(listener, Duration::from_secs(5)));
+        // A browser preconnect that never sends a request must not stall the callback.
+        let idle = TcpStream::connect(addr).await.expect("idle connection");
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        let mut statuses = Vec::new();
+        for target in [
+            "/favicon.ico",
+            "/?code=stray&state=stray",
+            "/callback?code=abc&state=xyz",
+        ] {
+            let response = client.get(format!("http://{addr}{target}")).send().await;
+            statuses.push(response.map(|r| r.status().as_u16()).ok());
+        }
+        drop(idle);
+
+        let received = waiting.await.expect("join").map_err(|e| e.to_string());
+        assert_eq!(
+            (statuses, received),
+            (
+                vec![Some(404), Some(404), Some(200)],
+                Ok(("abc".to_owned(), "xyz".to_owned()))
+            )
+        );
+    }
 }

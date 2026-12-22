@@ -11,11 +11,12 @@ use thiserror::Error;
 
 pub use approval::{ApprovalGate, NativePromptGate};
 
-use crate::store::assets::script_hashes_file;
+use crate::config::trust::load_approved_project;
+use crate::store::assets::{lock_file, script_hash, set_script_hash};
 use crate::store::{
     AssetError, InputParamSpec, ScriptManifest, SkillAsset, Store, StoreError, atomic_write,
-    load_active_scripts, load_active_skills, record_script_hash, render_skill_markdown,
-    snapshot_script, snapshot_skill,
+    escape_control, load_active_scripts, load_active_skills, record_script_hash,
+    render_skill_markdown, snapshot_script, snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
 
@@ -103,6 +104,34 @@ pub enum PromotionOutcome {
     },
 }
 
+/// The types `scripts.<name>` input checking knows.
+const PARAM_TYPES: [&str; 9] = [
+    "string", "number", "integer", "int", "boolean", "bool", "array", "object", "any",
+];
+
+fn validate_input(name: &str, param_type: &str) -> Result<(), PromotionError> {
+    let identifier = name.len() <= 64
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !identifier {
+        return Err(PromotionError::InvalidProposal(format!(
+            "input name \"{}\" must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$",
+            escape_control(name)
+        )));
+    }
+    if !PARAM_TYPES
+        .iter()
+        .any(|known| param_type.eq_ignore_ascii_case(known))
+    {
+        return Err(PromotionError::InvalidProposal(format!(
+            "input \"{name}\" has unknown type \"{}\"; expected one of {}",
+            escape_control(param_type),
+            PARAM_TYPES.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 /// A file path with its previous content; `None` when it did not exist.
 type FileBackup = (PathBuf, Option<Vec<u8>>);
 
@@ -122,6 +151,9 @@ impl Promoter {
             return Err(PromotionError::InvalidProposal(
                 "description must not be empty".to_owned(),
             ));
+        }
+        for (name, spec) in &proposal.inputs {
+            validate_input(name, &spec.param_type)?;
         }
         match &proposal.kind {
             ProposalKind::Script { code } => {
@@ -192,15 +224,29 @@ impl Promoter {
     }
 
     /// Commits an already-approved proposal (used by `submit` on approval and `toolweir review`).
-    /// On error the previously active files are restored.
+    /// Unapproved project files fail before any write; on a later error the previously
+    /// active files are restored. Concurrent commits run one at a time.
     pub fn commit_active(&self, proposal: &Proposal) -> Result<Vec<PathBuf>, PromotionError> {
         Self::validate(proposal)?;
+        // The index refresh needs this too, but only after the files are written.
+        load_approved_project(&self.paths).map_err(AssetError::from)?;
+        let _lock = lock_file(&self.paths.data_dir.join("promotion.lock"))?;
         let backup = self.backup_targets(proposal)?;
+        let previous_hash = match proposal.kind {
+            ProposalKind::Skill { .. } => None,
+            ProposalKind::Script { .. } | ProposalKind::Both { .. } => {
+                Some(script_hash(&self.paths, &proposal.name)?)
+            }
+        };
         self.write_and_index(proposal).map_err(|cause| {
-            match backup
+            let restored = backup
                 .iter()
                 .try_for_each(|(path, content)| restore_file(path, content.as_deref()))
-            {
+                .and_then(|()| match previous_hash {
+                    Some(digest) => set_script_hash(&self.paths, &proposal.name, digest),
+                    None => Ok(()),
+                });
+            match restored {
                 Ok(()) => cause,
                 Err(restore) => PromotionError::RollbackFailed {
                     cause: Box::new(cause),
@@ -218,7 +264,6 @@ impl Promoter {
             vec![
                 dir.join(format!("{name}.toml")),
                 dir.join(format!("{name}.js")),
-                script_hashes_file(&self.paths),
             ]
         };
         let skill = || self.paths.skills_dir().join(format!("{name}.md"));

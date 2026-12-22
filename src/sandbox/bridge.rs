@@ -339,8 +339,8 @@ pub fn register_script_bindings(
                 )?
             }
             // A script that does not compile keeps failing only when called.
-            Err(_) => {
-                let deferred = Some(script.code.clone());
+            Err(err) => {
+                let deferred = Some(err.to_string());
                 FunctionObjectBuilder::new(
                     ctx.realm(),
                     build_script_fn(script, available_servers, Rc::clone(&call_log), deferred),
@@ -390,13 +390,13 @@ fn compile_script_body(code: &str, ctx: &mut Context) -> JsResult<JsObject> {
 
 /// Native half of `scripts.<name>`: checks servers and inputs, records the
 /// call, and returns the validated arguments for the compiled body. With
-/// `deferred_code` it instead evaluates that code itself, which is how a
-/// script that did not compile reports its error at call time.
+/// `compile_error` it throws that error instead, so a script that did not
+/// compile fails at call time without any of its code being evaluated.
 fn build_script_fn(
     script: &ScriptAsset,
     available_servers: &BTreeSet<ServerName>,
     call_log: Rc<RefCell<Vec<String>>>,
-    deferred_code: Option<String>,
+    compile_error: Option<String>,
 ) -> NativeFunction {
     let name = script.manifest.name.clone();
     let inputs = script.manifest.inputs.clone();
@@ -427,21 +427,29 @@ fn build_script_fn(
 
             call_log.borrow_mut().push(format!("scripts.{name}"));
 
-            let Some(code) = &deferred_code else {
-                return JsValue::from_json(&arg_json, ctx);
-            };
-            let arg_literal = serde_json::to_string(&arg_json).map_err(|e| {
-                JsNativeError::error().with_message(format!("serialize script args: {e}"))
-            })?;
-
-            // Execute script inside an async IIFE receiving `args`; supports both
-            // `async function run(args) { ... }` and direct body returning a value.
-            let wrapped = format!(
-                "(async (args) => {{\n{code}\nif (typeof run === 'function') {{ return await run(args); }}\n}})({arg_literal})"
-            );
-            ctx.eval(Source::from_bytes(wrapped.as_bytes()))
+            match &compile_error {
+                None => JsValue::from_json(&arg_json, ctx),
+                Some(err) => Err(JsNativeError::syntax()
+                    .with_message(format!("scripts.{name} does not compile: {err}"))
+                    .into()),
+            }
         })
     }
+}
+
+/// Reads the `kv.set` TTL argument: a positive number of seconds, or none for no expiry.
+fn kv_ttl_secs(arg: &JsValue) -> JsResult<Option<u64>> {
+    const MAX_TTL_SECS: u64 = i64::MAX as u64;
+    let Some(secs) = arg.as_number().filter(|n| *n > 0.0) else {
+        return Ok(None);
+    };
+    // `i64::MAX as f64` rounds up to 2^63, so `>=` rejects everything past i64::MAX.
+    if secs >= MAX_TTL_SECS as f64 {
+        return Err(JsNativeError::range()
+            .with_message(format!("kv.set ttl_secs must be at most {MAX_TTL_SECS}"))
+            .into());
+    }
+    Ok(Some(secs as u64))
 }
 
 pub fn validate_script_inputs(
@@ -736,11 +744,7 @@ fn build_kv_object(
                     .with_message("kv.set value exceeds 65536 bytes")
                     .into());
             }
-            let ttl_secs = args
-                .get_or_undefined(2)
-                .as_number()
-                .filter(|n| *n > 0.0)
-                .map(|n| n as u64);
+            let ttl_secs = kv_ttl_secs(args.get_or_undefined(2))?;
             set_store
                 .kv_set(&key, &scrubbed, ttl_secs)
                 .map_err(|e| JsNativeError::error().with_message(format!("kv.set failed: {e}")))?;

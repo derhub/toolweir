@@ -3,15 +3,20 @@ use serde_json::Value;
 /// Converts an upstream MCP tool's JSON Schema `inputSchema` into a compact TypeScript-style
 /// callable signature: `mcp.<server>.<tool>({ param: string, limit?: number })`.
 pub fn format_compact_signature(server: &str, tool_name: &str, input_schema: &Value) -> String {
-    let Some(props) = input_schema.get("properties").and_then(Value::as_object) else {
-        return format!("mcp.{server}.{tool_name}()");
-    };
-
-    if props.is_empty() {
-        return format!("mcp.{server}.{tool_name}()");
+    match object_fields(input_schema) {
+        Some(fields) => format!("mcp.{server}.{tool_name}({fields})"),
+        None => format!("mcp.{server}.{tool_name}()"),
     }
+}
 
-    let required: Vec<&str> = input_schema
+/// Renders the `properties` of an object schema as `{ a: T, b?: U }`, keys sorted and
+/// those missing from `required` marked optional. `None` when there are no properties.
+fn object_fields(schema: &Value) -> Option<String> {
+    let props = schema.get("properties").and_then(Value::as_object)?;
+    if props.is_empty() {
+        return None;
+    }
+    let required: Vec<&str> = schema
         .get("required")
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -19,21 +24,18 @@ pub fn format_compact_signature(server: &str, tool_name: &str, input_schema: &Va
 
     let mut keys: Vec<&String> = props.keys().collect();
     keys.sort();
-
-    let params: Vec<String> = keys
+    let fields: Vec<String> = keys
         .into_iter()
         .map(|k| {
-            let ty = json_schema_to_ts(&props[k]);
             let opt = if required.contains(&k.as_str()) {
                 ""
             } else {
                 "?"
             };
-            format!("{k}{opt}: {ty}")
+            format!("{k}{opt}: {}", json_schema_to_ts(&props[k]))
         })
         .collect();
-
-    format!("mcp.{server}.{tool_name}({{ {} }})", params.join(", "))
+    Some(format!("{{ {} }}", fields.join(", ")))
 }
 
 fn json_schema_to_ts(schema: &Value) -> String {
@@ -63,24 +65,13 @@ fn json_schema_to_ts(schema: &Value) -> String {
                 .get("items")
                 .map(json_schema_to_ts)
                 .unwrap_or_else(|| "any".to_owned());
-            format!("{item_ty}[]")
-        }
-        "object" => {
-            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                if props.is_empty() {
-                    return "Record<string, any>".to_owned();
-                }
-                let mut keys: Vec<&String> = props.keys().collect();
-                keys.sort();
-                let fields: Vec<String> = keys
-                    .into_iter()
-                    .map(|k| format!("{k}: {}", json_schema_to_ts(&props[k])))
-                    .collect();
-                format!("{{ {} }}", fields.join(", "))
+            if item_ty.contains(" | ") {
+                format!("({item_ty})[]")
             } else {
-                "Record<string, any>".to_owned()
+                format!("{item_ty}[]")
             }
         }
+        "object" => object_fields(schema).unwrap_or_else(|| "Record<string, any>".to_owned()),
         _ => "any".to_owned(),
     }
 }

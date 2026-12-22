@@ -25,7 +25,7 @@ Two rules cause most failures:
 - At most 128 characters. The charset is otherwise unrestricted.
 - No resolved secret value. `toolweir workflow resolve` refuses such a `run_id` or step as well.
 
-The rule applies on every call, so a stored run whose names break it cannot resume; `list`, `inspect`, `resolve`, and `cancel` still work on it, apart from the secret rule in `resolve`. CLI output and workflow errors show control characters in stored names as escapes.
+The rule applies on every call, so a stored run whose names break it cannot resume; `list`, `inspect`, `resolve`, and `cancel` still work on it, apart from the secret rule in `resolve`. CLI output and workflow errors show control, format and invisible characters in stored names as escapes.
 
 ```js
 // scripts/order.js: same shape as the v17 CLI test script

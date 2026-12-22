@@ -59,7 +59,7 @@ fn import_mcp_migrates_claude_and_opencode_configs_without_plaintext_secrets() {
     assert!(dry_run.status.success());
     let dry_stdout = String::from_utf8_lossy(&dry_run.stdout);
     assert!(dry_stdout.contains("my_github"));
-    assert!(dry_stdout.contains("${GITHUB_PERSONAL_ACCESS_TOKEN}"));
+    assert!(dry_stdout.contains("${MY_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN}"));
     assert!(dry_stdout.contains("Bearer ${REMOTE_API_AUTHORIZATION}"));
     assert!(dry_stdout.contains("${REMOTE_API_X_API_KEY}"));
     assert!(!dry_stdout.contains("ghp_super_secret_plaintext_123"));
@@ -95,7 +95,7 @@ fn import_mcp_migrates_claude_and_opencode_configs_without_plaintext_secrets() {
     assert!(!cfg_text.contains("raw_api_key_555"));
 
     let schema_text = fs::read_to_string(config_dir.join(".env.schema")).expect("read schema");
-    assert!(schema_text.contains("GITHUB_PERSONAL_ACCESS_TOKEN="));
+    assert!(schema_text.contains("MY_GITHUB_GITHUB_PERSONAL_ACCESS_TOKEN="));
     assert!(schema_text.contains("REMOTE_API_AUTHORIZATION="));
     assert!(schema_text.contains("REMOTE_API_X_API_KEY="));
     assert!(!schema_text.contains("ghp_super_secret_plaintext_123"));

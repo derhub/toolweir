@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -87,7 +89,8 @@ pub struct SkillAsset {
     pub body: String,
 }
 
-/// Writes `content` atomically by writing to a sibling temp file and renaming into place.
+/// Writes `content` atomically and durably: a synced sibling temp file is renamed into
+/// place and the directory is synced.
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| AssetError::Io {
@@ -100,20 +103,68 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{nonce}", std::process::id()));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{nonce}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
 
-    fs::write(&tmp_path, content).map_err(|source| AssetError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    fs::rename(&tmp_path, path).map_err(|source| {
-        let _ = fs::remove_file(&tmp_path);
-        AssetError::Io {
-            path: path.to_path_buf(),
+    let written = fs::File::create(&tmp_path).and_then(|mut file| {
+        file.write_all(content)?;
+        file.sync_all()
+    });
+    written
+        .map_err(|source| AssetError::Io {
+            path: tmp_path.clone(),
             source,
-        }
-    })?;
-    Ok(())
+        })
+        .and_then(|()| {
+            fs::rename(&tmp_path, path).map_err(|source| AssetError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp_path);
+        })?;
+    sync_parent_dir(path)
+}
+
+/// Makes a rename into `path`'s directory survive a crash.
+fn sync_parent_dir(path: &Path) -> Result<(), AssetError> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|source| AssetError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })
+}
+
+/// Holds an exclusive lock on `path`, across processes, until the file is dropped.
+pub(crate) fn lock_file(path: &Path) -> Result<fs::File, AssetError> {
+    let io_error = |source| AssetError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(io_error)?;
+    file.lock().map_err(io_error)?;
+    Ok(file)
 }
 
 /// Loads all operator-approved scripts from global `scripts/` and, once approved with
@@ -343,8 +394,59 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn script_hashes_file(paths: &AppPaths) -> PathBuf {
+fn script_hashes_file(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("script_hashes.json")
+}
+
+fn read_script_hashes(path: &Path) -> Result<BTreeMap<String, String>, AssetError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(source) => {
+            return Err(AssetError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    serde_json::from_str(&raw).map_err(|source| AssetError::Json {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// The recorded approved digest of `name`, if any.
+pub(crate) fn script_hash(
+    paths: &AppPaths,
+    name: &AssetName,
+) -> Result<Option<String>, AssetError> {
+    Ok(read_script_hashes(&script_hashes_file(paths))?.remove(name.as_str()))
+}
+
+/// Sets or, with `None`, removes the recorded digest of `name`, leaving other entries.
+pub(crate) fn set_script_hash(
+    paths: &AppPaths,
+    name: &AssetName,
+    digest: Option<String>,
+) -> Result<(), AssetError> {
+    let path = script_hashes_file(paths);
+    let _lock = lock_file(&path.with_extension("json.lock"))?;
+    let mut map = read_script_hashes(&path)?;
+    match digest {
+        Some(digest) => {
+            map.insert(name.to_string(), digest);
+        }
+        None => {
+            if map.remove(name.as_str()).is_none() {
+                return Ok(());
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&map).map_err(|source| AssetError::Json {
+        path: path.clone(),
+        source,
+    })?;
+    atomic_write(&path, &bytes)
 }
 
 /// Records the approved SHA-256 digest of a script's JS source in `data_dir/script_hashes.json`.
@@ -353,25 +455,7 @@ pub fn record_script_hash(
     name: &AssetName,
     code: &str,
 ) -> Result<(), AssetError> {
-    let path = script_hashes_file(paths);
-    let mut map: BTreeMap<String, String> = if path.exists() {
-        let raw = fs::read_to_string(&path).map_err(|source| AssetError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        serde_json::from_str(&raw).map_err(|source| AssetError::Json {
-            path: path.clone(),
-            source,
-        })?
-    } else {
-        BTreeMap::new()
-    };
-    map.insert(name.to_string(), sha256_hex(code.as_bytes()));
-    let bytes = serde_json::to_vec_pretty(&map).map_err(|source| AssetError::Json {
-        path: path.clone(),
-        source,
-    })?;
-    atomic_write(&path, &bytes)
+    set_script_hash(paths, name, Some(sha256_hex(code.as_bytes())))
 }
 
 /// Verifies a script's JS source against the recorded approved SHA-256 digest.

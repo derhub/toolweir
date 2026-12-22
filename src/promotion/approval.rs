@@ -8,7 +8,7 @@ use std::process::Command;
 use async_trait::async_trait;
 
 use super::{ApprovalDecision, PromotionError, Proposal, ProposalKind};
-use crate::store::escape_control;
+use crate::store::{escape_control, escape_keeping_layout};
 use crate::types::ServerName;
 
 impl Proposal {
@@ -25,39 +25,60 @@ impl Proposal {
                 .join(", ")
         };
         let preview = match &self.kind {
-            ProposalKind::Script { code } => format!("Code:\n{}", visible(code)),
+            ProposalKind::Script { code } => format!("Code:\n{}", escape_keeping_layout(code)),
             ProposalKind::Skill { instructions } => {
-                format!("Instructions:\n{}", visible(instructions))
+                format!("Instructions:\n{}", escape_keeping_layout(instructions))
             }
             ProposalKind::Both { code, instructions } => format!(
                 "Code:\n{}\n\nInstructions:\n{}",
-                visible(code),
-                visible(instructions)
+                escape_keeping_layout(code),
+                escape_keeping_layout(instructions)
             ),
         };
+        let inputs: String = self
+            .inputs
+            .iter()
+            .map(|(name, spec)| {
+                format!(
+                    "\n  {} ({}, {}): {}",
+                    escape_control(name),
+                    escape_control(&spec.param_type),
+                    if spec.required {
+                        "required"
+                    } else {
+                        "optional"
+                    },
+                    escape_control(&spec.description)
+                )
+            })
+            .collect();
+        let inputs = if inputs.is_empty() {
+            inputs
+        } else {
+            format!("\nInputs:{inputs}")
+        };
         format!(
-            "Approve promoting {} '{}'?\nDescription: {}\nRequires MCP: {reqs}\n\n{preview}",
+            "Approve promoting {} '{}'?\nDescription: {}\nRequires MCP: {reqs}{inputs}\n\n{preview}",
             self.kind.label(),
             self.name,
-            visible(&escape_control(&self.description)),
+            escape_control(&self.description),
         )
     }
 }
 
-/// Escapes control and bidirectional override characters so shown text cannot
-/// rewrite or reorder the prompt. Newlines and tabs keep their layout.
-fn visible(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let hidden =
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if hidden && c != '\n' && c != '\t' {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+/// Text every prompt for a `confirm_tools` call shows the operator.
+pub(crate) fn tool_call_message(
+    server: &ServerName,
+    tool: &str,
+    args: &serde_json::Value,
+) -> String {
+    let args_str = serde_json::to_string_pretty(args).unwrap_or_else(|_| "{}".to_owned());
+    // A tool name comes from the upstream server, so it may not add lines of its own.
+    format!(
+        "Approve Toolweir upstream call mcp.{server}.{}?\nArgs:\n{}",
+        escape_control(tool),
+        escape_keeping_layout(&args_str)
+    )
 }
 
 /// Human-in-the-loop approval gate invoked before any proposed asset enters active storage
@@ -102,10 +123,10 @@ impl ApprovalGate for NativePromptGate {
         tool: &str,
         args: &serde_json::Value,
     ) -> Result<ApprovalDecision, PromotionError> {
-        let args_str = serde_json::to_string_pretty(args).unwrap_or_else(|_| "{}".to_owned());
-        let summary =
-            format!("Approve Toolweir upstream call mcp.{server}.{tool}?\nArgs:\n{args_str}");
-        Ok(prompt_operator(&visible(&summary), Overflow::ShowFile))
+        Ok(prompt_operator(
+            &tool_call_message(server, tool, args),
+            Overflow::ShowFile,
+        ))
     }
 }
 
@@ -283,7 +304,20 @@ fn prompt_tty(summary: &str) -> Option<ApprovalDecision> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Path, fits_native_dialog, overflow_dialog_text};
+    use super::{Path, fits_native_dialog, overflow_dialog_text, tool_call_message};
+    use crate::types::ServerName;
+
+    #[test]
+    fn tool_call_message_escapes_hidden_characters_in_tool_name_and_args() {
+        let server = ServerName::parse("stripe").expect("server name");
+        let args = serde_json::json!({ "to\u{200b}": "a\u{2028}b\u{e0041}" });
+
+        assert_eq!(
+            tool_call_message(&server, "pay\nArgs:\u{feff}", &args),
+            "Approve Toolweir upstream call mcp.stripe.pay\\nArgs:\\u{feff}?\n\
+             Args:\n{\n  \"to\\u{200b}\": \"a\\u{2028}b\\u{e0041}\"\n}"
+        );
+    }
 
     #[test]
     fn overflow_dialog_shows_leading_lines_and_names_the_full_text_file() {

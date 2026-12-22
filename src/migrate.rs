@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -27,6 +28,11 @@ pub enum MigrateError {
     TomlSerialize(#[from] toml::ser::Error),
     #[error("failed to parse existing config.toml: {0}")]
     ExistingConfig(#[from] toml::de::Error),
+    #[error("cannot add servers to {path} without rewriting it: {source}")]
+    Append {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
     #[error("failed to write file: {0}")]
     Write(#[from] crate::store::AssetError),
 }
@@ -93,36 +99,47 @@ pub fn parse_mcp_client_config(raw: &str) -> Result<MigrationPlan, MigrateError>
     Err(MigrateError::UnsupportedShape)
 }
 
-/// Applies `plan` non-destructively to `config.toml` and `.env.schema`.
+/// Applies `plan` non-destructively to `config.toml` and `.env.schema`. An existing
+/// `config.toml` is only appended to, so its comments and unknown keys stay.
 pub fn apply_migration(
     paths: &AppPaths,
     plan: &MigrationPlan,
 ) -> Result<ApplySummary, MigrateError> {
     let cfg_path = paths.config_file();
-    let mut cfg = if cfg_path.exists() {
-        let raw = fs::read_to_string(&cfg_path).map_err(|source| MigrateError::Read {
-            path: cfg_path.clone(),
-            source,
-        })?;
-        toml::from_str::<ToolweirConfig>(&raw)?
+    let existing = if cfg_path.exists() {
+        Some(
+            fs::read_to_string(&cfg_path).map_err(|source| MigrateError::Read {
+                path: cfg_path.clone(),
+                source,
+            })?,
+        )
     } else {
-        ToolweirConfig::default()
+        None
+    };
+    let cfg = match &existing {
+        Some(raw) => toml::from_str::<ToolweirConfig>(raw)?,
+        None => ToolweirConfig::default(),
     };
 
-    let mut added_servers = Vec::new();
+    let mut added = BTreeMap::new();
     let mut skipped_existing = Vec::new();
     for (name, server_cfg) in &plan.servers {
         if cfg.servers.contains_key(name) {
             skipped_existing.push(name.clone());
             continue;
         }
-        cfg.servers.insert(name.clone(), server_cfg.clone());
-        added_servers.push(name.clone());
+        added.insert(name.clone(), server_cfg.clone());
     }
+    let added_servers = added.keys().cloned().collect();
 
-    if !added_servers.is_empty() || !cfg_path.exists() {
-        let rendered = toml::to_string_pretty(&cfg)?;
-        atomic_write(&cfg_path, rendered.as_bytes())?;
+    match existing {
+        None => {
+            let mut cfg = cfg;
+            cfg.servers.extend(added);
+            atomic_write(&cfg_path, toml::to_string_pretty(&cfg)?.as_bytes())?;
+        }
+        Some(raw) if !added.is_empty() => append_servers(&cfg_path, raw, added)?,
+        Some(_) => {}
     }
 
     let added_env_keys = merge_env_schema(paths, &plan.env_schema_keys)?;
@@ -131,6 +148,32 @@ pub fn apply_migration(
         skipped_existing,
         added_env_keys,
     })
+}
+
+fn append_servers(
+    cfg_path: &Path,
+    mut raw: String,
+    servers: BTreeMap<ServerName, UpstreamServerConfig>,
+) -> Result<(), MigrateError> {
+    #[derive(Serialize)]
+    struct Servers {
+        servers: BTreeMap<ServerName, UpstreamServerConfig>,
+    }
+
+    if !raw.is_empty() {
+        if !raw.ends_with('\n') {
+            raw.push('\n');
+        }
+        raw.push('\n');
+    }
+    raw.push_str(&toml::to_string_pretty(&Servers { servers })?);
+    // An inline `servers = {...}` table cannot be extended by appending.
+    toml::from_str::<ToolweirConfig>(&raw).map_err(|source| MigrateError::Append {
+        path: cfg_path.to_path_buf(),
+        source,
+    })?;
+    atomic_write(cfg_path, raw.as_bytes())?;
+    Ok(())
 }
 
 fn merge_env_schema(
@@ -195,6 +238,12 @@ fn convert_claude_entry(
         skipped.push(format!("{raw_name}: skipped self-reference"));
         return;
     }
+    if servers.contains_key(&name) {
+        skipped.push(format!(
+            "{raw_name}: another server already uses the name '{name}'"
+        ));
+        return;
+    }
     let Some(obj) = spec.as_object() else {
         skipped.push(format!("{raw_name}: expected object"));
         return;
@@ -240,6 +289,12 @@ fn convert_opencode_entry(
     };
     if name.as_str() == "toolweir" {
         skipped.push(format!("{raw_name}: skipped self-reference"));
+        return;
+    }
+    if servers.contains_key(&name) {
+        skipped.push(format!(
+            "{raw_name}: another server already uses the name '{name}'"
+        ));
         return;
     }
     let Some(obj) = spec.as_object() else {
@@ -340,9 +395,7 @@ fn extract_sanitized_env(
         let secret_key = is_sensitive_key(k)
             && (!raw.contains("${") || (has_literal(raw) && !raw.contains("://")));
         let value = if secret_key {
-            let var_name = to_env_var_name(k, server);
-            env_keys.insert(var_name.clone());
-            format!("${{{var_name}}}")
+            new_placeholder(server, k, env_keys)
         } else {
             scrub_value(server, k, raw, env_keys)
         };
@@ -368,16 +421,11 @@ fn extract_sanitized_headers(
             out.insert(k.clone(), raw.to_owned());
             continue;
         }
-        let var_name = format!(
-            "{}_{}",
-            server.to_ascii_uppercase(),
-            to_env_var_name(k, server)
-        );
-        env_keys.insert(var_name.clone());
+        let placeholder = new_placeholder(server, k, env_keys);
         if k.eq_ignore_ascii_case("authorization") && raw.starts_with("Bearer ") {
-            out.insert(k.clone(), format!("Bearer ${{{var_name}}}"));
+            out.insert(k.clone(), format!("Bearer {placeholder}"));
         } else {
-            out.insert(k.clone(), format!("${{{var_name}}}"));
+            out.insert(k.clone(), placeholder);
         }
     }
     out
@@ -404,13 +452,16 @@ const TOKEN_PREFIXES: [&str; 18] = [
     "hf_",
 ];
 
-/// Adds an unused `{SERVER}_{HINT}` key to `env_keys` and returns its placeholder.
+/// Adds an unused `{SERVER}_{HINT}` key (`HINT` alone when it already starts with the
+/// server name) to `env_keys` and returns its placeholder.
 fn new_placeholder(server: &str, hint: &str, env_keys: &mut BTreeSet<String>) -> String {
-    let base = format!(
-        "{}_{}",
-        server.to_ascii_uppercase(),
-        to_env_var_name(hint, server)
-    );
+    let hint = to_env_var_name(hint, server);
+    let scope = format!("{}_", server.to_ascii_uppercase());
+    let base = if hint.starts_with(&scope) {
+        hint
+    } else {
+        format!("{scope}{hint}")
+    };
     let mut var_name = base.clone();
     let mut n = 1;
     while env_keys.contains(&var_name) {

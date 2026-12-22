@@ -18,8 +18,8 @@ use rmcp::transport::streamable_http_client::{
 use rmcp::{ErrorData as McpError, ServiceExt};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::write_private;
 use crate::config::HTTP_TOKEN_ENV;
-use crate::store::atomic_write;
 use crate::types::AppPaths;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,12 +62,7 @@ pub fn load_daemon_record(paths: &AppPaths) -> anyhow::Result<Option<DaemonRecor
 pub fn save_daemon_record(paths: &AppPaths, rec: &DaemonRecord) -> anyhow::Result<()> {
     let path = daemon_state_file(paths);
     let bytes = serde_json::to_vec_pretty(rec)?;
-    atomic_write(&path, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    write_private(&path, &bytes)?;
     Ok(())
 }
 
@@ -180,29 +175,59 @@ pub async fn start_daemon(paths: &AppPaths, addr: SocketAddr) -> anyhow::Result<
     )
 }
 
+/// Stops the recorded daemon and removes its record. Returns `false` when there is no record,
+/// or when the recorded pid no longer belongs to the daemon; that process is left running.
 pub fn stop_daemon(paths: &AppPaths) -> anyhow::Result<bool> {
     let Some(rec) = load_daemon_record(paths)? else {
         return Ok(false);
     };
-    let _ = terminate_pid(rec.pid);
-    let _ = fs::remove_file(daemon_state_file(paths));
-    Ok(true)
+    // A pid is reused after its process exits, so the record alone does not identify it.
+    let is_daemon = process_command_line(rec.pid)
+        .with_context(|| format!("failed to inspect pid {}", rec.pid))?
+        .is_some_and(|line| is_daemon_command_line(&line, rec.addr));
+    if is_daemon {
+        terminate_pid(rec.pid).with_context(|| format!("failed to stop pid {}", rec.pid))?;
+    }
+    fs::remove_file(daemon_state_file(paths))?;
+    Ok(is_daemon)
+}
+
+/// Matches the arguments `start_daemon` spawns the daemon with.
+fn is_daemon_command_line(line: &str, addr: SocketAddr) -> bool {
+    line.contains(" --data-dir ") && line.trim_end().ends_with(&format!(" serve --http {addr}"))
+}
+
+/// Returns `None` when no process has this pid.
+fn process_command_line(pid: u32) -> std::io::Result<Option<String>> {
+    #[cfg(unix)]
+    let output = Command::new("ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()?;
+    #[cfg(not(unix))]
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine"),
+        ])
+        .output()?;
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!line.is_empty()).then_some(line))
 }
 
 fn terminate_pid(pid: u32) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()?;
-        Ok(())
-    }
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()?;
     #[cfg(not(unix))]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status()?;
+    let status = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status()?;
+    if status.success() {
         Ok(())
+    } else {
+        Err(std::io::Error::other(format!("kill exited with {status}")))
     }
 }
 
