@@ -1,4 +1,5 @@
 pub mod scrubber;
+pub mod trust;
 pub mod varlock;
 
 use std::collections::BTreeMap;
@@ -10,6 +11,10 @@ use thiserror::Error;
 use crate::types::{AppPaths, ServerName};
 pub use scrubber::SecretScrubber;
 pub use varlock::{ResolvedSecrets, interpolate_placeholders, interpolate_template, load_secrets};
+
+/// Environment variable carrying the HTTP bearer token. Child processes Toolweir
+/// spawns for other programs (stdio upstreams, varlock) never inherit it.
+pub const HTTP_TOKEN_ENV: &str = "TOOLWEIR_HTTP_TOKEN";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -39,6 +44,8 @@ pub enum ConfigError {
     MissingProxyUrl,
     #[error("unknown profile {0:?} (not defined under [profiles.*] in config.toml)")]
     UnknownProfile(String),
+    #[error(transparent)]
+    Trust(#[from] trust::TrustError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -144,6 +151,83 @@ impl Default for VarlockConfig {
             mode: VarlockMode::Direct,
             proxy_url: None,
             placeholder_prefix: default_placeholder_prefix(),
+        }
+    }
+}
+
+/// `[sandbox]` as written in a profile or project overlay: only the fields it sets
+/// replace the base values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SandboxOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_loop_iterations: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_recursion_limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stack_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_calls: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_log_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_result_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_script_integrity: Option<bool>,
+}
+
+impl SandboxOverride {
+    pub fn apply_to(&self, base: &mut SandboxLimits) {
+        let o = self;
+        base.max_loop_iterations = o.max_loop_iterations.unwrap_or(base.max_loop_iterations);
+        base.max_recursion_limit = o.max_recursion_limit.unwrap_or(base.max_recursion_limit);
+        base.max_stack_size = o.max_stack_size.unwrap_or(base.max_stack_size);
+        base.timeout_ms = o.timeout_ms.unwrap_or(base.timeout_ms);
+        base.upstream_timeout_ms = o.upstream_timeout_ms.unwrap_or(base.upstream_timeout_ms);
+        base.max_concurrent_calls = o.max_concurrent_calls.unwrap_or(base.max_concurrent_calls);
+        base.max_log_bytes = o.max_log_bytes.unwrap_or(base.max_log_bytes);
+        base.max_result_bytes = o.max_result_bytes.unwrap_or(base.max_result_bytes);
+        base.verify_script_integrity = o
+            .verify_script_integrity
+            .unwrap_or(base.verify_script_integrity);
+    }
+}
+
+/// `[varlock]` as written in a project overlay: only the fields it sets replace the
+/// base values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VarlockOverride {
+    #[serde(default)]
+    pub bin: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<VarlockMode>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub placeholder_prefix: Option<String>,
+}
+
+impl VarlockOverride {
+    fn apply_to(self, base: &mut VarlockConfig) {
+        if let Some(bin) = self.bin {
+            base.bin = bin;
+        }
+        if let Some(enabled) = self.enabled {
+            base.enabled = enabled;
+        }
+        if let Some(mode) = self.mode {
+            base.mode = mode;
+        }
+        if let Some(proxy_url) = self.proxy_url {
+            base.proxy_url = Some(proxy_url);
+        }
+        if let Some(prefix) = self.placeholder_prefix {
+            base.placeholder_prefix = prefix;
         }
     }
 }
@@ -316,7 +400,7 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub exclude_servers: Vec<ServerName>,
     #[serde(default)]
-    pub sandbox: Option<SandboxLimits>,
+    pub sandbox: Option<SandboxOverride>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -331,28 +415,59 @@ pub struct ToolweirConfig {
     pub profiles: BTreeMap<String, ProfileConfig>,
 }
 
-/// Loads `config.toml` (or defaults if missing), merges optional project-local `.toolweir.toml`,
-/// applies any active `--profile`, resolves `${VAR}` placeholders via Varlock + env,
-/// and builds a `SecretScrubber` covering all sensitive, substituted, and OAuth token values.
-pub fn load_resolved_config(
-    paths: &AppPaths,
-    env_override: Option<&BTreeMap<String, String>>,
-) -> Result<(ToolweirConfig, SecretScrubber), ConfigError> {
+/// A project `.toolweir.toml`. Unlike `config.toml`, its `[sandbox]` and `[varlock]`
+/// tables override only the fields they set.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ProjectOverlay {
+    #[serde(default)]
+    pub sandbox: SandboxOverride,
+    #[serde(default)]
+    pub varlock: VarlockOverride,
+    #[serde(default)]
+    pub servers: BTreeMap<ServerName, UpstreamServerConfig>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+}
+
+/// Parses overlay text already read by [`trust::read_project`].
+pub fn parse_overlay(overlay: &trust::ProjectFile) -> Result<ProjectOverlay, ConfigError> {
+    toml::from_str(&overlay.text).map_err(|source| ConfigError::ParseToml {
+        path: overlay.path.clone(),
+        source,
+    })
+}
+
+/// Loads `config.toml` (or defaults if missing), merges the project `.toolweir.toml`
+/// when present, and applies any active `--profile`. Placeholders stay unresolved.
+/// Project files that were never approved with `toolweir allow`, or changed since,
+/// fail the whole load.
+pub fn load_raw_config(paths: &AppPaths) -> Result<ToolweirConfig, ConfigError> {
     let cfg_path = paths.config_file();
-    let mut raw_cfg = if cfg_path.exists() {
+    let mut cfg = if cfg_path.exists() {
         read_toml_config(&cfg_path)?
     } else {
         ToolweirConfig::default()
     };
 
-    if let Some(proj_cfg_path) = paths.project_config_file().filter(|p| p.exists()) {
-        let proj_cfg = read_toml_config(&proj_cfg_path)?;
-        merge_project_config(&mut raw_cfg, proj_cfg);
+    let project = trust::load_approved_project(paths)?;
+    if let Some(overlay) = project.as_ref().and_then(|p| p.overlay.as_ref()) {
+        merge_project_config(&mut cfg, parse_overlay(overlay)?);
     }
 
     if let Some(profile_name) = paths.profile.as_deref() {
-        apply_profile(&mut raw_cfg, profile_name)?;
+        apply_profile(&mut cfg, profile_name)?;
     }
+    Ok(cfg)
+}
+
+/// Loads the config as [`load_raw_config`] does, resolves `${VAR}` placeholders via
+/// Varlock + env, and builds a `SecretScrubber` covering all sensitive, substituted,
+/// and OAuth token values.
+pub fn load_resolved_config(
+    paths: &AppPaths,
+    env_override: Option<&BTreeMap<String, String>>,
+) -> Result<(ToolweirConfig, SecretScrubber), ConfigError> {
+    let raw_cfg = load_raw_config(paths)?;
 
     let oauth_tokens = crate::auth::collect_stored_token_secrets(paths);
 
@@ -389,19 +504,11 @@ fn read_toml_config(path: &std::path::Path) -> Result<ToolweirConfig, ConfigErro
     })
 }
 
-fn merge_project_config(base: &mut ToolweirConfig, overlay: ToolweirConfig) {
-    if overlay.sandbox != SandboxLimits::default() {
-        base.sandbox = overlay.sandbox;
-    }
-    if overlay.varlock != VarlockConfig::default() {
-        base.varlock = overlay.varlock;
-    }
-    for (name, server) in overlay.servers {
-        base.servers.insert(name, server);
-    }
-    for (name, profile) in overlay.profiles {
-        base.profiles.insert(name, profile);
-    }
+fn merge_project_config(base: &mut ToolweirConfig, overlay: ProjectOverlay) {
+    overlay.sandbox.apply_to(&mut base.sandbox);
+    overlay.varlock.apply_to(&mut base.varlock);
+    base.servers.extend(overlay.servers);
+    base.profiles.extend(overlay.profiles);
 }
 
 fn apply_profile(cfg: &mut ToolweirConfig, profile_name: &str) -> Result<(), ConfigError> {
@@ -419,8 +526,8 @@ fn apply_profile(cfg: &mut ToolweirConfig, profile_name: &str) -> Result<(), Con
         cfg.servers
             .retain(|name, _| !profile.exclude_servers.iter().any(|ex| ex == name));
     }
-    if let Some(sandbox_override) = profile.sandbox {
-        cfg.sandbox = sandbox_override;
+    if let Some(sandbox_override) = &profile.sandbox {
+        sandbox_override.apply_to(&mut cfg.sandbox);
     }
     Ok(())
 }

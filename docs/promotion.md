@@ -17,9 +17,9 @@ await toolweir.propose({
 });
 ```
 
-`toolweir.propose(...)` never writes directly to `scripts/` or `skills/`. It triggers an MCP `elicitation/create` prompt in the client, falling back to a macOS confirmation dialog or interactive TTY prompt when the client does not advertise elicitation, and failing closed to staging when non-interactive:
+`toolweir.propose(...)` never writes directly to `scripts/` or `skills/`. The approval prompt carries the full code and instructions, with control and bidirectional override characters escaped. It triggers an MCP `elicitation/create` prompt in the client, falling back to a macOS confirmation dialog or interactive TTY prompt when the client does not advertise elicitation, and failing closed to staging when non-interactive. A proposal too long for the macOS dialog skips it, so without a TTY it stays in staging for `toolweir review`:
 
-- **Approved**: writes atomically to `scripts/` and/or `skills/` and re-indexes search immediately so the asset is callable on the very next turn.
+- **Approved**: writes atomically to `scripts/` and/or `skills/` and re-indexes search immediately so the asset is callable on the very next turn. If any step fails, the previously active files are restored.
 - **Declined or Deferred**: writes a draft to `staging/<name>.json`. `execute` never loads from `staging/`.
 
 ## Manual Review
@@ -36,7 +36,7 @@ toolweir review sync_invoices --discard
 ## Asset Formats
 
 - **Script (`kind: "script"`)**: `<name>.toml` (typed `inputs` schema and `requires_mcp` dependency list) paired with `<name>.js`, callable via `await scripts.<name>(args)`.
-- **Skill (`kind: "skill"`)**: `<name>.md` with YAML frontmatter (`name`, `description`, optional `requires_mcp`) and a markdown playbook body.
+- **Skill (`kind: "skill"`)**: `<name>.md` with YAML frontmatter (`name`, `description` as a double-quoted escaped string, optional `requires_mcp`) and a markdown playbook body.
 - **Both (`kind: "both"`)**: deterministic script files paired with a markdown skill explaining when and how to invoke `scripts.<name>(args)`.
 
 ## Versioning & Rollback

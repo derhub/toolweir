@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use boa_engine::job::NativeAsyncJob;
-use boa_engine::object::ObjectInitializer;
 use boa_engine::object::builtins::JsPromise;
+use boa_engine::object::{FunctionObjectBuilder, ObjectInitializer};
 use boa_engine::property::Attribute;
 use boa_engine::{
-    Context, JsArgs, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction, Source,
-    js_string,
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue, NativeFunction,
+    Source, js_string,
 };
 use serde_json::Value;
 
@@ -320,24 +320,85 @@ pub fn register_script_bindings(
     available_servers: &BTreeSet<ServerName>,
     call_log: Rc<RefCell<Vec<String>>>,
 ) -> JsResult<()> {
-    let mut scripts_init = ObjectInitializer::new(ctx);
+    let wrap = ctx.eval(Source::from_bytes(SCRIPT_WRAPPER))?;
+    let wrap = wrap
+        .as_callable()
+        .ok_or_else(|| JsNativeError::typ().with_message("script wrapper is not callable"))?;
 
+    let mut bindings = Vec::with_capacity(active_scripts.len());
     for script in active_scripts {
-        let func = build_script_fn(script, available_servers, Rc::clone(&call_log));
-        scripts_init.function(func, JsString::from(script.manifest.name.as_str()), 1);
+        let name = JsString::from(script.manifest.name.as_str());
+        let func = match compile_script_body(&script.code, ctx) {
+            Ok(body) => {
+                let enter = build_script_fn(script, available_servers, Rc::clone(&call_log), None)
+                    .to_js_function(ctx.realm());
+                wrap.call(
+                    &JsValue::undefined(),
+                    &[enter.into(), body.into(), name.clone().into()],
+                    ctx,
+                )?
+            }
+            // A script that does not compile keeps failing only when called.
+            Err(_) => {
+                let deferred = Some(script.code.clone());
+                FunctionObjectBuilder::new(
+                    ctx.realm(),
+                    build_script_fn(script, available_servers, Rc::clone(&call_log), deferred),
+                )
+                .name(name.clone())
+                .length(1)
+                .build()
+                .into()
+            }
+        };
+        bindings.push((name, func));
     }
 
+    let mut scripts_init = ObjectInitializer::new(ctx);
+    for (name, func) in bindings {
+        scripts_init.property(name, func, Attribute::WRITABLE | Attribute::CONFIGURABLE);
+    }
     let scripts_obj = scripts_init.build();
     ctx.register_global_property(js_string!("scripts"), scripts_obj, Attribute::READONLY)
 }
 
+/// Builds `scripts.<name>` as a JS function so the script body runs in the
+/// caller's frame, under the caller's evaluation budget. A native function
+/// would run it in a nested, unbudgeted VM loop that the timeout cannot stop.
+const SCRIPT_WRAPPER: &str = r#"(enter, body, name) => {
+    const call = function (args) { return body(enter(args)); };
+    Object.defineProperty(call, "name", { value: name });
+    return call;
+}"#;
+
+/// Compiles a script into `async function (args)` through the `AsyncFunction`
+/// constructor, which parses the code as a function body on its own, so it
+/// cannot close the function and run at registration.
+fn compile_script_body(code: &str, ctx: &mut Context) -> JsResult<JsObject> {
+    let body = format!("{code}\nif (typeof run === 'function') {{ return await run(args); }}");
+    let ctor = ctx
+        .intrinsics()
+        .constructors()
+        .async_function()
+        .constructor();
+    ctor.construct(
+        &[js_string!("args").into(), JsString::from(body).into()],
+        None,
+        ctx,
+    )
+}
+
+/// Native half of `scripts.<name>`: checks servers and inputs, records the
+/// call, and returns the validated arguments for the compiled body. With
+/// `deferred_code` it instead evaluates that code itself, which is how a
+/// script that did not compile reports its error at call time.
 fn build_script_fn(
     script: &ScriptAsset,
     available_servers: &BTreeSet<ServerName>,
     call_log: Rc<RefCell<Vec<String>>>,
+    deferred_code: Option<String>,
 ) -> NativeFunction {
     let name = script.manifest.name.clone();
-    let code = script.code.clone();
     let inputs = script.manifest.inputs.clone();
     let missing: Vec<String> = script
         .manifest
@@ -366,6 +427,9 @@ fn build_script_fn(
 
             call_log.borrow_mut().push(format!("scripts.{name}"));
 
+            let Some(code) = &deferred_code else {
+                return JsValue::from_json(&arg_json, ctx);
+            };
             let arg_literal = serde_json::to_string(&arg_json).map_err(|e| {
                 JsNativeError::error().with_message(format!("serialize script args: {e}"))
             })?;

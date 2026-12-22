@@ -46,13 +46,22 @@ toolweir serve
 Or serve Streamable HTTP/SSE locally on loopback:
 
 ```bash
-toolweir serve --http 127.0.0.1:8787 --bearer-token "$TOOLWEIR_HTTP_TOKEN"
+export TOOLWEIR_HTTP_TOKEN="$(openssl rand -hex 32)"
+toolweir serve --http 127.0.0.1:8787
 ```
+
+Clients send `Authorization: Bearer <token>` to `/mcp`; `GET /healthz` needs no token. Set the token through `TOOLWEIR_HTTP_TOKEN` rather than `--bearer-token`, which other local users can read in the process list.
+
+- An empty token is an error. Leave the variable unset to serve loopback without authentication.
+- Stdio upstream servers and the Varlock binary do not inherit `TOOLWEIR_HTTP_TOKEN`.
+- Binding a non-loopback address requires both `--allow-non-loopback` and a token. Traffic is plain HTTP, so put TLS in front of it on an untrusted network.
+- On loopback only `localhost`, `127.0.0.1`, and `::1` are accepted as the `Host` header. A non-loopback bind accepts any `Host`, and relies on the token.
 
 ## Why toolweir
 
 - **Minimal context footprint**: upstream schemas stay indexed locally in SQLite FTS5; intermediate payloads stay inside the JS sandbox.
-- **Sandboxed by default**: every `execute` call runs in a fresh isolated JS context with loop, stack, and wall-clock timeout limits, with no filesystem, `process.env`, or arbitrary network globals.
+- **Sandboxed by default**: every `execute` call runs in a fresh isolated JS context with loop, stack, and wall-clock timeout limits, with no filesystem, `process.env`, or arbitrary network globals. The wall-clock timeout ends code only where it yields; see [Caveats](docs/architecture.md#caveats).
+- **Approved project files**: a repo's `.toolweir.toml`, `.toolweir/scripts/`, and `.toolweir/skills/` load only after `toolweir allow` shows and approves them, and stop loading when any of them changes.
 - **No plaintext secrets**: integrates with [Varlock](https://varlock.dev) (`direct` or `proxy` egress mode) and redacts any echoed secret before output reaches the LLM.
 - **Human-gated promotion**: approve repeated workflows into reusable scripts or skills in-chat, or quarantine drafts in `staging/` for `toolweir review`.
 - **Live hot-reload**: edit `config.toml`, `scripts/`, or `skills/` without restarting `toolweir serve`.

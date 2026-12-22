@@ -41,7 +41,7 @@ fn non_loopback_bind_is_refused_unless_opted_in() {
     validate_bind_addr(&HttpBindConfig {
         addr: any_addr,
         allow_non_loopback: true,
-        bearer_token: None,
+        bearer_token: Some("lan_token".to_owned()),
     })
     .expect("must allow with opt-in");
 

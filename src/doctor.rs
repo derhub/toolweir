@@ -3,7 +3,9 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::config::{SecretScrubber, ToolweirConfig, VarlockMode, load_resolved_config};
+use crate::config::{
+    HTTP_TOKEN_ENV, SecretScrubber, ToolweirConfig, VarlockMode, load_resolved_config,
+};
 use crate::store::{Store, load_active_scripts, load_active_skills};
 use crate::types::AppPaths;
 use crate::upstream::UpstreamConnector;
@@ -125,7 +127,11 @@ fn check_varlock(cfg: &ToolweirConfig) -> CheckResult {
         };
     }
 
-    match Command::new(&cfg.varlock.bin).arg("--version").output() {
+    match Command::new(&cfg.varlock.bin)
+        .arg("--version")
+        .env_remove(HTTP_TOKEN_ENV)
+        .output()
+    {
         Ok(out) if out.status.success() => CheckResult {
             name: "varlock".to_owned(),
             status: CheckStatus::Ok,

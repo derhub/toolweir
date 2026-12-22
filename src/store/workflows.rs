@@ -156,12 +156,12 @@ pub enum RunOutcome {
     Suspended,
 }
 
-/// Renders control characters as Rust escapes, so a stored name cannot drive the
-/// terminal it is printed on.
+/// Renders control and bidirectional override characters as Rust escapes, so a stored
+/// name cannot drive or reorder the terminal it is printed on.
 pub fn escape_control(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
+        if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
             out.extend(c.escape_default());
         } else {
             out.push(c);

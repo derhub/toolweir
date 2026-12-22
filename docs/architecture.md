@@ -20,5 +20,12 @@
 
 ## Caveats
 
+- `[sandbox] timeout_ms` is enforced only where the JS context yields to the runtime, because [Boa](https://github.com/boa-dev/boa) 0.22 offers no interrupt handle, only a budgeted async evaluation of a script. The timeout ends:
+  - the first synchronous segment of the code (everything before its first `await`), including nested JS function calls and `scripts.<name>()` calls (a script body is compiled as a JS function and runs in the caller's frame up to its own first `await`), which yields every few thousand VM instructions;
+  - a promise job queue that keeps refilling itself, which yields between batches of jobs;
+  - pending `mcp.*` and other host calls.
+
+  It cannot end a single synchronous stretch that runs after the first `await` (inside a promise job) or inside a native callback such as an `Array.prototype.forEach` callback, a getter, or a generator step: Boa runs those to completion without yielding. Such a stretch is bounded only by `max_loop_iterations` (counted per call frame, so loops in nested function calls multiply) and `max_recursion_limit`; until it returns, `execute` does not return and a workflow lease can expire while the run is still live.
+
 - Local Streamable HTTP/SSE serves `/mcp` over loopback by default; place a TLS-terminating reverse proxy in front of `toolweir` if exposing it beyond localhost.
 - When `varlock` is not installed on `PATH` in `mode = "direct"`, `toolweir` falls back to process environment variables and still errors at startup if any `${VAR_NAME}` referenced in `config.toml` is missing.

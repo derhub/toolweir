@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::config::trust::{ProjectFiles, TrustError, load_approved_project};
 use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
 
 #[derive(Debug, Error)]
@@ -28,6 +29,8 @@ pub enum AssetError {
     SkillFrontmatter { path: PathBuf, reason: String },
     #[error(transparent)]
     InvalidIdentifier(#[from] IdentifierError),
+    #[error(transparent)]
+    Trust(#[from] TrustError),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,13 +116,14 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AssetError> {
     Ok(())
 }
 
-/// Loads all operator-approved scripts from global `scripts/` and optional project
-/// `.toolweir/scripts/` (project overrides global on name collision; never loads `staging/`).
+/// Loads all operator-approved scripts from global `scripts/` and, once approved with
+/// `toolweir allow`, project `.toolweir/scripts/` (project overrides global on name
+/// collision; never loads `staging/`). Unapproved or changed project files fail the load.
 pub fn load_active_scripts(paths: &AppPaths) -> Result<Vec<ScriptAsset>, AssetError> {
     let mut by_name: BTreeMap<AssetName, ScriptAsset> = BTreeMap::new();
     load_scripts_from_dir(&paths.scripts_dir(), &mut by_name)?;
-    if let Some(proj_dir) = paths.project_scripts_dir() {
-        load_scripts_from_dir(&proj_dir, &mut by_name)?;
+    if let Some(project) = load_approved_project(paths)? {
+        load_project_scripts(&project, &mut by_name)?;
     }
     Ok(by_name.into_values().collect())
 }
@@ -148,11 +152,7 @@ fn load_scripts_from_dir(
             path: path.clone(),
             source,
         })?;
-        let manifest: ScriptManifest =
-            toml::from_str(&toml_text).map_err(|source| AssetError::Toml {
-                path: path.clone(),
-                source,
-            })?;
+        let manifest = parse_script_manifest(&path, &toml_text)?;
         let js_path = path.with_extension("js");
         let code = fs::read_to_string(&js_path).map_err(|source| AssetError::Io {
             path: js_path,
@@ -163,13 +163,52 @@ fn load_scripts_from_dir(
     Ok(())
 }
 
-/// Loads all operator-approved skills from global `skills/` and optional project
-/// `.toolweir/skills/` (project overrides global on name collision; never loads `staging/`).
+/// Loads scripts from the approved project bytes, never re-reading the files.
+fn load_project_scripts(
+    project: &ProjectFiles,
+    out: &mut BTreeMap<AssetName, ScriptAsset>,
+) -> Result<(), AssetError> {
+    let by_path: BTreeMap<&Path, &str> = project
+        .scripts
+        .iter()
+        .map(|f| (f.path.as_path(), f.text.as_str()))
+        .collect();
+    for (path, toml_text) in &by_path {
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let manifest = parse_script_manifest(path, toml_text)?;
+        let js_path = path.with_extension("js");
+        let Some(code) = by_path.get(js_path.as_path()) else {
+            return Err(AssetError::Io {
+                path: js_path,
+                source: std::io::ErrorKind::NotFound.into(),
+            });
+        };
+        let code = (*code).to_owned();
+        out.insert(manifest.name.clone(), ScriptAsset { manifest, code });
+    }
+    Ok(())
+}
+
+fn parse_script_manifest(path: &Path, toml_text: &str) -> Result<ScriptManifest, AssetError> {
+    toml::from_str(toml_text).map_err(|source| AssetError::Toml {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+/// Loads all operator-approved skills from global `skills/` and, once approved with
+/// `toolweir allow`, project `.toolweir/skills/` (project overrides global on name
+/// collision; never loads `staging/`). Unapproved or changed project files fail the load.
 pub fn load_active_skills(paths: &AppPaths) -> Result<Vec<SkillAsset>, AssetError> {
     let mut by_name: BTreeMap<AssetName, SkillAsset> = BTreeMap::new();
     load_skills_from_dir(&paths.skills_dir(), &mut by_name)?;
-    if let Some(proj_dir) = paths.project_skills_dir() {
-        load_skills_from_dir(&proj_dir, &mut by_name)?;
+    if let Some(project) = load_approved_project(paths)? {
+        for file in &project.skills {
+            let skill = parse_skill_markdown(&file.path, &file.text)?;
+            by_name.insert(skill.name.clone(), skill);
+        }
     }
     Ok(by_name.into_values().collect())
 }
@@ -233,10 +272,14 @@ pub fn parse_skill_markdown(path: &Path, raw: &str) -> Result<SkillAsset, AssetE
         let Some((key, val)) = line.split_once(':') else {
             continue;
         };
-        let val = val.trim().trim_matches('"').trim_matches('\'');
+        let quoted = val.trim();
+        let val = quoted.trim_matches('"').trim_matches('\'');
         match key.trim() {
             "name" => name_raw = Some(val.to_owned()),
-            "description" => description = val.to_owned(),
+            // Rendered descriptions are JSON strings; hand-written ones may not be.
+            "description" => {
+                description = serde_json::from_str(quoted).unwrap_or_else(|_| val.to_owned());
+            }
             "requires_mcp" => requires_mcp.extend(parse_requires_mcp_list(val)?),
             _ => {}
         }
@@ -278,11 +321,12 @@ pub fn render_skill_markdown(skill: &SkillAsset) -> String {
     } else {
         format!("requires_mcp: [{}]\n", reqs.join(", "))
     };
-    let desc_escaped = skill.description.replace('"', "\\\"");
+    // A JSON string is a double-quoted YAML scalar that cannot span lines.
+    let description = serde_json::Value::from(skill.description.as_str());
     format!(
-        "---\nname: {}\ndescription: \"{}\"\n{}---\n\n{}\n",
+        "---\nname: {}\ndescription: {}\n{}---\n\n{}\n",
         skill.name,
-        desc_escaped,
+        description,
         req_line,
         skill.body.trim()
     )
@@ -299,7 +343,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn script_hashes_file(paths: &AppPaths) -> PathBuf {
+pub(crate) fn script_hashes_file(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("script_hashes.json")
 }
 

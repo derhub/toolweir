@@ -65,7 +65,7 @@ Use `ctx.waitForSignal` for approvals that outlive one call. A `ctx.run` that al
 - A pending `ctx.run` is not re-run on resume. The run stays suspended on it until `toolweir workflow resolve <runId> <name>` settles it.
 - A pending `ctx.sleep` whose wake time has passed resolves to `undefined` on the next call that reaches it.
 - Each `execute` gets its own `[sandbox] timeout_ms` budget. Replayed steps are instant, so the budget covers new steps. A timeout while a `ctx.run` is in flight leaves that step pending, and the run stays suspended on it.
-- A claim lease is `timeout_ms + 5000` ms. A second `execute` on the same `runId` while the lease is held fails with "executing in another call; retry after it returns". After expiry, a new call can reclaim the run; the older call's new journal writes then fail.
+- A claim lease is `timeout_ms + 5000` ms. A second `execute` on the same `runId` while the lease is held fails with "executing in another call; retry after it returns". After expiry, a new call can reclaim the run; the older call's new journal writes then fail. The timeout cannot end a long synchronous stretch after the first `await` (see the timeout caveat in [Architecture](architecture.md)), so such a stretch can outlive the lease.
 
 ## Failure and cancellation
 

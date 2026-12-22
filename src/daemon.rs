@@ -17,8 +17,8 @@ use rmcp::transport::streamable_http_client::{
 };
 use rmcp::{ErrorData as McpError, ServiceExt};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
+use crate::config::HTTP_TOKEN_ENV;
 use crate::store::atomic_write;
 use crate::types::AppPaths;
 
@@ -126,7 +126,7 @@ pub async fn start_daemon(paths: &AppPaths, addr: SocketAddr) -> anyhow::Result<
     }
 
     let exe = std::env::current_exe().context("failed to locate toolweir executable")?;
-    let token = generate_bearer_token();
+    let token = generate_bearer_token().context("failed to generate the daemon bearer token")?;
     let log_path = daemon_log_file(paths);
     if let Some(parent) = log_path.parent() {
         fs::create_dir_all(parent)?;
@@ -150,13 +150,9 @@ pub async fn start_daemon(paths: &AppPaths, addr: SocketAddr) -> anyhow::Result<
     if let Some(profile) = &paths.profile {
         cmd.args(["--profile", profile]);
     }
-    cmd.args([
-        "serve",
-        "--http",
-        &addr.to_string(),
-        "--bearer-token",
-        &token,
-    ]);
+    cmd.args(["serve", "--http", &addr.to_string()]);
+    // Not argv: any local user can read it with `ps`.
+    cmd.env(HTTP_TOKEN_ENV, &token);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
@@ -265,17 +261,17 @@ impl ServerHandler for DaemonProxyHandler {
     }
 }
 
-fn generate_bearer_token() -> String {
-    let seed = format!(
-        "{:?}-{}-{}",
-        SystemTime::now(),
-        std::process::id(),
-        std::thread::current().name().unwrap_or("main")
-    );
-    let digest = Sha256::digest(seed.as_bytes());
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write;
+fn generate_bearer_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+    Ok(bearer_token_hex(&bytes))
+}
+
+fn bearer_token_hex(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
@@ -286,4 +282,34 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bearer_token_hex, generate_bearer_token};
+
+    #[test]
+    fn bearer_token_is_the_lowercase_hex_of_its_32_bytes() {
+        let bytes: [u8; 32] = std::array::from_fn(|i| (i * 8) as u8);
+
+        assert_eq!(
+            bearer_token_hex(&bytes),
+            "0008101820283038404850586068707880889098a0a8b0b8c0c8d0d8e0e8f0f8"
+        );
+    }
+
+    #[test]
+    fn generated_tokens_are_64_hex_chars_and_differ() {
+        let first = generate_bearer_token().expect("token");
+        let second = generate_bearer_token().expect("token");
+
+        assert_eq!(
+            (
+                first.len(),
+                first.chars().all(|c| c.is_ascii_hexdigit()),
+                first == second
+            ),
+            (64, true, false)
+        );
+    }
 }

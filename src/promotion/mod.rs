@@ -2,7 +2,8 @@ pub mod approval;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use thiserror::Error;
 
 pub use approval::{ApprovalGate, NativePromptGate};
 
+use crate::store::assets::script_hashes_file;
 use crate::store::{
     AssetError, InputParamSpec, ScriptManifest, SkillAsset, Store, StoreError, atomic_write,
     load_active_scripts, load_active_skills, record_script_hash, render_skill_markdown,
@@ -31,6 +33,11 @@ pub enum PromotionError {
     Store(#[from] StoreError),
     #[error("staged proposal {0} not found")]
     StagedNotFound(AssetName),
+    #[error("{cause}; restoring the previous files also failed: {restore}")]
+    RollbackFailed {
+        cause: Box<PromotionError>,
+        restore: AssetError,
+    },
     #[error("TOML serialization failed: {0}")]
     TomlSer(#[from] toml::ser::Error),
     #[error("JSON serialization failed: {0}")]
@@ -95,6 +102,9 @@ pub enum PromotionOutcome {
         reason: Option<String>,
     },
 }
+
+/// A file path with its previous content; `None` when it did not exist.
+type FileBackup = (PathBuf, Option<Vec<u8>>);
 
 /// Validates proposals, enforces the human approval gate, writes atomically, and updates FTS5.
 pub struct Promoter {
@@ -182,8 +192,57 @@ impl Promoter {
     }
 
     /// Commits an already-approved proposal (used by `submit` on approval and `toolweir review`).
+    /// On error the previously active files are restored.
     pub fn commit_active(&self, proposal: &Proposal) -> Result<Vec<PathBuf>, PromotionError> {
         Self::validate(proposal)?;
+        let backup = self.backup_targets(proposal)?;
+        self.write_and_index(proposal).map_err(|cause| {
+            match backup
+                .iter()
+                .try_for_each(|(path, content)| restore_file(path, content.as_deref()))
+            {
+                Ok(()) => cause,
+                Err(restore) => PromotionError::RollbackFailed {
+                    cause: Box::new(cause),
+                    restore,
+                },
+            }
+        })
+    }
+
+    /// Current content of every file `proposal` may write.
+    fn backup_targets(&self, proposal: &Proposal) -> Result<Vec<FileBackup>, PromotionError> {
+        let name = &proposal.name;
+        let script = || {
+            let dir = self.paths.scripts_dir();
+            vec![
+                dir.join(format!("{name}.toml")),
+                dir.join(format!("{name}.js")),
+                script_hashes_file(&self.paths),
+            ]
+        };
+        let skill = || self.paths.skills_dir().join(format!("{name}.md"));
+        let targets = match proposal.kind {
+            ProposalKind::Script { .. } => script(),
+            ProposalKind::Skill { .. } => vec![skill()],
+            ProposalKind::Both { .. } => {
+                let mut targets = script();
+                targets.push(skill());
+                targets
+            }
+        };
+
+        targets
+            .into_iter()
+            .map(|path| match fs::read(&path) {
+                Ok(content) => Ok((path, Some(content))),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((path, None)),
+                Err(source) => Err(AssetError::Io { path, source }.into()),
+            })
+            .collect()
+    }
+
+    fn write_and_index(&self, proposal: &Proposal) -> Result<Vec<PathBuf>, PromotionError> {
         let mut written = Vec::new();
 
         match &proposal.kind {
@@ -201,8 +260,8 @@ impl Promoter {
 
         // Immediately refresh FTS5 index so the promoted asset is available on the next search.
         let scripts = load_active_scripts(&self.paths)?;
-        self.store.replace_scripts(&scripts)?;
         let skills = load_active_skills(&self.paths)?;
+        self.store.replace_scripts(&scripts)?;
         self.store.replace_skills(&skills)?;
 
         Ok(written)
@@ -341,4 +400,17 @@ impl Promoter {
         fs::remove_file(&path).map_err(|source| AssetError::Io { path, source })?;
         Ok(())
     }
+}
+
+fn restore_file(path: &Path, content: Option<&[u8]>) -> Result<(), AssetError> {
+    let Some(content) = content else {
+        return match fs::remove_file(path) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(AssetError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+            _ => Ok(()),
+        };
+    };
+    atomic_write(path, content)
 }

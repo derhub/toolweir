@@ -43,6 +43,7 @@ pub fn load_secrets(
     let output = match Command::new(varlock_bin)
         .args(["load", "--format", "json"])
         .current_dir(work_dir)
+        .env_remove(super::HTTP_TOKEN_ENV)
         .output()
     {
         Ok(out) => out,

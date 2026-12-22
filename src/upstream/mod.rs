@@ -17,7 +17,7 @@ use thiserror::Error;
 use tokio::process::Command;
 
 use crate::auth::load_valid_access_token;
-use crate::config::{OAuthConfig, UpstreamServerConfig, UpstreamTransport};
+use crate::config::{HTTP_TOKEN_ENV, OAuthConfig, UpstreamServerConfig, UpstreamTransport};
 use crate::store::{CachedToolRecord, ToolIndexEntry};
 use crate::types::{AppPaths, ServerName};
 pub use circuit::{CircuitBreaker, RateLimiter};
@@ -428,7 +428,7 @@ async fn connect_stdio(
     let cmd_args = args.to_vec();
     let cmd_env = env.clone();
     let transport = TokioChildProcess::new(Command::new(command).configure(|cmd| {
-        cmd.args(&cmd_args);
+        cmd.args(&cmd_args).env_remove(HTTP_TOKEN_ENV);
         for (k, v) in &cmd_env {
             cmd.env(k, v);
         }

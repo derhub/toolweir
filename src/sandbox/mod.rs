@@ -15,7 +15,7 @@ use boa_engine::context::ContextBuilder;
 use boa_engine::job::JobExecutor;
 use boa_engine::object::builtins::JsPromise;
 use boa_engine::vm::RuntimeLimits;
-use boa_engine::{JsValue, Source};
+use boa_engine::{JsValue, Script, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -271,8 +271,12 @@ async fn run_isolated_js(
     ))
 }
 
+/// VM cost units the first synchronous segment of the script runs between
+/// yields to the runtime, which is where the timeout can fire.
+const EVAL_BUDGET: u32 = 16_384;
+
 /// Evaluates the user code and runs its jobs until they drain, the executor
-/// stops, or the timeout fires.
+/// stops, or the timeout fires. The timeout covers evaluation as well as jobs.
 async fn drive_js(
     ctx: &mut boa_engine::Context,
     input: &IsolatedRunInput,
@@ -281,8 +285,33 @@ async fn drive_js(
 ) -> Result<JsPromise, SandboxError> {
     // Wrap user code in an async IIFE so top-level `await` and `return` both work.
     let wrapped = format!("(async () => {{\n{}\n}})()", input.code);
-    let eval_val = ctx
-        .eval(Source::from_bytes(wrapped.as_bytes()))
+    let script = Script::parse(Source::from_bytes(wrapped.as_bytes()), None, ctx)
+        .map_err(|e| SandboxError::JsException(e.to_string()))?;
+
+    let timeout_dur = Duration::from_millis(input.limits.timeout_ms);
+    let driven =
+        tokio::time::timeout(timeout_dur, evaluate_and_run_jobs(ctx, &script, executor)).await;
+
+    driven.unwrap_or_else(|_| {
+        cancel_token.store(true, Ordering::Relaxed);
+        Err(SandboxError::Timeout {
+            timeout_ms: input.limits.timeout_ms,
+        })
+    })
+}
+
+/// Runs the script's first synchronous segment with budgeted yields, then its
+/// jobs. Code that runs inside a job (after the first `await`) or inside a
+/// native callback runs to completion without yielding; see
+/// `docs/architecture.md`.
+async fn evaluate_and_run_jobs(
+    ctx: &mut boa_engine::Context,
+    script: &Script,
+    executor: Rc<TokioJobExecutor>,
+) -> Result<JsPromise, SandboxError> {
+    let eval_val = script
+        .evaluate_async_with_budget(ctx, EVAL_BUDGET)
+        .await
         .map_err(|e| SandboxError::JsException(e.to_string()))?;
 
     let promise = JsPromise::from_object(
@@ -292,22 +321,12 @@ async fn drive_js(
     )
     .map_err(|e| SandboxError::JsException(e.to_string()))?;
 
-    let timeout_dur = Duration::from_millis(input.limits.timeout_ms);
-    let drive_res = {
-        let ctx_cell = RefCell::new(ctx);
-        tokio::time::timeout(timeout_dur, executor.run_jobs_async(&ctx_cell)).await
-    };
-
-    match drive_res {
-        Err(_) => {
-            cancel_token.store(true, Ordering::Relaxed);
-            Err(SandboxError::Timeout {
-                timeout_ms: input.limits.timeout_ms,
-            })
-        }
-        Ok(Err(e)) => Err(SandboxError::JsException(e.to_string())),
-        Ok(Ok(())) => Ok(promise),
-    }
+    let ctx_cell = RefCell::new(ctx);
+    executor
+        .run_jobs_async(&ctx_cell)
+        .await
+        .map_err(|e| SandboxError::JsException(e.to_string()))?;
+    Ok(promise)
 }
 
 fn build_sandbox_context(

@@ -35,8 +35,15 @@ impl TokioJobExecutor {
         self.generic_jobs.borrow_mut().clear();
     }
 
-    fn drain_sync_jobs(&self, context: &RefCell<&mut Context>) -> JsResult<()> {
-        loop {
+    fn has_sync_jobs(&self) -> bool {
+        !self.promise_jobs.borrow().is_empty() || !self.generic_jobs.borrow().is_empty()
+    }
+
+    /// Runs up to `limit` promise and generic jobs. Each job runs to
+    /// completion; the limit only bounds how many run before the caller can
+    /// yield.
+    fn drain_sync_jobs(&self, context: &RefCell<&mut Context>, limit: usize) -> JsResult<()> {
+        for _ in 0..limit {
             if self.stop.load(Ordering::Relaxed) {
                 self.clear();
                 return Ok(());
@@ -60,6 +67,10 @@ impl TokioJobExecutor {
     }
 }
 
+/// Promise and generic jobs run between yields to the runtime, so a job queue
+/// that refills itself cannot starve the timeout.
+const SYNC_JOB_BATCH: usize = 256;
+
 impl JobExecutor for TokioJobExecutor {
     fn enqueue_job(self: Rc<Self>, job: Job, _context: &mut Context) {
         match job {
@@ -74,7 +85,7 @@ impl JobExecutor for TokioJobExecutor {
 
     fn run_jobs(self: Rc<Self>, context: &mut Context) -> JsResult<()> {
         let cell = RefCell::new(context);
-        self.drain_sync_jobs(&cell)
+        self.drain_sync_jobs(&cell, usize::MAX)
     }
 
     async fn run_jobs_async(self: Rc<Self>, context: &RefCell<&mut Context>) -> JsResult<()>
@@ -90,17 +101,18 @@ impl JobExecutor for TokioJobExecutor {
                 return Ok(());
             }
 
-            self.drain_sync_jobs(context)?;
+            self.drain_sync_jobs(context, SYNC_JOB_BATCH)?;
 
             while let Some(job) = self.async_jobs.borrow_mut().pop_front() {
                 active.push(Box::pin(job.call(context)));
             }
 
-            if active.is_empty() {
-                if self.promise_jobs.borrow().is_empty() && self.generic_jobs.borrow().is_empty() {
-                    return Ok(());
-                }
+            if self.has_sync_jobs() {
+                tokio::task::yield_now().await;
                 continue;
+            }
+            if active.is_empty() {
+                return Ok(());
             }
 
             // Poll all in-flight async host calls concurrently until at least one resolves.

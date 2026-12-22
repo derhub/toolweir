@@ -151,22 +151,6 @@ impl AppPaths {
         self.config_dir.join("config.toml")
     }
 
-    pub fn project_config_file(&self) -> Option<PathBuf> {
-        self.project_dir.as_ref().map(|d| d.join(".toolweir.toml"))
-    }
-
-    pub fn project_scripts_dir(&self) -> Option<PathBuf> {
-        self.project_dir
-            .as_ref()
-            .map(|d| d.join(".toolweir").join("scripts"))
-    }
-
-    pub fn project_skills_dir(&self) -> Option<PathBuf> {
-        self.project_dir
-            .as_ref()
-            .map(|d| d.join(".toolweir").join("skills"))
-    }
-
     pub fn env_schema_file(&self) -> PathBuf {
         self.config_dir.join(".env.schema")
     }

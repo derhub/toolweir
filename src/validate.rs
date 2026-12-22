@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use boa_engine::{Context, Script, Source};
 use serde::Serialize;
 
-use crate::config::ToolweirConfig;
+use crate::config::trust::load_approved_project;
+use crate::config::{ProjectOverlay, ToolweirConfig};
 use crate::promotion::{ProposalKind, StagedProposal};
 use crate::store::{ScriptManifest, parse_skill_markdown};
 use crate::types::AppPaths;
@@ -47,13 +49,18 @@ impl ValidationReport {
 }
 
 /// Statically validates `config.toml`, all active `scripts/` (manifest + JS syntax),
-/// all active `skills/` frontmatter, and all `staging/` proposals.
+/// all active `skills/` frontmatter, all `staging/` proposals, and the approved project
+/// overlay, scripts, and skills. Unapproved or changed project files are one issue and
+/// are not read further.
 pub fn validate_workspace(paths: &AppPaths) -> ValidationReport {
     let mut issues = Vec::new();
     let checked_config = validate_config_file(&paths.config_file(), &mut issues);
-    let checked_scripts = validate_scripts_dir(&paths.scripts_dir(), &mut issues);
-    let checked_skills = validate_skills_dir(&paths.skills_dir(), &mut issues);
+    let mut checked_scripts = validate_scripts_dir(&paths.scripts_dir(), &mut issues);
+    let mut checked_skills = validate_skills_dir(&paths.skills_dir(), &mut issues);
     let checked_staged = validate_staging_dir(&paths.staging_dir(), &mut issues);
+    let (project_scripts, project_skills) = validate_project(paths, &mut issues);
+    checked_scripts += project_scripts;
+    checked_skills += project_skills;
 
     ValidationReport {
         ok: issues.is_empty(),
@@ -117,32 +124,95 @@ fn validate_scripts_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> usize 
                 continue;
             }
         };
-        if let Err(err) = toml::from_str::<ScriptManifest>(&raw) {
-            issues.push(ValidationIssue {
-                path: path.display().to_string(),
-                message: format!("invalid script manifest: {err}"),
-            });
-            continue;
-        }
         let js_path = path.with_extension("js");
-        let code = match fs::read_to_string(&js_path) {
-            Ok(c) => c,
-            Err(err) => {
-                issues.push(ValidationIssue {
-                    path: js_path.display().to_string(),
-                    message: format!("missing or unreadable paired JS file: {err}"),
-                });
-                continue;
-            }
-        };
-        if let Err(err) = check_js_syntax(&code) {
+        let code = fs::read_to_string(&js_path).map_err(|err| err.to_string());
+        validate_script(&path, &raw, code.as_deref().map_err(String::as_str), issues);
+    }
+    count
+}
+
+/// Checks one manifest and its paired JS source (`Err` holds why it is unavailable).
+fn validate_script(
+    manifest_path: &Path,
+    raw: &str,
+    code: Result<&str, &str>,
+    issues: &mut Vec<ValidationIssue>,
+) {
+    if let Err(err) = toml::from_str::<ScriptManifest>(raw) {
+        issues.push(ValidationIssue {
+            path: manifest_path.display().to_string(),
+            message: format!("invalid script manifest: {err}"),
+        });
+        return;
+    }
+    let js_path = manifest_path.with_extension("js");
+    let code = match code {
+        Ok(c) => c,
+        Err(err) => {
             issues.push(ValidationIssue {
                 path: js_path.display().to_string(),
-                message: format!("JavaScript syntax error: {err}"),
+                message: format!("missing or unreadable paired JS file: {err}"),
+            });
+            return;
+        }
+    };
+    if let Err(err) = check_js_syntax(code) {
+        issues.push(ValidationIssue {
+            path: js_path.display().to_string(),
+            message: format!("JavaScript syntax error: {err}"),
+        });
+    }
+}
+
+/// Validates the approved project files from the bytes the approval covers.
+/// Returns the number of project scripts and skills checked.
+fn validate_project(paths: &AppPaths, issues: &mut Vec<ValidationIssue>) -> (usize, usize) {
+    let project = match load_approved_project(paths) {
+        Ok(Some(project)) => project,
+        Ok(None) => return (0, 0),
+        Err(err) => {
+            let dir = paths.project_dir.as_deref().unwrap_or(Path::new("."));
+            issues.push(ValidationIssue {
+                path: dir.display().to_string(),
+                message: err.to_string(),
+            });
+            return (0, 0);
+        }
+    };
+    if let Some(overlay) = &project.overlay
+        && let Err(err) = toml::from_str::<ProjectOverlay>(&overlay.text)
+    {
+        issues.push(ValidationIssue {
+            path: overlay.path.display().to_string(),
+            message: format!("invalid TOML: {err}"),
+        });
+    }
+    let by_path: BTreeMap<&Path, &str> = project
+        .scripts
+        .iter()
+        .map(|f| (f.path.as_path(), f.text.as_str()))
+        .collect();
+    let mut scripts = 0;
+    for (path, raw) in &by_path {
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        scripts += 1;
+        let code = by_path
+            .get(path.with_extension("js").as_path())
+            .copied()
+            .ok_or("not found");
+        validate_script(path, raw, code, issues);
+    }
+    for file in &project.skills {
+        if let Err(err) = parse_skill_markdown(&file.path, &file.text) {
+            issues.push(ValidationIssue {
+                path: file.path.display().to_string(),
+                message: err.to_string(),
             });
         }
     }
-    count
+    (scripts, project.skills.len())
 }
 
 fn validate_skills_dir(dir: &Path, issues: &mut Vec<ValidationIssue>) -> usize {

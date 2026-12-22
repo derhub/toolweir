@@ -21,7 +21,6 @@ use crate::config::{
 };
 use crate::promotion::{
     ApprovalDecision, ApprovalGate, NativePromptGate, Promoter, PromotionError, Proposal,
-    ProposalKind,
 };
 use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::store::{Store, load_active_scripts, load_active_skills};
@@ -102,34 +101,6 @@ impl McpElicitationGate {
             fallback: NativePromptGate::new(),
         }
     }
-
-    fn format_proposal_message(proposal: &Proposal) -> String {
-        let reqs = if proposal.requires_mcp.is_empty() {
-            "none".to_owned()
-        } else {
-            proposal
-                .requires_mcp
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let preview = match &proposal.kind {
-            ProposalKind::Script { code } => format!("Code:\n{code}"),
-            ProposalKind::Skill { instructions } => format!("Instructions:\n{instructions}"),
-            ProposalKind::Both { code, instructions } => {
-                format!("Code:\n{code}\n\nInstructions:\n{instructions}")
-            }
-        };
-        format!(
-            "Approve promoting {} '{}'?\nDescription: {}\nRequires MCP: {}\n\n{}",
-            proposal.kind.label(),
-            proposal.name,
-            proposal.description,
-            reqs,
-            preview
-        )
-    }
 }
 
 impl McpElicitationGate {
@@ -200,7 +171,7 @@ impl McpElicitationGate {
 #[async_trait]
 impl ApprovalGate for McpElicitationGate {
     async fn request(&self, proposal: &Proposal) -> Result<ApprovalDecision, PromotionError> {
-        let message = Self::format_proposal_message(proposal);
+        let message = proposal.approval_message();
         match self.elicit_approval(message).await {
             Some(res) => res,
             None => self.fallback.request(proposal).await,

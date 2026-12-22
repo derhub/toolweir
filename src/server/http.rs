@@ -22,6 +22,10 @@ pub enum HttpServerError {
         "refusing to bind HTTP server to non-loopback address {0} without --allow-non-loopback"
     )]
     NonLoopbackRefused(SocketAddr),
+    #[error("bearer token is empty; set a non-empty token or leave it unset")]
+    EmptyBearerToken,
+    #[error("refusing to bind HTTP server to non-loopback address {0} without a bearer token")]
+    TokenRequired(SocketAddr),
 }
 
 #[derive(Debug, Clone)]
@@ -36,26 +40,44 @@ pub fn validate_bind_addr(cfg: &HttpBindConfig) -> Result<(), HttpServerError> {
     if !cfg.addr.ip().is_loopback() && !cfg.allow_non_loopback {
         return Err(HttpServerError::NonLoopbackRefused(cfg.addr));
     }
-    Ok(())
+    validate_bearer_token(cfg.addr, cfg.bearer_token.as_deref())
+}
+
+/// Rejects a blank token, and a missing one on a non-loopback address.
+fn validate_bearer_token(addr: SocketAddr, token: Option<&str>) -> Result<(), HttpServerError> {
+    match token {
+        Some(t) if t.trim().is_empty() => Err(HttpServerError::EmptyBearerToken),
+        None if !addr.ip().is_loopback() => Err(HttpServerError::TokenRequired(addr)),
+        _ => Ok(()),
+    }
 }
 
 /// Serves `ToolweirServer` over Streamable HTTP/SSE at `/mcp` and exposes `/healthz`
 /// using `hyper 1` + `hyper-util`. Shuts down cleanly on SIGINT/SIGTERM.
+///
+/// Fails on a blank token, or on a non-loopback listener without one. The `Host` header is
+/// checked against loopback names only when the listener is loopback.
 pub async fn serve_http(
     listener: TcpListener,
     server: ToolweirServer,
     bearer_token: Option<String>,
 ) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    validate_bearer_token(addr, bearer_token.as_deref())?;
+    let mut config = StreamableHttpServerConfig::default();
+    if !addr.ip().is_loopback() {
+        // Clients reach this listener under names it cannot know. The required bearer
+        // token is what stops DNS rebinding here.
+        config = config.disable_allowed_hosts();
+    }
     let health_server = server.clone();
     let shutdown_server = server.clone();
     let mcp_service = Arc::new(StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        config,
     ));
-    let expected_auth: Option<Arc<String>> = bearer_token
-        .filter(|t| !t.is_empty())
-        .map(|t| Arc::new(format!("Bearer {t}")));
+    let expected_auth: Option<Arc<String>> = bearer_token.map(|t| Arc::new(format!("Bearer {t}")));
 
     loop {
         let accept = tokio::select! {

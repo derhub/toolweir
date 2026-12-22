@@ -9,7 +9,10 @@ use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::auth::{auth_statuses, delete_token, run_pkce_login};
-use crate::config::{ToolweirConfig, UpstreamTransport, VarlockMode, load_resolved_config};
+use crate::config::{
+    HTTP_TOKEN_ENV, ToolweirConfig, UpstreamTransport, VarlockMode, load_raw_config,
+    load_resolved_config, parse_overlay, trust,
+};
 use crate::daemon::{
     DaemonProxyHandler, daemon_status, load_daemon_record, start_daemon, stop_daemon,
 };
@@ -68,7 +71,7 @@ pub enum Commands {
         #[arg(long)]
         http: Option<SocketAddr>,
         /// Require `Authorization: Bearer <token>` on HTTP requests
-        #[arg(long, env = "TOOLWEIR_HTTP_TOKEN")]
+        #[arg(long, env = HTTP_TOKEN_ENV)]
         bearer_token: Option<String>,
         /// Explicitly allow binding --http to a non-loopback interface
         #[arg(long)]
@@ -110,6 +113,8 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Show the project `.toolweir.toml`, scripts, and skills and approve their current contents
+    Allow,
     /// Run an active (or --staged) script directly from the terminal
     Run {
         /// Script name (without extension)
@@ -326,6 +331,7 @@ pub async fn run() -> anyhow::Result<()> {
         Commands::Import { path } => cmd_import(&paths, &path),
         Commands::Doctor { json } => cmd_doctor(&paths, json).await,
         Commands::Init { force } => cmd_init(&paths, force),
+        Commands::Allow => cmd_allow(&paths),
         Commands::Run {
             name,
             args,
@@ -505,7 +511,7 @@ fn cmd_review(
             "{} [{}] - {}",
             item.proposal.name,
             item.proposal.kind.label(),
-            item.proposal.description
+            escape_control(&item.proposal.description)
         );
     }
     Ok(())
@@ -520,12 +526,16 @@ fn cmd_list(paths: &AppPaths) -> anyhow::Result<()> {
 
     println!("Scripts ({}):", scripts.len());
     for s in &scripts {
-        println!("  {} - {}", s.compact_signature(), s.manifest.description);
+        println!(
+            "  {} - {}",
+            escape_control(&s.compact_signature()),
+            escape_control(&s.manifest.description)
+        );
     }
 
     println!("Skills ({}):", skills.len());
     for sk in &skills {
-        println!("  {} - {}", sk.name, sk.description);
+        println!("  {} - {}", sk.name, escape_control(&sk.description));
     }
 
     println!("Staging ({}):", staged.len());
@@ -534,7 +544,7 @@ fn cmd_list(paths: &AppPaths) -> anyhow::Result<()> {
             "  {} [{}] - {}",
             st.proposal.name,
             st.proposal.kind.label(),
-            st.proposal.description
+            escape_control(&st.proposal.description)
         );
     }
     Ok(())
@@ -600,6 +610,50 @@ async fn cmd_doctor(paths: &AppPaths, json_mode: bool) -> anyhow::Result<()> {
 
 const EXAMPLE_CONFIG_TOML: &str = include_str!("../examples/config.toml");
 const EXAMPLE_ENV_SCHEMA: &str = include_str!("../examples/env.schema.example");
+
+/// Prints every project file an approval covers with control characters escaped,
+/// then approves exactly the bytes printed.
+fn cmd_allow(paths: &AppPaths) -> anyhow::Result<()> {
+    let Some(project_dir) = &paths.project_dir else {
+        bail!(
+            "no project: no .toolweir.toml or .toolweir/ in the current directory or its parents"
+        );
+    };
+    let Some(project) = trust::read_project(project_dir)? else {
+        bail!(
+            "nothing to approve: {project_dir:?} has no .toolweir.toml, .toolweir/scripts, or .toolweir/skills files"
+        );
+    };
+    if let Some(overlay) = &project.overlay {
+        // The TOML error quotes the offending line verbatim.
+        parse_overlay(overlay).map_err(|err| anyhow::anyhow!(escape_lines(&err.to_string())))?;
+    }
+
+    println!("Project {:?}", project.dir);
+    println!("sha256 {}", project.sha256);
+    for file in project.files() {
+        println!();
+        println!(
+            "== {} (sha256 {})",
+            escape_control(&file.rel_path),
+            file.sha256
+        );
+        println!("{}", escape_lines(&file.text));
+    }
+    println!();
+    trust::approve_project(paths, &project)?;
+    println!("Approved. Run `toolweir allow` again after any of these files change.");
+    Ok(())
+}
+
+/// Escapes control characters line by line, keeping the line breaks.
+fn escape_lines(text: &str) -> String {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n')
+        .map(escape_control)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 fn cmd_init(paths: &AppPaths, force: bool) -> anyhow::Result<()> {
     let targets = [
@@ -1069,7 +1123,7 @@ fn cmd_validate(paths: &AppPaths, json_mode: bool) -> anyhow::Result<()> {
 }
 
 async fn cmd_auth(paths: &AppPaths, command: AuthCommands) -> anyhow::Result<()> {
-    let cfg = load_raw_config_or_default(paths)?;
+    let cfg = load_raw_config(paths)?;
     match command {
         AuthCommands::Login { server, no_browser } => {
             let name = ServerName::parse(&server)?;
@@ -1124,15 +1178,6 @@ async fn cmd_auth(paths: &AppPaths, command: AuthCommands) -> anyhow::Result<()>
             Ok(())
         }
     }
-}
-
-fn load_raw_config_or_default(paths: &AppPaths) -> anyhow::Result<ToolweirConfig> {
-    let cfg_path = paths.config_file();
-    if !cfg_path.exists() {
-        return Ok(ToolweirConfig::default());
-    }
-    let raw = fs::read_to_string(&cfg_path)?;
-    Ok(toml::from_str(&raw)?)
 }
 
 fn resolve_asset_kind(
@@ -1209,6 +1254,8 @@ fn cmd_diff(
 async fn cmd_daemon(paths: &AppPaths, command: DaemonCommands) -> anyhow::Result<()> {
     match command {
         DaemonCommands::Start { addr } => {
+            // Refuse an unapproved overlay here: the spawned server would only log it.
+            load_raw_config(paths)?;
             let rec = start_daemon(paths, addr).await?;
             println!(
                 "toolweir daemon running (pid {}, http://{}/mcp)",

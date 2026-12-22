@@ -4,6 +4,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use toolweir::config::trust::{approve_project, read_project};
 use toolweir::config::{ConfigError, load_resolved_config};
 use toolweir::store::{load_active_scripts, load_active_skills};
 use toolweir::types::{AppPaths, ServerName};
@@ -104,13 +105,6 @@ command = "echo"
     )
     .expect("project cfg");
 
-    let (merged, _) = load_resolved_config(&paths, Some(&BTreeMap::new())).expect("merged cfg");
-    let server_names: Vec<String> = merged.servers.keys().map(ToString::to_string).collect();
-    assert_eq!(
-        server_names,
-        vec!["global_srv".to_owned(), "repo_db".to_owned()]
-    );
-
     fs::write(
         paths.scripts_dir().join("greet.toml"),
         "name = \"greet\"\ndescription = \"Global greet\"\n",
@@ -143,6 +137,17 @@ command = "echo"
         "---\nname: deploy\ndescription: Repo deploy\n---\n\nRepo steps.\n",
     )
     .expect("p skill");
+    let project = read_project(&project_root)
+        .expect("read project")
+        .expect("project files");
+    approve_project(&paths, &project).expect("approve project");
+
+    let (merged, _) = load_resolved_config(&paths, Some(&BTreeMap::new())).expect("merged cfg");
+    let server_names: Vec<String> = merged.servers.keys().map(ToString::to_string).collect();
+    assert_eq!(
+        server_names,
+        vec!["global_srv".to_owned(), "repo_db".to_owned()]
+    );
 
     let scripts = load_active_scripts(&paths).expect("scripts");
     assert_eq!(scripts.len(), 1);
