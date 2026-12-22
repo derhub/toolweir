@@ -13,6 +13,7 @@ thiserror = "2.0"
 tw-model = { path = "../tw-model" }
 
 [dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3.27"
 
 [lints]

@@ -4,8 +4,8 @@
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use tw_model::{
-    Body, CallId, Class, EffectEvent, Event, LineageId, MODEL_VERSION, Outcome, Resolution, RunEnd,
-    RunId, Seq, WallMs,
+    Body, CallId, Class, EffectEvent, EffectKey, Event, LineageId, MODEL_VERSION, Outcome,
+    Resolution, RunEnd, RunId, Seq, WallMs,
 };
 
 use crate::lease::{self, Epoch};
@@ -93,6 +93,61 @@ impl Store {
     }
 }
 
+/// One row of the `runs` projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    pub run: RunId,
+    pub lineage: LineageId,
+    /// `running`, `completed`, or `failed`.
+    pub state: String,
+    pub started_at: WallMs,
+}
+
+impl Store {
+    /// Every run, most recently started first.
+    pub fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT run, lineage, state, started_at FROM runs ORDER BY started_at DESC, run",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (run, lineage, state, started_at) = row?;
+            Ok(RunSummary {
+                run: RunId::parse(&run).map_err(|_| corrupt("run id", run))?,
+                lineage: LineageId::parse(&lineage).map_err(|_| corrupt("lineage id", lineage))?,
+                state,
+                started_at: WallMs::new(started_at),
+            })
+        })
+        .collect()
+    }
+
+    /// Calls whose latest event is `Intended`: in flight, or orphaned by a crash.
+    pub fn open_intents(&self) -> Result<Vec<(RunId, CallId)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT run, call FROM calls WHERE state = 'intended' ORDER BY run, call")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (run, call) = row?;
+            Ok((
+                RunId::parse(&run).map_err(|_| corrupt("run id", run))?,
+                CallId::parse(&call).map_err(|_| corrupt("call id", call))?,
+            ))
+        })
+        .collect()
+    }
+}
+
 fn seq_from_column(raw: i64) -> Result<Seq, StoreError> {
     u64::try_from(raw)
         .map(Seq::new)
@@ -170,6 +225,7 @@ fn project_effect(
             content,
             ..
         } => {
+            check_reintent(tx, run, call, *class, effect)?;
             if *class == Class::Write {
                 let row = EffectRow {
                     effect: *effect,
@@ -262,6 +318,54 @@ fn project_effect(
         return Err(refused());
     }
     Ok(Reservation::Reserved)
+}
+
+/// A call id is intended again only to retry it: after `NotSent`, or for a Read after
+/// `Unknown`, with the same class, and for a Write with the same effect key. Any other
+/// reuse would detach the call from its ledger row.
+fn check_reintent(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    call: &CallId,
+    class: Class,
+    effect: &EffectKey,
+) -> Result<(), StoreError> {
+    let existing: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, class FROM calls WHERE run = ?1 AND call = ?2",
+            params![run.as_str(), call.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((state, existing_class)) = existing else {
+        return Ok(());
+    };
+    let same_class = existing_class.as_deref() == Some(class_column(class));
+    let retryable = match class {
+        Class::Write => state == EffectState::NotSent.as_str(),
+        Class::Read => {
+            state == EffectState::NotSent.as_str() || state == EffectState::Unknown.as_str()
+        }
+    };
+    let same_effect = class == Class::Read || {
+        let held: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT effect_key FROM effects WHERE run = ?1 AND call = ?2",
+                params![run.as_str(), call.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        held.as_deref() == Some(effect.as_bytes().as_slice())
+    };
+    if same_class && retryable && same_effect {
+        return Ok(());
+    }
+    Err(StoreError::InvalidTransition {
+        run: run.clone(),
+        call: call.clone(),
+        from: EffectState::NotSent.as_str(),
+        to: "intended",
+    })
 }
 
 fn class_column(class: Class) -> &'static str {

@@ -84,3 +84,56 @@ fn read_run_returns_appended_events() {
     assert_eq!(events.last(), Some(&second));
     assert_eq!(events.len(), 2);
 }
+
+#[test]
+fn call_id_is_not_intended_again_after_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_id("run1");
+    let lin = lineage("lin1");
+    let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lin);
+    recorded(
+        store
+            .append(&run, epoch, intended_write("c1", effect_key(&lin, 0)))
+            .unwrap(),
+    );
+    recorded(store.append(&run, epoch, completed_ok("c1")).unwrap());
+
+    let err = store
+        .append(&run, epoch, intended_write("c1", effect_key(&lin, 1)))
+        .unwrap_err();
+
+    assert_eq!(
+        err.to_string(),
+        "run run1 call c1: no not_sent record to move to intended"
+    );
+}
+
+#[test]
+fn not_sent_call_is_not_intended_again_with_another_effect_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_id("run1");
+    let lin = lineage("lin1");
+    let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lin);
+    recorded(
+        store
+            .append(&run, epoch, intended_write("c1", effect_key(&lin, 0)))
+            .unwrap(),
+    );
+    recorded(store.append(&run, epoch, completed_not_sent("c1")).unwrap());
+
+    let other_key = store.append(&run, epoch, intended_write("c1", effect_key(&lin, 1)));
+    let same_key = store.append(&run, epoch, intended_write("c1", effect_key(&lin, 0)));
+
+    assert_eq!(
+        (
+            other_key.unwrap_err().to_string(),
+            same_key
+                .map(|appended| matches!(appended, tw_store::Appended::Recorded(_)))
+                .unwrap()
+        ),
+        (
+            "run run1 call c1: no not_sent record to move to intended".to_owned(),
+            true
+        )
+    );
+}

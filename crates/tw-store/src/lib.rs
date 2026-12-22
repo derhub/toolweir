@@ -16,10 +16,13 @@ use tw_model::{CallId, RunId, WallMs};
 
 pub use lease::Epoch;
 pub use ledger::{EffectRow, EffectState};
-pub use log::Appended;
+pub use log::{Appended, RunSummary};
 
 /// Stamped into `PRAGMA user_version`; a database stamped higher is refused.
 const SCHEMA_VERSION: i64 = 1;
+/// Stamped into `PRAGMA application_id` ("TWE1"). The legacy toolweir database also
+/// stamps `user_version` 1, so the version alone cannot tell the two apart.
+const APPLICATION_ID: i64 = 0x5457_4531;
 /// How long a writer waits for another connection's write transaction.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -64,6 +67,13 @@ pub enum StoreError {
     },
     #[error("stored {what} {value:?} is invalid")]
     Corrupt { what: &'static str, value: String },
+    #[error(
+        "database is not a tw event store (application_id {application_id}, user_version {user_version}); refusing to open it"
+    )]
+    ForeignDatabase {
+        application_id: i64,
+        user_version: i64,
+    },
 }
 
 /// One connection to the store. Open one per thread or process; SQLite serializes
@@ -88,21 +98,21 @@ impl Store {
         Self::init_conn(conn)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self, StoreError> {
-        // Checked before anything writes, so a newer database stays untouched.
-        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if found > SCHEMA_VERSION {
-            return Err(StoreError::SchemaTooNew {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
+    fn init_conn(mut conn: Connection) -> Result<Self, StoreError> {
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        // Checked before anything writes, so a newer or foreign database stays untouched.
+        check_identity(&conn)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS events (
+             PRAGMA foreign_keys = ON;",
+        )?;
+        // Checked again under the write lock: another process may have created the
+        // schema since, and the stamp must land in the transaction that creates it.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let fresh = check_identity(&tx)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
                  run TEXT NOT NULL,
                  seq INTEGER NOT NULL,
                  at INTEGER NOT NULL,
@@ -153,11 +163,36 @@ impl Store {
                  expires_at INTEGER NOT NULL
              );",
         )?;
-        if found == 0 {
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if fresh {
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         }
+        tx.commit()?;
         Ok(Self { conn })
     }
+}
+
+/// True for an empty database; refuses one stamped by another application (the legacy
+/// toolweir store included) or by a newer schema.
+fn check_identity(conn: &Connection) -> Result<bool, StoreError> {
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let application_id: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    let objects: i64 =
+        conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))?;
+    let fresh = application_id == 0 && user_version == 0 && objects == 0;
+    if !fresh && application_id != APPLICATION_ID {
+        return Err(StoreError::ForeignDatabase {
+            application_id,
+            user_version,
+        });
+    }
+    if user_version > SCHEMA_VERSION {
+        return Err(StoreError::SchemaTooNew {
+            found: user_version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(fresh)
 }
 
 /// Directories the store creates are owner-only; an existing directory is left as is.

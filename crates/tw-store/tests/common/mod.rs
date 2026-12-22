@@ -104,3 +104,17 @@ pub fn recorded(appended: Appended) -> tw_model::Event {
         Appended::DuplicateBlocked => panic!("append was blocked as a duplicate"),
     }
 }
+
+pub fn completed_ok(call: &str) -> Body {
+    Body::Effect(EffectEvent::Completed {
+        call: call_id(call),
+        outcome: tw_model::Outcome::Ok(BlobRef::new(0)),
+    })
+}
+
+pub fn completed_not_sent(call: &str) -> Body {
+    Body::Effect(EffectEvent::Completed {
+        call: call_id(call),
+        outcome: tw_model::Outcome::NotSent,
+    })
+}

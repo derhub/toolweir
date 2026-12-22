@@ -1,0 +1,32 @@
+[package]
+name = "tw-gateway"
+version = "0.1.0"
+edition = "2024"
+description = "Gateway::invoke, the single effect path of the toolweir core"
+license = "MIT"
+publish = false
+
+[features]
+# Compiles the TW_FAILPOINT aborts used by crash tests; never enabled in a release.
+failpoints = []
+
+[dependencies]
+getrandom = "0.4"
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["time"] }
+tw-model = { path = "../tw-model" }
+tw-policy = { path = "../tw-policy" }
+tw-store = { path = "../tw-store" }
+tw-upstream = { path = "../tw-upstream" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile = "3.27"
+tokio = { version = "1.54", features = ["macros", "rt", "time"] }
+
+[lints]
+workspace = true

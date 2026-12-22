@@ -36,10 +36,12 @@ pub fn classify(
 ) -> Classification {
     let reviewed = match policy.entry(target) {
         None => UNREVIEWED,
-        Some(entry) if entry.schema.as_ref() == Some(schema) => Classification {
-            class: entry.class.unwrap_or(Class::Write),
-            decision: entry.decision.unwrap_or(Decision::Approve),
-        },
+        Some(entry) if *schema != SchemaHash::UNLISTED && entry.schema.as_ref() == Some(schema) => {
+            Classification {
+                class: entry.class.unwrap_or(Class::Write),
+                decision: entry.decision.unwrap_or(Decision::Approve),
+            }
+        }
         Some(entry) => Classification {
             class: Class::Write,
             decision: entry

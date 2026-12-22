@@ -48,6 +48,31 @@ impl Store {
         now: WallMs,
         ttl: Duration,
     ) -> Result<Epoch, StoreError> {
+        self.acquire_inner(run, owner, None, now, ttl)
+    }
+
+    /// [`Self::acquire`], but a live lease held by `gone` also passes to `owner` with the
+    /// epoch incremented. The caller asserts `gone` can no longer append (its process
+    /// has exited); the fencing epoch refuses it if that assertion is wrong.
+    pub fn take_over(
+        &mut self,
+        run: &RunId,
+        owner: &str,
+        gone: &str,
+        now: WallMs,
+        ttl: Duration,
+    ) -> Result<Epoch, StoreError> {
+        self.acquire_inner(run, owner, Some(gone), now, ttl)
+    }
+
+    fn acquire_inner(
+        &mut self,
+        run: &RunId,
+        owner: &str,
+        gone: Option<&str>,
+        now: WallMs,
+        ttl: Duration,
+    ) -> Result<Epoch, StoreError> {
         let expires_at = expiry(now, ttl);
         let tx = self
             .conn
@@ -63,7 +88,7 @@ impl Store {
             None => Epoch(1),
             Some((holder, epoch, until)) => {
                 let epoch = Epoch::from_column(epoch)?;
-                let live = until > now.get();
+                let live = until > now.get() && gone != Some(holder.as_str());
                 match (live, holder == owner) {
                     (true, true) => epoch,
                     (true, false) => {

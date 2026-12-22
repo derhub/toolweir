@@ -131,6 +131,10 @@ bytes32!(
 );
 
 impl SchemaHash {
+    /// Recorded for a tool whose server could not be listed. No SHA-256 output is known
+    /// to equal it, so no policy pin matches and the call stays unclassified.
+    pub const UNLISTED: Self = Self([0; 32]);
+
     /// Hash of `{"description": d, "inputSchema": s}` in canonical JSON; a change to
     /// either is a changed tool.
     pub fn of_tool(description: Option<&str>, input_schema: &Value) -> Self {
