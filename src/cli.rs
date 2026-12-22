@@ -16,13 +16,14 @@ use crate::daemon::{
 use crate::doctor::run_doctor;
 use crate::migrate::{apply_migration, parse_mcp_client_config};
 use crate::promotion::{NativePromptGate, Promoter, ProposalKind};
+use crate::sandbox::workflow::refuse_secret_name;
 use crate::sandbox::{ExecutionPolicies, Sandbox};
 use crate::server::ToolweirServer;
 use crate::server::http::{HttpBindConfig, serve_http, validate_bind_addr};
 use crate::server::watcher::start_watcher;
 use crate::store::{
     AssetKind, RunStatus, StepOutcome, Store, atomic_write, detect_versioned_kind, diff_asset,
-    list_versions, load_active_scripts, load_active_skills, parse_skill_markdown,
+    escape_control, list_versions, load_active_scripts, load_active_skills, parse_skill_markdown,
     record_script_hash, rollback_asset, snapshot_script, snapshot_skill,
 };
 use crate::types::{AppPaths, AssetName, ServerName};
@@ -722,8 +723,23 @@ async fn execute_code(
     upstream.shutdown().await;
     let output = output?;
 
-    println!("{}", serde_json::to_string_pretty(&output)?);
+    println!("{}", terminal_safe_json(&output)?);
     Ok(())
+}
+
+/// Pretty JSON with every control character escaped. `serde_json` leaves DEL and
+/// C1 raw, so the only raw control character kept is its own newline.
+fn terminal_safe_json(value: &impl serde::Serialize) -> serde_json::Result<String> {
+    let json = serde_json::to_string_pretty(value)?;
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_control() && c != '\n' {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Result<()> {
@@ -732,7 +748,7 @@ async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Re
         WorkflowCommands::List => print_workflows(&store)?,
         WorkflowCommands::Inspect { run_id } => {
             let detail = store.inspect_workflow(&run_id)?;
-            println!("{}", serde_json::to_string_pretty(&detail)?);
+            println!("{}", terminal_safe_json(&detail)?);
         }
         WorkflowCommands::Resolve {
             run_id,
@@ -741,6 +757,9 @@ async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Re
             error,
         } => {
             let (_, scrubber) = load_resolved_config(paths, None)?;
+            refuse_secret_name(&scrubber, "run id", &run_id)
+                .and_then(|()| refuse_secret_name(&scrubber, "step name", &step))
+                .map_err(anyhow::Error::msg)?;
             let outcome = match (value, error) {
                 (_, Some(message)) => StepOutcome::Failed(scrubber.scrub_str(&message)),
                 (Some(text), None) => {
@@ -751,7 +770,11 @@ async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Re
                 (None, None) => StepOutcome::Done(serde_json::Value::Null),
             };
             store.resolve_step(&run_id, &step, &outcome)?;
-            println!("Resolved step \"{step}\" of workflow run \"{run_id}\"");
+            println!(
+                "Resolved step \"{}\" of workflow run \"{}\"",
+                escape_control(&step),
+                escape_control(&run_id)
+            );
         }
         WorkflowCommands::Resume { run_id } => {
             let run = store.inspect_workflow(&run_id)?.run;
@@ -760,7 +783,8 @@ async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Re
                 RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
             ) {
                 bail!(
-                    "workflow run \"{run_id}\" is {}; nothing to resume",
+                    "workflow run \"{}\" is {}; nothing to resume",
+                    escape_control(&run_id),
                     run.status.as_str()
                 );
             }
@@ -768,7 +792,7 @@ async fn cmd_workflow(paths: &AppPaths, command: WorkflowCommands) -> anyhow::Re
         }
         WorkflowCommands::Cancel { run_id } => {
             store.cancel_workflow(&run_id)?;
-            println!("Cancelled workflow run \"{run_id}\"");
+            println!("Cancelled workflow run \"{}\"", escape_control(&run_id));
         }
     }
     Ok(())
@@ -785,11 +809,11 @@ fn print_workflows(store: &Store) -> anyhow::Result<()> {
     for run in runs {
         let waiting = run.waiting.map_or_else(
             || "-".to_owned(),
-            |step| format!("{}:{}", step.kind.as_str(), step.name),
+            |step| format!("{}:{}", step.kind.as_str(), escape_control(&step.name)),
         );
         println!(
             "{}\t{}\t{waiting}\t{}",
-            run.run_id,
+            escape_control(&run.run_id),
             run.status.as_str(),
             run.updated_at_ms
         );

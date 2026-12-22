@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
+use toolweir::store::{RunOutcome, StepKind, Store};
 
 const ARGS: &str = r#"{"id":"order-1","n":21}"#;
 
@@ -240,5 +241,110 @@ fn resolve_scrubs_secrets_before_storing_them() {
         fs::remove_file(&config).expect("remove config");
         let detail = cli.json(&["workflow", "inspect", "order-1"]);
         assert_eq!(detail["journal"][1][field], stored, "{flag}");
+    }
+}
+
+const ESC_ID: &str = "id\u{1b}[2J\u{9b}1m\u{7f}";
+const ESC_ID_SHOWN: &str = "id\\u{1b}[2J\\u{9b}1m\\u{7f}";
+const ESC_STEP: &str = "st\r\n\tep";
+const ESC_STEP_SHOWN: &str = "st\\r\\n\\tep";
+
+impl Cli {
+    /// Writes a suspended run with one pending signal straight to the store, as a
+    /// row that predates the naming rule.
+    fn seed(&self, run_id: &str, step: &str) {
+        let data = self.dir.path().join("data");
+        fs::create_dir_all(&data).expect("data dir");
+        let store = Store::open(&data.join("toolweir.db")).expect("store");
+        store
+            .claim_workflow(run_id, "return 1;", "seed", 60_000)
+            .expect("claim");
+        store
+            .append_step(run_id, "seed", 0, step, StepKind::Signal, None)
+            .expect("append");
+        store
+            .release_workflow(run_id, "seed", &RunOutcome::Suspended)
+            .expect("release");
+    }
+}
+
+#[test]
+fn control_characters_in_stored_rows_are_escaped_on_every_print() {
+    let cli = Cli::new();
+    cli.seed(ESC_ID, ESC_STEP);
+
+    assert_eq!(
+        list_rows(&cli.ok(&["workflow", "list"])),
+        [format!(
+            "{ESC_ID_SHOWN}\tsuspended\tsignal:{ESC_STEP_SHOWN}"
+        )]
+    );
+
+    let inspected = cli.ok(&["workflow", "inspect", ESC_ID]);
+    let raw: Vec<char> = inspected
+        .chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect();
+    assert_eq!(raw, Vec::<char>::new());
+    let detail: Value = serde_json::from_str(&inspected).expect("json stdout");
+    assert_eq!(
+        (&detail["run"]["run_id"], &detail["journal"][0]["name"]),
+        (&json!(ESC_ID), &json!(ESC_STEP))
+    );
+
+    assert_eq!(
+        cli.err(&["workflow", "resolve", ESC_ID, "no\u{1b}pe"]),
+        format!("Error: workflow run \"{ESC_ID_SHOWN}\" has no pending step \"no\\u{{1b}}pe\"\n")
+    );
+    assert_eq!(
+        cli.ok(&["workflow", "resolve", ESC_ID, ESC_STEP]),
+        format!("Resolved step \"{ESC_STEP_SHOWN}\" of workflow run \"{ESC_ID_SHOWN}\"\n")
+    );
+    assert_eq!(
+        cli.ok(&["workflow", "cancel", ESC_ID]),
+        format!("Cancelled workflow run \"{ESC_ID_SHOWN}\"\n")
+    );
+    assert_eq!(
+        cli.err(&["workflow", "resume", ESC_ID]),
+        format!("Error: workflow run \"{ESC_ID_SHOWN}\" is cancelled; nothing to resume\n")
+    );
+    assert_eq!(
+        cli.err(&["workflow", "inspect", "no\u{1b}pe"]),
+        "Error: workflow run \"no\\u{1b}pe\" not found\n"
+    );
+}
+
+#[test]
+fn resolve_refuses_a_secret_run_id_or_step_without_echoing_it() {
+    let cli = Cli::new();
+    cli.suspend();
+    fs::write(
+        cli.config_dir().join("config.toml"),
+        "[varlock]\nenabled = false\n\n[servers.ops]\ntransport = \"stdio\"\ncommand = \"true\"\nenv = { TOKEN = \"${WF_TOKEN}\" }\n",
+    )
+    .expect("write config");
+
+    for (args, what) in [
+        (["sk_live_abc123", "approve"], "run id"),
+        (["order-1", "sk_live_abc123"], "step name"),
+    ] {
+        let out = cli
+            .command(&["workflow", "resolve", args[0], args[1]])
+            .env("WF_TOKEN", "sk_live_abc123")
+            .output()
+            .expect("spawn toolweir");
+
+        assert_eq!(
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            ),
+            (
+                false,
+                format!(
+                    "Error: workflow {what} contains a resolved secret value; reference secrets through server config\n"
+                )
+            )
+        );
     }
 }

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::config::SecretScrubber;
 use crate::store::{
     Claim, JournalEntry, RunOutcome, StepKind, StepOutcome, StepStatus, Store, WaitingStep,
-    WorkflowError,
+    WorkflowError, escape_control,
 };
 
 const PRELUDE: &str = include_str!("workflow.js");
@@ -29,8 +29,40 @@ const PRELUDE: &str = include_str!("workflow.js");
 const SECRET_IN_SCRIPT: &str =
     "workflow script contains a resolved secret value; reference secrets through server config";
 const CALLED_TWICE: &str = "toolweir.workflow may be called once per execute";
+const MAX_NAME_CHARS: usize = 128;
 // Dry-run stubs journaled as step results would replay into every real run.
 const DRY_RUN: &str = "toolweir.workflow is disabled in dry-run mode";
+
+/// Refuses a run id or step name holding a resolved secret. Names are stored and
+/// printed as given, and the error does not echo the value.
+pub(crate) fn refuse_secret_name(
+    scrubber: &SecretScrubber,
+    what: &str,
+    name: &str,
+) -> Result<(), String> {
+    if scrubber.scrub_str(name) != name {
+        return Err(format!(
+            "workflow {what} contains a resolved secret value; reference secrets through server config"
+        ));
+    }
+    Ok(())
+}
+
+/// The naming rule a script's run id and step names must pass.
+fn check_name(scrubber: &SecretScrubber, what: &str, name: &str) -> Result<(), String> {
+    refuse_secret_name(scrubber, what, name)?;
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "workflow {what} must not contain control characters"
+        ));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!(
+            "workflow {what} must be at most {MAX_NAME_CHARS} characters"
+        ));
+    }
+    Ok(())
+}
 
 /// What the workflow needs from the surrounding execute.
 pub(crate) struct WorkflowConfig {
@@ -219,6 +251,7 @@ impl Inner {
         if self.cfg.scrubber.scrub_str(script) != *script {
             return Err(SECRET_IN_SCRIPT.to_owned());
         }
+        check_name(&self.cfg.scrubber, "run id", run_id)?;
         let owner = new_owner();
         let claim = self
             .cfg
@@ -245,10 +278,12 @@ impl Inner {
     fn step(&mut self, kind: StepKind, name: &str, ms: i64) -> Result<Value, String> {
         let store = Arc::clone(&self.cfg.store);
         let stop = Arc::clone(&self.cfg.stop);
+        let scrubber = self.cfg.scrubber.clone();
         let run = self.active()?;
         if !matches!(run.phase, Phase::Running) {
             return Ok(halt_action());
         }
+        check_name(&scrubber, "step name", name)?;
         if run.names.contains(name) {
             return Err(WorkflowError::StepNameUsed {
                 run_id: run.run_id.clone(),
@@ -267,7 +302,7 @@ impl Inner {
                     entry.name,
                     kind.as_str(),
                 );
-                return Ok(run.halt(Halt::Diverge(error), &stop));
+                return Ok(run.halt(diverge(&scrubber, &error), &stop));
             }
             let entry = entry.clone();
             run.claim_name(name);
@@ -349,7 +384,7 @@ impl Inner {
                 "workflow run \"{}\" diverged: body finished after {} of {journaled} journaled steps",
                 run.run_id, run.next_seq,
             );
-            run.halt(Halt::Diverge(error), &stop);
+            run.halt(diverge(&scrubber, &error), &stop);
             return Ok(json!({ "release": false }));
         }
         let (outcome, released) = match outcome {
@@ -428,6 +463,12 @@ impl ActiveRun {
             stop.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// A divergence halt. The message quotes journaled names, so it is scrubbed, then
+/// escaped, before it is stored or returned.
+fn diverge(scrubber: &SecretScrubber, error: &str) -> Halt {
+    Halt::Diverge(escape_control(&scrubber.scrub_str(error)))
 }
 
 fn halt_action() -> Value {

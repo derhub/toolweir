@@ -24,7 +24,7 @@ pub use versions::{
 };
 pub use workflows::{
     Claim, JournalEntry, RunOutcome, RunStatus, StepKind, StepOutcome, StepStatus, WaitingStep,
-    WorkflowDetail, WorkflowError, WorkflowRun, WorkflowSummary,
+    WorkflowDetail, WorkflowError, WorkflowRun, WorkflowSummary, escape_control,
 };
 
 #[derive(Debug, Error)]

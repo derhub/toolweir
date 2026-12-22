@@ -9,7 +9,7 @@ use tempfile::{TempDir, tempdir};
 use toolweir::config::{SandboxLimits, SecretScrubber};
 use toolweir::promotion::{ApprovalDecision, ApprovalGate, Promoter, PromotionError, Proposal};
 use toolweir::sandbox::{ExecuteOutput, ExecutionPolicies, Sandbox, SandboxError};
-use toolweir::store::{RunStatus, StepOutcome, StepStatus, Store};
+use toolweir::store::{RunOutcome, RunStatus, StepKind, StepOutcome, StepStatus, Store};
 use toolweir::types::{AppPaths, ServerName};
 use toolweir::upstream::{UpstreamCaller, UpstreamError, UpstreamTool};
 
@@ -685,4 +685,138 @@ async fn nested_ctx_call_issued_after_an_await_never_settles_and_leaves_the_oute
     assert_eq!(h.error(code).await, "JavaScript promise did not settle");
     assert_eq!(h.value(code).await, suspended("n2", 0, "run", "a"));
     assert_eq!(h.calls(), counts(&[("fast", 2)]));
+}
+
+/// `await toolweir.workflow(...)` with a run id built by the JS expression `id`.
+fn run_with_id(id: &str) -> String {
+    format!(r#"return await toolweir.workflow({id}, async () => 1);"#)
+}
+
+#[tokio::test]
+async fn secret_run_id_is_refused_without_being_echoed_or_stored() {
+    let h = Harness::new().await;
+
+    assert_eq!(
+        h.error(&run_with_id(r#"["id", "sk_live", "abc123"].join("_")"#))
+            .await,
+        js_error(
+            "workflow run id contains a resolved secret value; reference secrets through server config"
+        )
+    );
+    assert_eq!(workflow_rows(&h.db_file), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn secret_step_name_of_any_kind_is_refused_without_being_echoed_or_stored() {
+    for call in [
+        "ctx.run(name, () => mcp.ops.charge({}))",
+        "ctx.sleep(name, 1)",
+        "ctx.waitForSignal(name)",
+    ] {
+        let h = Harness::new().await;
+        let code = format!(
+            r#"
+            const name = ["sk_live", "abc123"].join("_");
+            return await toolweir.workflow("sn", async (ctx) => {{ await {call}; }});
+            "#
+        );
+
+        assert_eq!(
+            h.error(&code).await,
+            js_error(
+                "workflow step name contains a resolved secret value; reference secrets through server config"
+            ),
+            "{call}"
+        );
+        assert_eq!(h.store.inspect_workflow("sn").unwrap().journal, Vec::new());
+        assert_eq!(h.calls(), counts(&[]), "{call}");
+        let rows = workflow_rows(&h.db_file);
+        assert!(!rows.iter().any(|row| row.contains(SECRET)), "{call}");
+    }
+}
+
+#[tokio::test]
+async fn divergence_error_scrubs_and_escapes_a_stored_step_name() {
+    let h = Harness::new().await;
+    let code = r#"
+        return await toolweir.workflow("d3", async (ctx) => {
+            await ctx.run("a", () => 1);
+        });
+    "#;
+    // A row written around the sandbox guard.
+    h.store.claim_workflow("d3", code, "seed", 60_000).unwrap();
+    h.store
+        .append_step(
+            "d3",
+            "seed",
+            0,
+            &format!("\u{1b}[2J{SECRET}"),
+            StepKind::Run,
+            None,
+        )
+        .unwrap();
+    h.store
+        .release_workflow("d3", "seed", &RunOutcome::Suspended)
+        .unwrap();
+
+    let expected = "workflow run \"d3\" diverged at step 0: journal has run \"\\u{1b}[2J[REDACTED]\", script called run \"a\"";
+    assert_eq!(h.error(code).await, expected);
+    assert_eq!(
+        h.store.inspect_workflow("d3").unwrap().run.error,
+        Some(expected.to_owned())
+    );
+}
+
+#[tokio::test]
+async fn run_id_with_control_characters_or_over_128_chars_is_refused() {
+    let h = Harness::new().await;
+
+    for (id, message) in [
+        (
+            r#""a\u001b[2J""#,
+            "workflow run id must not contain control characters",
+        ),
+        (
+            r#""a\nb""#,
+            "workflow run id must not contain control characters",
+        ),
+        (
+            r#""a\u009bb""#,
+            "workflow run id must not contain control characters",
+        ),
+        (
+            r#""x".repeat(129)"#,
+            "workflow run id must be at most 128 characters",
+        ),
+    ] {
+        assert_eq!(h.error(&run_with_id(id)).await, js_error(message), "{id}");
+    }
+    assert_eq!(workflow_rows(&h.db_file), Vec::<String>::new());
+    // The limit counts characters, and the charset is otherwise unrestricted.
+    assert_eq!(
+        h.value(&run_with_id(r#""é /:".repeat(32)"#)).await,
+        json!(1)
+    );
+}
+
+#[tokio::test]
+async fn step_name_with_control_characters_or_over_128_chars_is_refused() {
+    for (name, message) in [
+        (
+            r#""a\tb""#,
+            "workflow step name must not contain control characters",
+        ),
+        (
+            r#""x".repeat(129)"#,
+            "workflow step name must be at most 128 characters",
+        ),
+    ] {
+        let h = Harness::new().await;
+        let code = format!(
+            r#"return await toolweir.workflow("cn", async (ctx) => {{ await ctx.run({name}, () => 1); }});"#
+        );
+
+        assert_eq!(h.error(&code).await, js_error(message), "{name}");
+        assert_eq!(h.store.inspect_workflow("cn").unwrap().journal, Vec::new());
+    }
 }

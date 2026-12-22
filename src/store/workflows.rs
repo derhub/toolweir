@@ -156,31 +156,68 @@ pub enum RunOutcome {
     Suspended,
 }
 
+/// Renders control characters as Rust escapes, so a stored name cannot drive the
+/// terminal it is printed on.
+pub fn escape_control(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Errors from workflow store operations.
 #[derive(Debug, Error)]
 pub enum WorkflowError {
     #[error(
-        "workflow run \"{run_id}\" was started by a different script (sha256 {stored_sha256}); use a new runId"
+        "workflow run \"{}\" was started by a different script (sha256 {stored_sha256}); use a new runId",
+        escape_control(run_id)
     )]
     ScriptMismatch {
         run_id: String,
         stored_sha256: String,
     },
-    #[error("workflow run \"{run_id}\" is executing in another call; retry after it returns")]
+    #[error(
+        "workflow run \"{}\" is executing in another call; retry after it returns",
+        escape_control(run_id)
+    )]
     Busy { run_id: String },
-    #[error("workflow run \"{run_id}\" is cancelled")]
+    #[error("workflow run \"{}\" is cancelled", escape_control(run_id))]
     Cancelled { run_id: String },
-    #[error("workflow run \"{run_id}\" is failed: {error}")]
+    #[error(
+        "workflow run \"{}\" is failed: {}",
+        escape_control(run_id),
+        escape_control(error)
+    )]
     Failed { run_id: String, error: String },
-    #[error("workflow run \"{run_id}\" is {}; nothing to cancel", status.as_str())]
+    #[error(
+        "workflow run \"{}\" is {}; nothing to cancel",
+        escape_control(run_id),
+        status.as_str()
+    )]
     NotCancellable { run_id: String, status: RunStatus },
-    #[error("workflow run \"{run_id}\" is no longer claimed by this call")]
+    #[error(
+        "workflow run \"{}\" is no longer claimed by this call",
+        escape_control(run_id)
+    )]
     ClaimLost { run_id: String },
-    #[error("workflow step name \"{name}\" is already used in run \"{run_id}\"")]
+    #[error(
+        "workflow step name \"{}\" is already used in run \"{}\"",
+        escape_control(name),
+        escape_control(run_id)
+    )]
     StepNameUsed { run_id: String, name: String },
-    #[error("workflow run \"{run_id}\" has no pending step \"{name}\"")]
+    #[error(
+        "workflow run \"{}\" has no pending step \"{}\"",
+        escape_control(run_id),
+        escape_control(name)
+    )]
     NoPendingStep { run_id: String, name: String },
-    #[error("workflow run \"{run_id}\" not found")]
+    #[error("workflow run \"{}\" not found", escape_control(run_id))]
     NotFound { run_id: String },
     #[error(transparent)]
     Store(#[from] StoreError),
