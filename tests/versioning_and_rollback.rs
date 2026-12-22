@@ -1,9 +1,11 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 
 use tempfile::tempdir;
+use toolweir::config::trust::{approve_project, read_project};
 use toolweir::promotion::{Promoter, Proposal, ProposalKind};
 use toolweir::store::{AssetKind, Store, list_versions};
 use toolweir::types::{AppPaths, AssetName};
@@ -187,5 +189,79 @@ fn import_overwriting_skill_creates_snapshot_and_allows_rollback() {
     assert_eq!(
         active_md,
         "---\nname: triage\ndescription: Original triage\n---\n\nStep 1.\n"
+    );
+}
+
+#[test]
+fn rollback_records_hash_of_restored_global_script() {
+    let dir = tempdir().expect("tempdir");
+    let project_root = dir.path().join("repo");
+    let project_scripts = project_root.join(".toolweir/scripts");
+    fs::create_dir_all(&project_scripts).expect("project scripts dir");
+    let paths = AppPaths::from_root(&dir.path().join("global"))
+        .with_project_dir(Some(project_root.clone()));
+    paths.ensure_dirs().expect("dirs");
+
+    let store = Arc::new(Store::open(&paths.db_file()).expect("store"));
+    let promoter = Promoter::new(paths.clone(), store);
+    for code in [
+        "async function run() { return 1; }\n",
+        "async function run() { return 2; }\n",
+    ] {
+        promoter
+            .commit_active(&Proposal {
+                name: AssetName::parse("s").unwrap(),
+                description: "Global".to_owned(),
+                inputs: BTreeMap::new(),
+                requires_mcp: Vec::new(),
+                kind: ProposalKind::Script {
+                    code: code.to_owned(),
+                },
+            })
+            .expect("commit");
+    }
+
+    fs::write(
+        project_scripts.join("s.toml"),
+        "name = \"s\"\ndescription = \"Project\"\n",
+    )
+    .expect("project toml");
+    fs::write(
+        project_scripts.join("s.js"),
+        "async function run() { return 7; }\n",
+    )
+    .expect("project js");
+    let project = read_project(&project_root)
+        .expect("read project")
+        .expect("project files");
+    approve_project(&paths, &project).expect("approve project");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_toolweir"))
+        .args([
+            "--config-dir",
+            paths.config_dir.to_str().unwrap(),
+            "--data-dir",
+            paths.data_dir.to_str().unwrap(),
+            "--project-dir",
+            project_root.to_str().unwrap(),
+            "rollback",
+            "s",
+        ])
+        .output()
+        .expect("rollback");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let raw = fs::read_to_string(paths.data_dir.join("script_hashes.json")).expect("hashes");
+    let hashes: BTreeMap<String, String> = serde_json::from_str(&raw).expect("json");
+    assert_eq!(
+        hashes,
+        BTreeMap::from([(
+            "s".to_owned(),
+            "36bd8442ec24978d0db298d42993fdc6b4330254a56a4dac1838953199da8ea6".to_owned()
+        )])
     );
 }

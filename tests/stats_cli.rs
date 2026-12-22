@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::process::Command;
 
 use serde_json::{Value, json};

@@ -28,7 +28,7 @@ use crate::server::{ToolweirServer, load_tool_catalog};
 use crate::store::{
     AssetKind, RunStatus, StepOutcome, Store, atomic_write, detect_versioned_kind, diff_asset,
     escape_control, escape_keeping_layout, list_versions, load_active_scripts, load_active_skills,
-    parse_skill_markdown, record_script_hash, rollback_asset, snapshot_script, snapshot_skill,
+    parse_skill_markdown, put_script, put_skill, rollback_asset,
 };
 use crate::types::{AppPaths, AssetName, ServerName};
 use crate::upstream::{
@@ -583,12 +583,7 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
             let js_code = fs::read_to_string(&js_src)
                 .with_context(|| format!("missing paired JS file {}", js_src.display()))?;
 
-            let dst_toml = paths.scripts_dir().join(format!("{}.toml", manifest.name));
-            let dst_js = paths.scripts_dir().join(format!("{}.js", manifest.name));
-            snapshot_script(paths, &manifest.name)?;
-            atomic_write(&dst_toml, toml_text.as_bytes())?;
-            atomic_write(&dst_js, js_code.as_bytes())?;
-            record_script_hash(paths, &manifest.name, &js_code)?;
+            let [_, dst_js] = put_script(paths, &toml_text, &js_code)?;
 
             let scripts = load_active_scripts(paths)?;
             store.replace_scripts(&scripts)?;
@@ -602,9 +597,7 @@ fn cmd_import(paths: &AppPaths, src: &Path) -> anyhow::Result<()> {
             let raw = fs::read_to_string(src)
                 .with_context(|| format!("failed to read {}", src.display()))?;
             let skill = parse_skill_markdown(src, &raw)?;
-            let dst_md = paths.skills_dir().join(format!("{}.md", skill.name));
-            snapshot_skill(paths, &skill.name)?;
-            atomic_write(&dst_md, raw.as_bytes())?;
+            let dst_md = put_skill(paths, &skill.name, &raw)?;
 
             let skills = load_active_skills(paths)?;
             store.replace_skills(&skills)?;
@@ -1163,7 +1156,7 @@ async fn cmd_auth(paths: &AppPaths, command: AuthCommands) -> anyhow::Result<()>
             let server_cfg = cfg
                 .servers
                 .get(&name)
-                .ok_or_else(|| anyhow::anyhow!("server '{name}' not found in config.toml"))?;
+                .ok_or_else(|| anyhow::anyhow!("server '{name}' is not configured"))?;
             let mcp_url = match &server_cfg.transport {
                 UpstreamTransport::Http { url, .. } => Some(url.as_str()),
                 UpstreamTransport::Stdio { .. } => None,
@@ -1251,13 +1244,7 @@ fn cmd_rollback(
     let result = rollback_asset(paths, kind, &name, version)?;
     let store = Store::open(&paths.db_file())?;
     match kind {
-        AssetKind::Script => {
-            let scripts = load_active_scripts(paths)?;
-            if let Some(restored) = scripts.iter().find(|s| s.manifest.name == name) {
-                record_script_hash(paths, &name, &restored.code)?;
-            }
-            store.replace_scripts(&scripts)?;
-        }
+        AssetKind::Script => store.replace_scripts(&load_active_scripts(paths)?)?,
         AssetKind::Skill => store.replace_skills(&load_active_skills(paths)?)?,
     }
     let backup = result.backup_version.as_deref().unwrap_or("none");

@@ -64,7 +64,7 @@ Clients send `Authorization: Bearer <token>` to `/mcp`; `GET /healthz` needs no 
 - **Approved project files**: a repo's `.toolweir.toml`, `.toolweir/scripts/`, and `.toolweir/skills/` load only after `toolweir allow` shows and approves them, and stop loading when any of them changes.
 - **No plaintext secrets**: integrates with [Varlock](https://varlock.dev) (`direct` or `proxy` egress mode) and redacts any echoed secret before output reaches the LLM.
 - **Human-gated promotion**: approve repeated workflows into reusable scripts or skills in-chat, or quarantine drafts in `staging/` for `toolweir review`.
-- **Live hot-reload**: edit `config.toml`, `scripts/`, or `skills/` without restarting `toolweir serve`.
+- **Live hot-reload**: edit `config.toml`, `scripts/`, `skills/`, or approved project files without restarting `toolweir serve`.
 
 ## Documentation
 

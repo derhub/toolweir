@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::clock;
 use crate::config::trust::{ProjectFiles, TrustError, load_approved_project};
+use crate::store::versions::{snapshot_script, snapshot_skill};
 use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
 
 #[derive(Debug, Error)]
@@ -81,6 +82,16 @@ pub struct ScriptManifest {
 pub struct ScriptAsset {
     pub manifest: ScriptManifest,
     pub code: String,
+    pub origin: ScriptOrigin,
+}
+
+/// Where a loaded script came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptOrigin {
+    /// `scripts/`; its hash is recorded on write and checked by integrity verification.
+    Global,
+    /// Project `.toolweir/scripts/`, loaded from the bytes approved by `toolweir allow`.
+    Project,
 }
 
 impl ScriptAsset {
@@ -226,7 +237,14 @@ fn load_scripts_from_dir(
             path: js_path,
             source,
         })?;
-        out.insert(manifest.name.clone(), ScriptAsset { manifest, code });
+        out.insert(
+            manifest.name.clone(),
+            ScriptAsset {
+                manifest,
+                code,
+                origin: ScriptOrigin::Global,
+            },
+        );
     }
     Ok(())
 }
@@ -254,7 +272,14 @@ fn load_project_scripts(
             });
         };
         let code = (*code).to_owned();
-        out.insert(manifest.name.clone(), ScriptAsset { manifest, code });
+        out.insert(
+            manifest.name.clone(),
+            ScriptAsset {
+                manifest,
+                code,
+                origin: ScriptOrigin::Project,
+            },
+        );
     }
     Ok(())
 }
@@ -474,6 +499,38 @@ pub fn record_script_hash(
     code: &str,
 ) -> Result<(), AssetError> {
     set_script_hash(paths, name, Some(sha256_hex(code.as_bytes())))
+}
+
+/// Installs a global script: snapshots the active version, writes `<name>.toml` and
+/// `<name>.js`, and records the JS hash. Returns the written `[toml, js]` paths.
+/// The caller reindexes.
+pub fn put_script(
+    paths: &AppPaths,
+    manifest_toml: &str,
+    code: &str,
+) -> Result<[PathBuf; 2], AssetError> {
+    let dir = paths.scripts_dir();
+    let name = parse_script_manifest(&dir, manifest_toml)?.name;
+    let toml_path = dir.join(format!("{name}.toml"));
+    let js_path = dir.join(format!("{name}.js"));
+    snapshot_script(paths, &name)?;
+    atomic_write(&toml_path, manifest_toml.as_bytes())?;
+    atomic_write(&js_path, code.as_bytes())?;
+    record_script_hash(paths, &name, code)?;
+    Ok([toml_path, js_path])
+}
+
+/// Installs a global skill: snapshots the active version and writes `<name>.md`.
+/// Returns the written path. The caller reindexes.
+pub fn put_skill(
+    paths: &AppPaths,
+    name: &AssetName,
+    markdown: &str,
+) -> Result<PathBuf, AssetError> {
+    let md_path = paths.skills_dir().join(format!("{name}.md"));
+    snapshot_skill(paths, name)?;
+    atomic_write(&md_path, markdown.as_bytes())?;
+    Ok(md_path)
 }
 
 /// Why a script did not pass [`verify_script_hash`].

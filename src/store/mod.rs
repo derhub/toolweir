@@ -9,10 +9,13 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use thiserror::Error;
 
+use crate::clock;
+
 pub use assets::{
-    AssetError, InputParamSpec, ScriptAsset, ScriptIntegrityError, ScriptManifest, SkillAsset,
-    atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
-    record_script_hash, render_skill_markdown, sha256_hex, verify_script_hash,
+    AssetError, InputParamSpec, ScriptAsset, ScriptIntegrityError, ScriptManifest, ScriptOrigin,
+    SkillAsset, atomic_write, load_active_scripts, load_active_skills, parse_skill_markdown,
+    put_script, put_skill, record_script_hash, render_skill_markdown, sha256_hex,
+    verify_script_hash,
 };
 pub use index::{
     CachedToolRecord, ContextSavingsSummary, ExecutionRecord, IndexKind, PatternHint, SearchHit,
@@ -28,6 +31,11 @@ pub use workflows::{
     escape_keeping_layout,
 };
 
+/// Stamped into `PRAGMA user_version`; a database stamped higher is refused.
+const SCHEMA_VERSION: i64 = 1;
+/// How long telemetry rows and finished workflow runs are kept.
+const RETENTION_SECS: i64 = 30 * 24 * 3600;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("failed to create store directory {path}: {source}")]
@@ -41,6 +49,10 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("database lock poisoned")]
     LockPoisoned,
+    #[error(
+        "database schema version {found} is newer than the supported version {supported}; upgrade toolweir"
+    )]
+    SchemaTooNew { found: i64, supported: i64 },
     #[error(transparent)]
     Asset(#[from] AssetError),
 }
@@ -67,7 +79,15 @@ impl Store {
         Self::init_conn(conn)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self, StoreError> {
+    fn init_conn(mut conn: Connection) -> Result<Self, StoreError> {
+        // Checked before anything writes, so a newer database stays untouched.
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if found > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA foreign_keys = ON;
@@ -143,8 +163,21 @@ impl Store {
                  UNIQUE (run_id, name)
              );",
         )?;
+        if found == 0 {
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        Self::prune(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn prune(conn: &mut Connection) -> Result<(), StoreError> {
+        let cutoff_secs = clock::unix_secs() as i64 - RETENTION_SECS;
+        let tx = conn.transaction()?;
+        index::prune_telemetry(&tx, cutoff_secs)?;
+        workflows::prune_finished(&tx, cutoff_secs.saturating_mul(1000))?;
+        tx.commit()?;
+        Ok(())
     }
 }

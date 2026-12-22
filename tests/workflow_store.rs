@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use toolweir::store::{

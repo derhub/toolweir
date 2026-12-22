@@ -146,45 +146,19 @@ fn build_resources_object(
     server: &ServerName,
     cfg: &McpBindingConfig,
 ) -> boa_engine::JsObject {
-    let list_fn = {
-        let srv = server.clone();
-        let guard = Arc::clone(&cfg.guard);
-        let call_log = Rc::clone(&cfg.call_log);
-        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
-        unsafe {
-            NativeFunction::from_closure(move |_this, _args, ctx| {
-                Ok(enqueue_call(
-                    &guard,
-                    &call_log,
-                    &srv,
-                    UpstreamOp::ListResources,
-                    ctx,
-                ))
-            })
+    let list_fn = build_guarded_fn(server, cfg, |_args, _ctx| Ok(UpstreamOp::ListResources));
+    let read_fn = build_guarded_fn(server, cfg, |args, ctx| {
+        let uri = args
+            .get_or_undefined(0)
+            .to_string(ctx)?
+            .to_std_string_escaped();
+        if uri.trim().is_empty() {
+            return Err(JsNativeError::typ()
+                .with_message("mcp.<server>.$resources.read(uri) requires a non-empty URI")
+                .into());
         }
-    };
-
-    let read_fn = {
-        let srv = server.clone();
-        let guard = Arc::clone(&cfg.guard);
-        let call_log = Rc::clone(&cfg.call_log);
-        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
-        unsafe {
-            NativeFunction::from_closure(move |_this, args, ctx| {
-                let uri = args
-                    .get_or_undefined(0)
-                    .to_string(ctx)?
-                    .to_std_string_escaped();
-                if uri.trim().is_empty() {
-                    return Err(JsNativeError::typ()
-                        .with_message("mcp.<server>.$resources.read(uri) requires a non-empty URI")
-                        .into());
-                }
-                let op = UpstreamOp::ReadResource { uri };
-                Ok(enqueue_call(&guard, &call_log, &srv, op, ctx))
-            })
-        }
-    };
+        Ok(UpstreamOp::ReadResource { uri })
+    });
 
     ObjectInitializer::new(ctx)
         .function(list_fn, js_string!("list"), 0)
@@ -197,55 +171,48 @@ fn build_prompts_object(
     server: &ServerName,
     cfg: &McpBindingConfig,
 ) -> boa_engine::JsObject {
-    let list_fn = {
-        let srv = server.clone();
-        let guard = Arc::clone(&cfg.guard);
-        let call_log = Rc::clone(&cfg.call_log);
-        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
-        unsafe {
-            NativeFunction::from_closure(move |_this, _args, ctx| {
-                Ok(enqueue_call(
-                    &guard,
-                    &call_log,
-                    &srv,
-                    UpstreamOp::ListPrompts,
-                    ctx,
-                ))
-            })
+    let list_fn = build_guarded_fn(server, cfg, |_args, _ctx| Ok(UpstreamOp::ListPrompts));
+    let get_fn = build_guarded_fn(server, cfg, |args, ctx| {
+        let name = args
+            .get_or_undefined(0)
+            .to_string(ctx)?
+            .to_std_string_escaped();
+        if name.trim().is_empty() {
+            return Err(JsNativeError::typ()
+                .with_message("mcp.<server>.$prompts.get(name, args?) requires a prompt name")
+                .into());
         }
-    };
-
-    let get_fn = {
-        let srv = server.clone();
-        let guard = Arc::clone(&cfg.guard);
-        let call_log = Rc::clone(&cfg.call_log);
-        // SAFETY: captured Rust Arc/Rc/String hold no Boa GC-traceable values.
-        unsafe {
-            NativeFunction::from_closure(move |_this, args, ctx| {
-                let name = args
-                    .get_or_undefined(0)
-                    .to_string(ctx)?
-                    .to_std_string_escaped();
-                if name.trim().is_empty() {
-                    return Err(JsNativeError::typ()
-                        .with_message(
-                            "mcp.<server>.$prompts.get(name, args?) requires a prompt name",
-                        )
-                        .into());
-                }
-                let op = UpstreamOp::GetPrompt {
-                    name,
-                    args: js_to_json_or_empty_obj(args.get_or_undefined(1), ctx)?,
-                };
-                Ok(enqueue_call(&guard, &call_log, &srv, op, ctx))
-            })
-        }
-    };
+        Ok(UpstreamOp::GetPrompt {
+            name,
+            args: js_to_json_or_empty_obj(args.get_or_undefined(1), ctx)?,
+        })
+    });
 
     ObjectInitializer::new(ctx)
         .function(list_fn, js_string!("list"), 0)
         .function(get_fn, js_string!("get"), 2)
         .build()
+}
+
+/// A native function that sends the op built from its JS args through the call guard.
+///
+/// `to_op` is a `fn` pointer, so it cannot capture Boa GC-traceable values.
+fn build_guarded_fn(
+    server: &ServerName,
+    cfg: &McpBindingConfig,
+    to_op: fn(&[JsValue], &mut Context) -> JsResult<UpstreamOp>,
+) -> NativeFunction {
+    let server = server.clone();
+    let guard = Arc::clone(&cfg.guard);
+    let call_log = Rc::clone(&cfg.call_log);
+
+    // SAFETY: captured Rust Arc/Rc/String/fn pointer hold no Boa GC-traceable values.
+    unsafe {
+        NativeFunction::from_closure(move |_this, args, ctx| {
+            let op = to_op(args, ctx)?;
+            Ok(enqueue_call(&guard, &call_log, &server, op, ctx))
+        })
+    }
 }
 
 fn build_mcp_tool_fn(

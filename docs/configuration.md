@@ -42,7 +42,7 @@ Configure execution bounds under `[sandbox]` in `config.toml`:
 - `upstream_timeout_ms` (default `15000`): per-call timeout for each `mcp.<server>.<tool>(args)` invocation; rejects only that promise so scripts can handle partial failures with `try/catch` or `Promise.allSettled`.
 - `max_concurrent_calls` (default `8`): maximum number of in-flight `mcp.*` calls allowed concurrently during `Promise.all` batching.
 - `max_result_bytes` (default `65536`): maximum serialized byte size of the JSON value returned by `execute`; oversized returns fail with an error instructing the script to filter or summarize in JS.
-- `verify_script_integrity` (default `false`): when `true`, verifies every active script's SHA-256 against `~/.local/share/toolweir/script_hashes.json` (recorded on promotion, import, and rollback) before execution.
+- `verify_script_integrity` (default `false`): when `true`, verifies every active global script's SHA-256 against `~/.local/share/toolweir/script_hashes.json` (recorded on promotion, import, and rollback) before execution. Project scripts are not hashed there; their approved bytes are pinned by `toolweir allow`.
 - `max_loop_iterations`, `max_recursion_limit`, `max_stack_size`, `max_log_bytes`: synchronous execution and log-buffer caps.
 
 ## Secrets & Varlock Modes
@@ -70,17 +70,17 @@ Every command accepts `--config-dir <path>`, `--data-dir <path>`, `--project-dir
 
 - `toolweir allow`: show the project `.toolweir.toml`, scripts, and skills and approve their current contents (see [Project Overlays & Profiles](#project-overlays--profiles)).
 - `toolweir init [--force]`: scaffold `config.toml` and `.env.schema` in the config directory (skipping existing files unless `--force` is passed) and print MCP client snippets for Claude Code, Cursor, and OpenCode.
-- `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, and `skills/` (`--no-watch` disables hot-reload).
+- `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, `skills/`, and approved project files (`--no-watch` disables hot-reload).
 - `toolweir serve --http 127.0.0.1:8787 [--bearer-token <token>] [--allow-non-loopback]`: serve MCP over Streamable HTTP/SSE at `/mcp` and expose `GET /healthz` for readiness checks. Binds loopback-only by default; `--bearer-token` (or `TOOLWEIR_HTTP_TOKEN`, preferred because argv is visible in the process list) enforces `Authorization: Bearer <token>` on `/mcp`. An empty token is an error rather than disabling auth. A non-loopback address needs both `--allow-non-loopback` and a token. `TOOLWEIR_HTTP_TOKEN` is removed from the environment of stdio upstream servers and the Varlock binary. Shuts down upstream clients cleanly on `SIGINT`/`SIGTERM`.
 - `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
 - `toolweir review [name] [--approve | --discard]`: inspect, approve (committing atomically and refreshing search), or discard staged proposals.
 - `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.
 - `toolweir doctor [--json]`: verify config and secret resolution, Varlock/proxy setup, SQLite FTS5 + active assets, and live upstream MCP server reachability (exits 0 on pass/warn, 1 on any error, never prints secret values).
 - `toolweir run <script> [--args '<json>'] [--staged]`: execute an active script from `scripts/` (or a quarantined draft from `staging/` with `--staged`) directly from the terminal against configured upstreams and print JSON output to stdout.
-- `toolweir stats [--json] [--limit <n>]`: display execution counts, top called tools, top call sequences, and workflow promotion candidates recorded in `toolweir.db`.
+- `toolweir stats [--json] [--limit <n>]`: display execution counts, top called tools, top call sequences, and workflow promotion candidates recorded in `toolweir.db`. Telemetry older than 30 days is deleted when the database is opened, so counts cover that window.
 - `toolweir import-mcp <path> [--apply]`: import upstream servers from a Claude Code / Cursor (`mcpServers`) or OpenCode (`mcp`) JSON config into `config.toml` and `.env.schema`, replacing literal secrets with `${VAR_NAME}` placeholders (dry-run by default; `--apply` merges without overwriting existing servers).
 - `toolweir search <query> [--limit <n>] [--json]`: query the local FTS5 index across active scripts, skills, and cached upstream tool signatures directly from the terminal.
-- `toolweir history [--limit <n>] [--json] [--export <path>]`: show recent sandbox execution records (with p50/p95 latency) or export scrubbed records as JSONL.
+- `toolweir history [--limit <n>] [--json] [--export <path>]`: show recent sandbox execution records (with p50/p95 latency) or export scrubbed records as JSONL. Records older than 30 days are deleted when the database is opened.
 - `search`, `history`, and `stats` print upstream-supplied text (tool names, descriptions, call names, errors) with control, format and invisible (default-ignorable) characters escaped; their `--json` output escapes every control character. `history --export` writes plain JSONL.
 - `toolweir daemon <start [--addr 127.0.0.1:8787] | status [--json] | stop>`: manage a shared background daemon so multiple editors can attach via `toolweir serve --attach` without duplicating upstream servers.
 - `toolweir validate [--json]`: statically validate `config.toml`, all active scripts (manifest + JS syntax), all active skills, and all staged proposals (exits 0 when valid, 1 on any issue).

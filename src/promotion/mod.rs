@@ -16,8 +16,8 @@ use crate::config::trust::load_approved_project;
 use crate::store::assets::{lock_file, script_hash, set_script_hash};
 use crate::store::{
     AssetError, InputParamSpec, ScriptManifest, SkillAsset, Store, StoreError, atomic_write,
-    escape_control, load_active_scripts, load_active_skills, record_script_hash,
-    render_skill_markdown, snapshot_script, snapshot_skill,
+    escape_control, load_active_scripts, load_active_skills, put_script, put_skill,
+    render_skill_markdown,
 };
 use crate::types::{AppPaths, AssetName, IdentifierError, ServerName};
 
@@ -325,20 +325,7 @@ impl Promoter {
             inputs: proposal.inputs.clone(),
         };
         let toml_body = toml::to_string_pretty(&manifest)?;
-        let toml_path = self
-            .paths
-            .scripts_dir()
-            .join(format!("{}.toml", proposal.name));
-        let js_path = self
-            .paths
-            .scripts_dir()
-            .join(format!("{}.js", proposal.name));
-
-        snapshot_script(&self.paths, &proposal.name)?;
-        atomic_write(&toml_path, toml_body.as_bytes())?;
-        atomic_write(&js_path, code.as_bytes())?;
-        record_script_hash(&self.paths, &proposal.name, code)?;
-        Ok(vec![toml_path, js_path])
+        Ok(put_script(&self.paths, &toml_body, code)?.into())
     }
 
     fn write_skill_file(
@@ -353,13 +340,7 @@ impl Promoter {
             body: instructions.to_owned(),
         };
         let md = render_skill_markdown(&skill);
-        let md_path = self
-            .paths
-            .skills_dir()
-            .join(format!("{}.md", proposal.name));
-        snapshot_skill(&self.paths, &proposal.name)?;
-        atomic_write(&md_path, md.as_bytes())?;
-        Ok(md_path)
+        Ok(put_skill(&self.paths, &proposal.name, &md)?)
     }
 
     fn write_staged(

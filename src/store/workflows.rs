@@ -279,6 +279,29 @@ impl From<rusqlite::Error> for WorkflowError {
     }
 }
 
+/// Deletes completed, failed, and cancelled runs last updated before `cutoff_ms`,
+/// journal first. A pruned `run_id` is free: claiming it starts a new run.
+pub(super) fn prune_finished(conn: &Connection, cutoff_ms: i64) -> rusqlite::Result<()> {
+    for sql in [
+        "DELETE FROM workflow_journal WHERE run_id IN (
+             SELECT run_id FROM workflow_runs
+             WHERE status IN (?1, ?2, ?3) AND updated_at_ms < ?4
+         )",
+        "DELETE FROM workflow_runs WHERE status IN (?1, ?2, ?3) AND updated_at_ms < ?4",
+    ] {
+        conn.execute(
+            sql,
+            params![
+                RunStatus::Completed,
+                RunStatus::Failed,
+                RunStatus::Cancelled,
+                cutoff_ms
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Claims `run_id` for `owner` for `lease_ms`, creating the run if absent.
     ///

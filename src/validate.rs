@@ -7,7 +7,7 @@ use boa_engine::{Context, Script, Source};
 use serde::Serialize;
 
 use crate::config::trust::load_approved_project;
-use crate::config::{ProjectOverlay, ToolweirConfig};
+use crate::config::{ConfigError, ProjectOverlay, ToolweirConfig, load_raw_config};
 use crate::promotion::{ProposalKind, StagedProposal};
 use crate::store::{ScriptManifest, parse_skill_markdown};
 use crate::types::AppPaths;
@@ -62,6 +62,7 @@ pub fn validate_workspace(paths: &AppPaths) -> ValidationReport {
     let (project_scripts, project_skills) = validate_project(paths, &mut issues);
     checked_scripts += project_scripts;
     checked_skills += project_skills;
+    validate_profile(paths, &mut issues);
 
     ValidationReport {
         ok: issues.is_empty(),
@@ -70,6 +71,17 @@ pub fn validate_workspace(paths: &AppPaths) -> ValidationReport {
         checked_skills,
         checked_staged,
         issues,
+    }
+}
+
+/// Reports a `--profile` that neither `config.toml` nor the approved overlay defines.
+/// Other load failures are already issues of the file that causes them.
+fn validate_profile(paths: &AppPaths, issues: &mut Vec<ValidationIssue>) {
+    if let Err(ConfigError::UnknownProfile(name)) = load_raw_config(paths) {
+        issues.push(ValidationIssue {
+            path: paths.config_file().display().to_string(),
+            message: format!("unknown profile '{name}'"),
+        });
     }
 }
 

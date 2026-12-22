@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
 use common::text_from_result;
@@ -11,6 +12,7 @@ use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use tokio::sync::Notify;
 use toolweir::config::{SandboxLimits, SecretScrubber, UpstreamServerConfig, UpstreamTransport};
 use toolweir::server::ToolweirServer;
 use toolweir::store::Store;
@@ -151,7 +153,6 @@ command = "echo"
     .expect("write sandbox-only edit");
 
     let summary1 = server.reload_from_disk_async().await.expect("reload 1");
-    assert!(summary1.config_reloaded);
     assert!(!summary1.upstreams_reloaded);
     assert_eq!(connector.connect_calls.load(Ordering::SeqCst), 0);
     assert_eq!(server.current_limits().max_loop_iterations, 9000);
@@ -257,4 +258,114 @@ command = "echo"
 
     drop(client);
     let _ = srv_task.await;
+}
+
+/// Holds the first connect until `release`, so a reload can land while it is in flight.
+#[derive(Default)]
+struct HeldFirstConnector {
+    connect_calls: AtomicUsize,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl UpstreamConnector for HeldFirstConnector {
+    async fn connect(
+        &self,
+        servers: &BTreeMap<ServerName, UpstreamServerConfig>,
+        _proxy_url: Option<&str>,
+    ) -> Result<Arc<dyn UpstreamCaller>, UpstreamError> {
+        if self.connect_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(Arc::new(DynamicMockPool {
+            servers: servers.keys().cloned().collect(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn refresh_after_reload_keeps_reloaded_upstreams() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+
+    let alpha = ServerName::parse("alpha").unwrap();
+    let initial_servers = BTreeMap::from([(
+        alpha.clone(),
+        UpstreamServerConfig {
+            transport: UpstreamTransport::Stdio {
+                command: "echo".to_owned(),
+                args: vec![],
+                env: BTreeMap::new(),
+            },
+            retry: Default::default(),
+            circuit_breaker: Default::default(),
+            tool_filter: Default::default(),
+            required: false,
+            lazy: false,
+            oauth: None,
+            max_calls_per_minute: 0,
+        },
+    )]);
+    let store = Arc::new(Store::open(&paths.db_file()).expect("open db"));
+    let connector = Arc::new(HeldFirstConnector::default());
+    let server = ToolweirServer::initialize_with_connector(
+        paths.clone(),
+        SandboxLimits::default(),
+        SecretScrubber::default(),
+        Arc::clone(&store),
+        Arc::new(DynamicMockPool {
+            servers: vec![alpha],
+        }),
+        initial_servers,
+        None,
+        Some(connector.clone()),
+        None,
+    )
+    .await
+    .expect("init server");
+
+    let refreshing = server.clone();
+    let refresh = tokio::spawn(async move { refreshing.refresh_upstreams_once().await });
+    connector.entered.notified().await;
+
+    fs::write(
+        paths.config_file(),
+        r#"
+[servers.alpha]
+transport = "stdio"
+command = "echo"
+
+[servers.beta]
+transport = "stdio"
+command = "echo"
+"#,
+    )
+    .expect("write add beta");
+    server.reload_from_disk_async().await.expect("reload");
+
+    connector.release.notify_one();
+    let count = refresh.await.expect("join").expect("refresh");
+
+    let live: Vec<String> = server
+        .current_tools()
+        .iter()
+        .map(|t| t.server.to_string())
+        .collect();
+    let indexed: Vec<String> = store
+        .search("beta", 5)
+        .expect("search beta")
+        .into_iter()
+        .map(|h| h.name)
+        .collect();
+    assert_eq!(
+        (count, live, indexed),
+        (
+            2,
+            vec!["alpha".to_owned(), "beta".to_owned()],
+            vec!["ping".to_owned()]
+        )
+    );
 }

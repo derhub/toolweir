@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
 use common::FixedGate;
@@ -10,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tempfile::tempdir;
+use toolweir::config::trust::{approve_project, read_project};
 use toolweir::config::{SandboxLimits, SecretScrubber};
 use toolweir::promotion::{ApprovalDecision, Promoter, Proposal, ProposalKind};
 use toolweir::sandbox::{ExecutionPolicies, Sandbox, ServerCallPolicy};
@@ -236,5 +238,122 @@ fn history_export_writes_jsonl_and_reports_latency_percentiles() {
     assert_eq!(
         records,
         "#2 [ERR] 48ms  mcp.a.c\n  error: boom\n#1 [OK ] 12ms  mcp.a.b\n"
+    );
+}
+
+fn integrity_sandbox(paths: &AppPaths) -> Sandbox {
+    let store = Arc::new(Store::open(&paths.db_file()).expect("store"));
+    let promoter = Arc::new(Promoter::new(paths.clone(), Arc::clone(&store)));
+    let upstream = Arc::new(QuotaUpstream {
+        calls: AtomicUsize::new(0),
+    });
+    let limits = SandboxLimits {
+        verify_script_integrity: true,
+        ..SandboxLimits::default()
+    };
+    Sandbox::new(
+        paths.clone(),
+        limits,
+        SecretScrubber::new(Vec::<String>::new()),
+        store,
+        upstream,
+        promoter,
+    )
+}
+
+#[tokio::test]
+async fn integrity_skips_approved_project_script() {
+    let dir = tempdir().expect("tempdir");
+    let project_root = dir.path().join("repo");
+    let project_scripts = project_root.join(".toolweir/scripts");
+    fs::create_dir_all(&project_scripts).expect("project scripts dir");
+    let paths = AppPaths::from_root(&dir.path().join("global"))
+        .with_project_dir(Some(project_root.clone()));
+    paths.ensure_dirs().expect("dirs");
+    fs::write(
+        project_scripts.join("greet.toml"),
+        "name = \"greet\"\ndescription = \"Project greet\"\n",
+    )
+    .expect("project toml");
+    fs::write(
+        project_scripts.join("greet.js"),
+        "async function run() { return 'project'; }\n",
+    )
+    .expect("project js");
+    let project = read_project(&project_root)
+        .expect("read project")
+        .expect("project files");
+    approve_project(&paths, &project).expect("approve project");
+
+    let out = integrity_sandbox(&paths)
+        .execute(
+            "return await scripts.greet();",
+            vec![],
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
+        )
+        .await
+        .expect("approved project script must run");
+
+    assert_eq!(out.value, json!("project"));
+}
+
+#[tokio::test]
+async fn import_records_integrity_hash() {
+    let dir = tempdir().expect("tempdir");
+    let paths = AppPaths::from_root(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let manifest = dir.path().join("x.toml");
+    fs::write(&manifest, "name = \"x\"\ndescription = \"X\"\n").expect("toml");
+    fs::write(
+        dir.path().join("x.js"),
+        "async function run() { return 7; }\n",
+    )
+    .expect("js");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_toolweir"))
+        .args([
+            "--config-dir",
+            paths.config_dir.to_str().unwrap(),
+            "--data-dir",
+            paths.data_dir.to_str().unwrap(),
+            "import",
+            manifest.to_str().unwrap(),
+        ])
+        .output()
+        .expect("import");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sandbox = integrity_sandbox(&paths);
+    let ok = sandbox
+        .execute(
+            "return await scripts.x();",
+            vec![],
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
+        )
+        .await
+        .expect("imported script must pass");
+    assert_eq!(ok.value, json!(7));
+
+    fs::write(
+        paths.scripts_dir().join("x.js"),
+        "async function run() { return 8; }\n",
+    )
+    .expect("tamper");
+    let err = sandbox
+        .execute(
+            "return await scripts.x();",
+            vec![],
+            Arc::new(FixedGate(ApprovalDecision::Deferred)),
+        )
+        .await
+        .expect_err("tampered script must be rejected");
+
+    assert_eq!(
+        err.to_string(),
+        "sandbox worker thread failed: script 'x' failed integrity check (expected sha256 0365f41c8dbd0c2ea9765fef2a9a7d902feede876a2e09623a53cd3fc0538e96, got 405f7cd1d9b26d77c4e46a4773bb4c0d4f8125f524c3cd66f9832e4570d0ce47)"
     );
 }

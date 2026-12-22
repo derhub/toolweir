@@ -312,6 +312,7 @@ fn prompt_tty(summary: &str) -> Option<ApprovalDecision> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{Path, fits_native_dialog, overflow_dialog_text, tool_call_message};
     use crate::types::ServerName;

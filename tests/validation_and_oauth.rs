@@ -1,3 +1,4 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use std::fs;
 use std::net::SocketAddr;
 use std::process::Command;
@@ -379,4 +380,59 @@ client_id = "toolweir_test_client"
     assert_eq!(load_token(&paths, &srv).expect("load after logout"), None);
 
     let _ = token_server.await;
+}
+
+#[test]
+fn validate_reports_unknown_profile() {
+    let dir = tempdir().expect("tempdir");
+    let config_dir = dir.path().join("cfg");
+    fs::create_dir_all(&config_dir).expect("cfg dir");
+    fs::write(config_dir.join("config.toml"), "[profiles.ci]\n").expect("cfg");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_toolweir"))
+        .args([
+            "--config-dir",
+            config_dir.to_str().unwrap(),
+            "--data-dir",
+            dir.path().join("data").to_str().unwrap(),
+            "--profile",
+            "nope",
+            "validate",
+        ])
+        .output()
+        .expect("validate");
+
+    assert!(!out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = format!(
+        "[FAIL] {}: unknown profile 'nope'\nResult: 1 issue(s) found\n",
+        config_dir.join("config.toml").display()
+    );
+    assert!(stdout.ends_with(&expected), "{stdout}");
+}
+
+#[test]
+fn auth_unknown_server_message() {
+    let dir = tempdir().expect("tempdir");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_toolweir"))
+        .args([
+            "--config-dir",
+            dir.path().join("cfg").to_str().unwrap(),
+            "--data-dir",
+            dir.path().join("data").to_str().unwrap(),
+            "auth",
+            "login",
+            "missing",
+        ])
+        .env_remove("RUST_LOG")
+        .env_remove("TOOLWEIR_PROFILE")
+        .output()
+        .expect("auth login");
+
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Error: server 'missing' is not configured\n"
+    );
 }

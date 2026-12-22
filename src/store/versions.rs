@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use super::assets::{AssetError, atomic_write};
+use super::assets::{AssetError, atomic_write, set_script_hash, sha256_hex};
 use crate::types::{AppPaths, AssetName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -215,7 +215,8 @@ fn choose_version(
 }
 
 /// Restores `version` (or the latest snapshot if `None`) into active storage, first
-/// snapshotting the current active asset so rollback itself is reversible.
+/// snapshotting the current active asset so rollback itself is reversible. A restored
+/// script JS has its hash recorded.
 pub fn rollback_asset(
     paths: &AppPaths,
     kind: AssetKind,
@@ -242,6 +243,9 @@ pub fn rollback_asset(
                     let dst = paths.scripts_dir().join(format!("{name}.{ext}"));
                     atomic_write(&dst, &bytes)?;
                     restored_files.push(dst);
+                    if ext == "js" {
+                        set_script_hash(paths, name, Some(sha256_hex(&bytes)))?;
+                    }
                 }
             }
         }

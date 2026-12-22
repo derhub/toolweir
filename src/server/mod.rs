@@ -252,7 +252,6 @@ impl RuntimeSnapshot {
 pub struct ReloadSummary {
     pub scripts_count: usize,
     pub skills_count: usize,
-    pub config_reloaded: bool,
     pub upstreams_reloaded: bool,
     pub tools_count: usize,
 }
@@ -431,16 +430,23 @@ impl ToolweirServer {
             .await?;
         let merged = load_tool_catalog(&self.store, &servers_cfg, new_upstream.as_ref()).await?;
         let entries: Vec<_> = merged.iter().map(UpstreamTool::to_index_entry).collect();
-        self.store.replace_tools(&entries)?;
         let count = merged.len();
 
-        let mut guard = self
-            .snapshot
-            .write()
-            .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
-        guard.upstream = new_upstream;
-        guard.tools = merged;
-        Ok(count)
+        {
+            let mut guard = self
+                .snapshot
+                .write()
+                .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
+            // A reload during the connect makes this pool stale.
+            if guard.servers_cfg == servers_cfg && guard.proxy_url == proxy_url {
+                self.store.replace_tools(&entries)?;
+                guard.upstream = new_upstream;
+                guard.tools = merged;
+                return Ok(count);
+            }
+        }
+        new_upstream.shutdown().await;
+        Ok(self.current_tools().len())
     }
 
     pub fn current_limits(&self) -> SandboxLimits {
@@ -478,56 +484,54 @@ impl ToolweirServer {
             .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?
             .clone();
 
-        let mut config_reloaded = false;
         let mut upstreams_reloaded = false;
         let mut tools_count = prev.tools.len();
 
-        if self.paths.config_file().exists() {
-            let (cfg, scrubber) = load_resolved_config(&self.paths, None)?;
-            let new_proxy = (cfg.varlock.mode == VarlockMode::Proxy)
-                .then_some(cfg.varlock.proxy_url.clone())
-                .flatten();
+        // Loaded even with no config file: a deleted one or a deleted overlay must
+        // take its servers and limits with it.
+        let (cfg, scrubber) = load_resolved_config(&self.paths, None)?;
+        let new_proxy = (cfg.varlock.mode == VarlockMode::Proxy)
+            .then_some(cfg.varlock.proxy_url.clone())
+            .flatten();
 
-            let upstreams_changed = cfg.servers != prev.servers_cfg || new_proxy != prev.proxy_url;
+        let upstreams_changed = cfg.servers != prev.servers_cfg || new_proxy != prev.proxy_url;
 
-            if upstreams_changed && let Some(connector) = &self.connector {
-                // Two-phase atomic swap: connect and list_tools before mutating live state.
-                let new_upstream = connector
-                    .connect_scrubbed(&cfg.servers, new_proxy.as_deref(), &scrubber)
-                    .await?;
-                let new_tools =
-                    load_tool_catalog(&self.store, &cfg.servers, new_upstream.as_ref()).await?;
-                let entries: Vec<_> = new_tools.iter().map(UpstreamTool::to_index_entry).collect();
-                self.store.replace_tools(&entries)?;
-                tools_count = new_tools.len();
+        if upstreams_changed && let Some(connector) = &self.connector {
+            // Two-phase atomic swap: connect and list_tools before mutating live state.
+            let new_upstream = connector
+                .connect_scrubbed(&cfg.servers, new_proxy.as_deref(), &scrubber)
+                .await?;
+            let new_tools =
+                load_tool_catalog(&self.store, &cfg.servers, new_upstream.as_ref()).await?;
+            let entries: Vec<_> = new_tools.iter().map(UpstreamTool::to_index_entry).collect();
+            tools_count = new_tools.len();
 
-                let mut guard = self
-                    .snapshot
-                    .write()
-                    .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
-                guard.limits = cfg.sandbox;
-                guard.scrubber = scrubber;
-                guard.upstream = new_upstream;
-                guard.tools = new_tools;
-                guard.servers_cfg = cfg.servers;
-                guard.proxy_url = new_proxy;
-                upstreams_reloaded = true;
-            } else {
-                let mut guard = self
-                    .snapshot
-                    .write()
-                    .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
-                guard.limits = cfg.sandbox;
-                guard.scrubber = scrubber;
-                guard.servers_cfg = cfg.servers;
-            }
-            config_reloaded = true;
+            let mut guard = self
+                .snapshot
+                .write()
+                .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
+            // Under the lock, so a concurrent refresh cannot index over these tools.
+            self.store.replace_tools(&entries)?;
+            guard.limits = cfg.sandbox;
+            guard.scrubber = scrubber;
+            guard.upstream = new_upstream;
+            guard.tools = new_tools;
+            guard.servers_cfg = cfg.servers;
+            guard.proxy_url = new_proxy;
+            upstreams_reloaded = true;
+        } else {
+            let mut guard = self
+                .snapshot
+                .write()
+                .map_err(|_| anyhow::anyhow!("runtime snapshot poisoned"))?;
+            guard.limits = cfg.sandbox;
+            guard.scrubber = scrubber;
+            guard.servers_cfg = cfg.servers;
         }
 
         Ok(ReloadSummary {
             scripts_count: scripts.len(),
             skills_count: skills.len(),
-            config_reloaded,
             upstreams_reloaded,
             tools_count,
         })

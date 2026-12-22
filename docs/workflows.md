@@ -6,7 +6,7 @@ Not exactly-once. Side effects outside `ctx.run` run again on every replay. A `c
 
 Two rules cause most failures:
 
-- Editing a script between suspend and resume can fail the run permanently when the step order changes. The run becomes `failed` and cannot be retried under the same `runId`.
+- Editing a script between suspend and resume can fail the run permanently when the step order changes. The run becomes `failed` and cannot be retried under the same `runId` until it is pruned (see [Limits](#limits)).
 - Never call `ctx.*` inside a `ctx.run` fn; the runtime does not refuse it. Called before the fn's first `await`, the inner step succeeds live, but replay skips the outer fn, so the next replay fails the run with divergence. Called after an `await`, the outer step never settles: the `execute` fails with "JavaScript promise did not settle" (or times out while other work is pending), and the run stays suspended on the outer step until `toolweir workflow resolve`.
 
 ## API
@@ -44,7 +44,7 @@ Use `ctx.waitForSignal` for approvals that outlive one call. A `ctx.run` that al
 ## Run identity and the script hash
 
 - A run stores the script text and its SHA-256. Claiming an existing `runId` with different text fails with "started by a different script; use a new runId".
-- A completed `runId` with the same script returns the stored result without running the body. A different script fails the same way.
+- A completed `runId` with the same script returns the stored result without running the body. A different script fails the same way. Both hold until the run is pruned (see [Limits](#limits)).
 - For `toolweir run <name>`, the stored text is only the wrapper `return await scripts.<name>(args);` with the arguments inlined. The hash covers the wrapper, not the script file. Editing `scripts/<name>.js` between suspend and resume does not change the hash. `toolweir workflow resume` reloads the current file, and step divergence is the only check that catches the edit.
 - `toolweir run <name> --staged` inlines the staged draft text, so resume runs that stored text, not the file.
 - For direct `execute` code, the hash covers the whole submitted code.
@@ -69,7 +69,7 @@ Use `ctx.waitForSignal` for approvals that outlive one call. A `ctx.run` that al
 
 ## Failure and cancellation
 
-- A body that throws ends the run as `failed`. The error text is stored. `workflow resume` refuses it, and the same `runId` cannot be reused.
+- A body that throws ends the run as `failed`. The error text is stored. `workflow resume` refuses it, and the same `runId` cannot be reused until the run is pruned (see [Limits](#limits)).
 - A `ctx.run` that throws journals `failed`. The live call and every replay throw a plain `Error` with the stored message; the error class is not kept. The body may catch it.
 - A `ctx.run` result with no JSON form (a BigInt, a cyclic object) journals `failed` with "workflow step result is not JSON: <reason>", and the live call throws that `Error` as replay does. A body result with no JSON form fails the run with "workflow result is not JSON: <reason>".
 - `toolweir workflow cancel` on a running or suspended run sets it to `cancelled`. An `execute` already in progress does not stop immediately. Its next new journal write (a new step) throws a JS error with "is cancelled" in the body. A body that catches that error and returns a value still returns it to the caller, but the stored status stays `cancelled`.
@@ -92,7 +92,7 @@ Use `ctx.waitForSignal` for approvals that outlive one call. A `ctx.run` that al
 
 ## Limits
 
-- Journal retention: `workflow_runs` and `workflow_journal` grow without bound. No command prunes them.
+- Retention: completed, failed, and cancelled runs last updated more than 30 days ago are deleted with their journals when `toolweir.db` is opened. Running and suspended runs are kept at any age. Pruning a finished run frees its `runId`: reusing it starts a new run, and every side effect runs again. Do not rely on a `runId` for deduplication beyond 30 days.
 - One `toolweir.workflow` call per `execute`. A second call fails.
 - `toolweir.workflow` throws "disabled in dry-run mode" under dry-run (`toolweir run --dry-run`), so dry-run stubs are never journaled as step results.
 - No wake-up scheduler. A suspended run advances only when something runs `execute` or `toolweir workflow resume`.

@@ -531,6 +531,21 @@ impl Store {
     }
 }
 
+/// Deletes telemetry recorded before `cutoff_secs`.
+pub(super) fn prune_telemetry(
+    conn: &rusqlite::Connection,
+    cutoff_secs: i64,
+) -> rusqlite::Result<()> {
+    for sql in [
+        "DELETE FROM call_sequences WHERE created_at < ?1",
+        "DELETE FROM execution_log WHERE started_at < ?1",
+        "DELETE FROM context_savings WHERE created_at < ?1",
+    ] {
+        conn.execute(sql, params![cutoff_secs])?;
+    }
+    Ok(())
+}
+
 fn parse_search_filters(query: &str) -> (Option<String>, Option<String>, String) {
     let mut server_filter = None;
     let mut kind_filter = None;

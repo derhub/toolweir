@@ -307,6 +307,7 @@ fn bearer_token_hex(bytes: &[u8; 32]) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::{bearer_token_hex, generate_bearer_token};
 

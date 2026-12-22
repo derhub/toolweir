@@ -22,7 +22,7 @@ use thiserror::Error;
 
 use crate::config::{SandboxLimits, SecretScrubber};
 use crate::promotion::{ApprovalGate, Promoter};
-use crate::store::{PatternHint, Store, load_active_scripts, verify_script_hash};
+use crate::store::{PatternHint, ScriptOrigin, Store, load_active_scripts, verify_script_hash};
 use crate::types::{AppPaths, ServerName};
 use crate::upstream::{UpstreamCaller, UpstreamTool};
 use bridge::{
@@ -126,7 +126,11 @@ impl Sandbox {
         let active_scripts = load_active_scripts(&self.paths)
             .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
         if limits.verify_script_integrity {
-            for script in &active_scripts {
+            // Project scripts are pinned by `toolweir allow`, which hashes their bytes.
+            for script in active_scripts
+                .iter()
+                .filter(|s| s.origin == ScriptOrigin::Global)
+            {
                 verify_script_hash(&self.paths, &script.manifest.name, &script.code)
                     .map_err(|e| SandboxError::WorkerFailed(e.to_string()))?;
             }
