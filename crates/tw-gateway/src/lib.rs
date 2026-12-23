@@ -19,7 +19,7 @@ use tw_model::{
     StepAssigner, StepLabel, Target, ToolName, UnknownCause,
 };
 use tw_policy::Policy;
-use tw_secrets::{Scrubber, Vault};
+use tw_secrets::{Scrubber, Vault, VaultError};
 use tw_store::{Blob, EffectRow, Epoch, Store, StoreError};
 use tw_upstream::Upstream;
 
@@ -40,6 +40,8 @@ pub enum GatewayError {
     Json(#[from] serde_json::Error),
     #[error("random source failed: {0}")]
     Random(String),
+    #[error("cannot load secret {name} for scrubbing: {source}")]
+    Vault { name: String, source: VaultError },
     #[error("unknown upstream server {0}")]
     UnknownServer(ServerName),
     #[error("upstream {server} lists no tool {tool:?}")]
@@ -127,8 +129,11 @@ pub struct Gateway {
     policy: Policy,
     key: DigestKey,
     vault: Vault,
-    /// Every secret value this process bound; scrubbed from all it stores or returns.
+    /// Every secret value known to this process; scrubbed from all it stores or returns.
     scrubber: Scrubber,
+    /// Whether `scrubber` holds every policy and vault secret yet; done on first need,
+    /// so commands that read no upstream reply never touch the secrets.
+    seeded: bool,
     /// Unique per process (pid plus a random nonce), so two processes never share a
     /// lease and the epoch fences each of them.
     owner: String,
@@ -153,6 +158,7 @@ impl Gateway {
             key,
             vault,
             scrubber: Scrubber::default(),
+            seeded: false,
             owner: format!("tw:{}:{}", std::process::id(), random_hex(8)?),
             breaker: CircuitBreaker::new(),
             rate: RateLimiter::new(),
@@ -228,6 +234,30 @@ impl Gateway {
         let _ = self
             .store
             .append(&run.run, run.epoch, tw_model::Body::Finished { end })?;
+        Ok(())
+    }
+
+    /// Loads every secret the policy or the vault's sources name into the scrubber, so a
+    /// tool that echoes one is scrubbed even when this process never binds it (plain
+    /// text arguments, recovery). Unset secrets are skipped; any other failure refuses
+    /// the call path that needed it.
+    fn seed_scrubber(&mut self) -> Result<(), GatewayError> {
+        if self.seeded {
+            return Ok(());
+        }
+        let mut names = self.policy.secret_names();
+        names.extend(self.vault.configured_names());
+        let known =
+            self.vault
+                .known_values(&names)
+                .map_err(|(name, source)| GatewayError::Vault {
+                    name: name.to_string(),
+                    source,
+                })?;
+        for (_, value) in &known {
+            self.scrubber.add(value.expose());
+        }
+        self.seeded = true;
         Ok(())
     }
 

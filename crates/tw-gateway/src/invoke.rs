@@ -95,6 +95,7 @@ impl Gateway {
             args,
             label,
         } = request;
+        self.seed_scrubber()?;
         let config = self
             .upstream
             .server(&server)

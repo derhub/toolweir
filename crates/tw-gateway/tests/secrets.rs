@@ -275,3 +275,68 @@ async fn unset_secret_is_not_sent() {
         )
     );
 }
+
+#[tokio::test]
+async fn secret_echoed_without_binding_is_scrubbed() {
+    // The value arrives in plain text, so this process never binds it; a fresh gateway
+    // must still know it from the vault.
+    let fx = Fixture::new();
+    fx.vault()
+        .set_secret(&SecretName::parse("github").unwrap(), SECRET)
+        .unwrap();
+    let mut gw = fx.gateway(&policy_allowing("github"));
+    let mut run = gw.start_run(None, &json!({})).unwrap();
+    let mut request = request_with_handle();
+    request.args.insert("token".to_owned(), Value::from(SECRET));
+
+    let delivered = gw.invoke(&mut run, request).await.unwrap();
+
+    let Delivered::Ok { result, .. } = &delivered else {
+        panic!("call did not complete: {delivered:?}");
+    };
+    assert_eq!(
+        (leaks(&result.to_string()), leaks_bytes(&fx.on_disk())),
+        (false, false)
+    );
+}
+
+#[tokio::test]
+async fn unresolvable_secret_refuses_the_call_not_the_gateway() {
+    let fx = Fixture::new();
+    let sources = SecretsFile::parse(
+        "[varlock]\nbin = \"/nonexistent/varlock\"\ndir = \"/\"\n[secret.github]\nvarlock = \"GITHUB_TOKEN\"\n",
+    )
+    .unwrap();
+    let vault = Vault::new(
+        Box::new(Keyring::new(fx.keys.clone())),
+        fx.dir.path().join("keys.lock"),
+        sources,
+    );
+    let mut gw = Gateway::new(
+        Store::open(
+            &fx.db,
+            &MasterKey::from_bytes([8; 32]),
+            &DigestKey::from_bytes([9; 32]),
+        )
+        .unwrap(),
+        ServersFile::parse("").unwrap(),
+        Policy::parse("").unwrap(),
+        DigestKey::from_bytes([9; 32]),
+        vault,
+        Box::new(Refuse),
+    )
+    .unwrap();
+    let mut run = gw.start_run(None, &json!({})).unwrap();
+
+    let err = gw
+        .invoke(&mut run, request_with_handle())
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string().starts_with(
+            "cannot load secret github for scrubbing: varlock: /nonexistent/varlock failed to start"
+        ),
+        "{err}"
+    );
+}

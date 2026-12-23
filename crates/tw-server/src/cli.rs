@@ -17,7 +17,7 @@ use tw_model::{
     SecretName, ServerName, StepLabel, Target, ToolName, UnknownCause,
 };
 use tw_policy::Policy;
-use tw_secrets::{Resolved, Scrubber, SecretsFile, Vault, VaultError};
+use tw_secrets::{Scrubber, SecretsFile, Vault};
 use tw_store::Store;
 use zeroize::Zeroizing;
 
@@ -333,12 +333,13 @@ fn refuse_plaintext_secrets(gateway: &Gateway, args: &Map<String, Value>) -> any
     let mut names = gateway.policy().secret_names();
     names.extend(gateway.vault().configured_names());
     let args = Value::Object(args.clone());
-    for name in names {
-        let value = match gateway.vault().resolve(&name) {
-            Ok(Resolved::Value(value)) => value,
-            Ok(Resolved::Placeholder(_)) | Err(VaultError::NotSet(_)) => continue,
-            Err(err) => bail!("cannot check the arguments against secret {name}: {err}"),
-        };
+    let known = gateway
+        .vault()
+        .known_values(&names)
+        .map_err(|(name, err)| {
+            anyhow::anyhow!("cannot check the arguments against secret {name}: {err}")
+        })?;
+    for (name, value) in known {
         if Scrubber::new([value.expose()]).found_in_json(&args) {
             bail!(
                 "the arguments hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"

@@ -36,6 +36,23 @@ impl VarlockSource {
         if let Some(prefix) = &self.proxy_prefix {
             return Ok(Resolved::Placeholder(format!("{prefix}{var}__")));
         }
+        self.value_in(&self.load()?, var)
+    }
+
+    pub(crate) fn is_proxy(&self) -> bool {
+        self.proxy_prefix.is_some()
+    }
+
+    /// `var` from a [`Self::load`] output.
+    pub(crate) fn value_in(&self, json: &Value, var: &str) -> Result<Resolved, VaultError> {
+        let value = find_value(json, var).ok_or_else(|| VaultError::VarlockMissing {
+            var: var.to_owned(),
+        })?;
+        Ok(Resolved::Value(SecretValue::new(value)))
+    }
+
+    /// One run of `varlock load --format json`.
+    pub(crate) fn load(&self) -> Result<Value, VaultError> {
         // stderr is dropped: it may echo values, and it is no part of the answer.
         let output = Command::new(&self.bin)
             .args(["load", "--format", "json"])
@@ -52,12 +69,8 @@ impl VarlockSource {
                 self.bin, output.status
             )));
         }
-        let json: Value = serde_json::from_slice(&stdout)
-            .map_err(|_| VaultError::Varlock(format!("{} load printed invalid JSON", self.bin)))?;
-        let value = find_value(&json, var).ok_or_else(|| VaultError::VarlockMissing {
-            var: var.to_owned(),
-        })?;
-        Ok(Resolved::Value(SecretValue::new(value)))
+        serde_json::from_slice(&stdout)
+            .map_err(|_| VaultError::Varlock(format!("{} load printed invalid JSON", self.bin)))
     }
 }
 

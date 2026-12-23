@@ -46,14 +46,56 @@ impl Scrubber {
         self.forms.is_empty()
     }
 
+    /// `input` with every span that holds a form redacted. Forms are matched in the
+    /// text as written and in its JSON-unescaped view (`\/`, `\"`, `\uXXXX` and
+    /// surrogate pairs decoded), so JSON text a tool returned inside a string cannot hide
+    /// a value behind escapes.
     pub fn scrub_str(&self, input: &str) -> String {
-        self.forms.iter().fold(input.to_owned(), |out, form| {
-            if out.contains(form.as_str()) {
-                out.replace(form.as_str(), REDACTED)
-            } else {
-                out
+        let spans = self.matched_spans(input);
+        if spans.is_empty() {
+            return input.to_owned();
+        }
+        let mut out = String::with_capacity(input.len());
+        let mut at = 0;
+        for (start, end) in spans {
+            out.push_str(&input[at..start]);
+            out.push_str(REDACTED);
+            at = end;
+        }
+        out.push_str(&input[at..]);
+        out
+    }
+
+    /// Byte ranges of `input` covering every form found in it as written or in its
+    /// unescaped view, sorted and merged. A secret that itself holds a backslash
+    /// sequence is found as written; one hidden behind escapes, in the view.
+    fn matched_spans(&self, input: &str) -> Vec<(usize, usize)> {
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        for form in &self.forms {
+            spans.extend(
+                input
+                    .match_indices(form.as_str())
+                    .map(|(found, _)| (found, found + form.len())),
+            );
+        }
+        if let Some(view) = unescaped_view(input) {
+            for form in &self.forms {
+                for (found, _) in view.text.match_indices(form.as_str()) {
+                    let first = view.origin_at(found);
+                    let last = view.origin_at(found + form.len() - 1);
+                    spans.push((first.0, last.1));
+                }
             }
-        })
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        merged
     }
 
     /// `value` with every string and object key scrubbed.
@@ -63,11 +105,23 @@ impl Scrubber {
         }
         match value {
             Value::String(s) => Value::String(self.scrub_str(s)),
+            // A numeric secret printed as a JSON number becomes a redacted string.
+            Value::Number(n) if self.found_in(&n.to_string()) => {
+                Value::String(self.scrub_str(&n.to_string()))
+            }
             Value::Array(items) => Value::Array(items.iter().map(|v| self.scrub_json(v)).collect()),
             Value::Object(members) => {
                 let mut scrubbed = Map::with_capacity(members.len());
                 for (key, item) in members {
-                    scrubbed.insert(self.scrub_str(key), self.scrub_json(item));
+                    // Two keys that redact alike must both survive.
+                    let base = self.scrub_str(key);
+                    let mut key = base.clone();
+                    let mut n = 2;
+                    while scrubbed.contains_key(&key) {
+                        key = format!("{base}#{n}");
+                        n += 1;
+                    }
+                    scrubbed.insert(key, self.scrub_json(item));
                 }
                 Value::Object(scrubbed)
             }
@@ -79,6 +133,7 @@ impl Scrubber {
     pub fn found_in_json(&self, value: &Value) -> bool {
         match value {
             Value::String(s) => self.found_in(s),
+            Value::Number(n) => self.found_in(&n.to_string()),
             Value::Array(items) => items.iter().any(|v| self.found_in_json(v)),
             Value::Object(members) => members
                 .iter()
@@ -88,8 +143,117 @@ impl Scrubber {
     }
 
     fn found_in(&self, text: &str) -> bool {
-        self.forms.iter().any(|form| text.contains(form.as_str()))
+        !self.matched_spans(text).is_empty()
     }
+}
+
+/// `input` with JSON string escapes decoded, and where each part of the decoded text
+/// came from. Anything that is not a valid escape stays as written.
+struct View {
+    text: String,
+    /// Sorted by view offset: `(view offset, input offset, input length, escaped)`. A
+    /// run of unescaped text is one segment mapped byte for byte; each escape is one
+    /// segment of its own.
+    segments: Vec<(usize, usize, usize, bool)>,
+}
+
+impl View {
+    /// The `input` range that byte `at` of `text` came from.
+    fn origin_at(&self, at: usize) -> (usize, usize) {
+        let index = self.segments.partition_point(|(view, ..)| *view <= at) - 1;
+        let (view, input, len, escaped) = self.segments[index];
+        if escaped {
+            (input, input + len)
+        } else {
+            let byte = input + (at - view);
+            (byte, byte + 1)
+        }
+    }
+}
+
+/// `None` when `input` holds no backslash, so the common string costs nothing.
+fn unescaped_view(input: &str) -> Option<View> {
+    if !input.contains('\\') {
+        return None;
+    }
+    let mut view = View {
+        text: String::with_capacity(input.len()),
+        segments: Vec::new(),
+    };
+    let mut at = 0;
+    while at < input.len() {
+        let run = input[at..].find('\\').map_or(input.len(), |i| at + i);
+        if run > at {
+            view.segments.push((view.text.len(), at, run - at, false));
+            view.text.push_str(&input[at..run]);
+            at = run;
+            continue;
+        }
+        let (c, len) = decode_at(input, at);
+        view.segments.push((view.text.len(), at, len, true));
+        view.text.push(c);
+        at += len;
+    }
+    Some(view)
+}
+
+/// The char starting at byte `at` and the bytes it spans: a JSON escape decoded, or
+/// the char itself.
+fn decode_at(input: &str, at: usize) -> (char, usize) {
+    let rest = &input[at..];
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return ('\0', 1);
+    };
+    let literal = (first, first.len_utf8());
+    if first != '\\' {
+        return literal;
+    }
+    let simple = match rest.as_bytes().get(1) {
+        Some(b'"') => Some('"'),
+        Some(b'\\') => Some('\\'),
+        Some(b'/') => Some('/'),
+        Some(b'b') => Some('\u{8}'),
+        Some(b'f') => Some('\u{c}'),
+        Some(b'n') => Some('\n'),
+        Some(b'r') => Some('\r'),
+        Some(b't') => Some('\t'),
+        _ => None,
+    };
+    if let Some(c) = simple {
+        return (c, 2);
+    }
+    let Some(high) = rest
+        .get(1..2)
+        .filter(|u| *u == "u")
+        .and_then(|_| hex4(rest, 2))
+    else {
+        return literal;
+    };
+    if (0xD800..0xDC00).contains(&high) {
+        let low = rest
+            .get(6..8)
+            .filter(|s| *s == "\\u")
+            .and_then(|_| hex4(rest, 8))
+            .filter(|low| (0xDC00..0xE000).contains(low));
+        if let Some(low) = low {
+            let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+            if let Some(c) = char::from_u32(code) {
+                return (c, 12);
+            }
+        }
+        return literal;
+    }
+    char::from_u32(high).map_or(literal, |c| (c, 6))
+}
+
+/// The four hex digits at `rest[at..]`.
+fn hex4(rest: &str, at: usize) -> Option<u32> {
+    let digits = rest.get(at..at + 4)?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
 }
 
 impl fmt::Debug for Scrubber {
@@ -100,15 +264,13 @@ impl fmt::Debug for Scrubber {
     }
 }
 
-/// Exact; JSON-escaped; base64 standard and URL-safe, padded and not; percent-encoded
+/// Exact; base64 standard and URL-safe, padded and not; percent-encoded
 /// the RFC 3986, `encodeURIComponent`, and form (`+` for space) ways, with upper and
 /// lower hex.
 fn forms(value: &str) -> Vec<String> {
     let bytes = value.as_bytes();
-    let quoted = Value::from(value).to_string();
     let mut out = vec![
         value.to_owned(),
-        quoted[1..quoted.len() - 1].to_owned(),
         STANDARD.encode(bytes),
         STANDARD_NO_PAD.encode(bytes),
         URL_SAFE.encode(bytes),
@@ -179,6 +341,63 @@ mod tests {
         let got = scrubber.scrub_str(r#"{"t":"a\"b\\c"}"#);
 
         assert_eq!(got, r#"{"t":"[REDACTED]"}"#);
+    }
+
+    #[test]
+    fn scrub_str_redacts_unicode_and_slash_escaped_forms() {
+        let scrubber = Scrubber::new(["p@ss/w\u{1F600}rd"]);
+
+        let got =
+            scrubber.scrub_str(r#"a=p\u0040ss\/w\ud83d\ude00rd b=\u0070@ss/w\uD83D\uDE00rd c=ok"#);
+
+        assert_eq!(got, "a=[REDACTED] b=[REDACTED] c=ok");
+    }
+
+    #[test]
+    fn numeric_secret_is_scrubbed_and_found_in_numbers() {
+        let scrubber = Scrubber::new(["48151623"]);
+        let value = json!({"pin": 48151623, "n": 1});
+
+        assert_eq!(
+            (scrubber.scrub_json(&value), scrubber.found_in_json(&value)),
+            (json!({"pin": "[REDACTED]", "n": 1}), true)
+        );
+    }
+
+    #[test]
+    fn secrets_holding_backslashes_and_quotes_are_found_as_written_and_escaped() {
+        // (secret, text holding it, expected)
+        let cases = [
+            (r"pa\nss", r"x pa\nss y", "x [REDACTED] y"),
+            (r"pa\nss", r"x pa\\nss y", "x [REDACTED] y"),
+            (r#"q"uo\te"#, r#"x q"uo\te y"#, "x [REDACTED] y"),
+            (r#"q"uo\te"#, r#"x q\"uo\\te y"#, "x [REDACTED] y"),
+            (r"\u0041bcd", r"x \u0041bcd y", "x [REDACTED] y"),
+            (r"c:\dir\", r"x c:\dir\ y", "x [REDACTED] y"),
+        ];
+
+        let got: Vec<(String, bool)> = cases
+            .iter()
+            .map(|(secret, text, _)| {
+                let scrubber = Scrubber::new([*secret]);
+                (scrubber.scrub_str(text), scrubber.found_in(text))
+            })
+            .collect();
+
+        let want: Vec<(String, bool)> = cases
+            .iter()
+            .map(|(_, _, expected)| ((*expected).to_owned(), true))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn keys_redacting_alike_keep_both_members() {
+        let scrubber = Scrubber::new(["alpha-secret", "beta-secret"]);
+
+        let got = scrubber.scrub_json(&json!({"alpha-secret": 1, "beta-secret": 2}));
+
+        assert_eq!(got, json!({"[REDACTED]": 1, "[REDACTED]#2": 2}));
     }
 
     #[test]

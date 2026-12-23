@@ -104,3 +104,57 @@ fn crashed_read_stays_unknown_when_policy_no_longer_allows_it() {
         )
     );
 }
+
+#[test]
+fn bad_secret_does_not_block_settling_an_open_intent() {
+    let home = Home::fake("");
+    let schema = tw_model::SchemaHash::of_tool(
+        Some("read_thing"),
+        &serde_json::json!({"type": "object", "properties": {}}),
+    );
+    std::fs::write(
+        home.path().join("policy.toml"),
+        format!(
+            "[server.fake.tool.read_thing]\nclass = \"read\"\ndecision = \"allow\"\nschema = \"{schema}\"\nsecrets = [\"github\"]\n"
+        ),
+    )
+    .unwrap();
+    home.tw_failing_at(
+        "after_intent_commit",
+        &["call", "fake.read_thing", WRITE_ARGS],
+    );
+    // A secret too short to scrub, written past `tw secret set`, which refuses it.
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    std::fs::write(
+        home.keystore()
+            .join(format!("{}.{}", hex("toolweir.tw.secret"), hex("github"))),
+        "abc",
+    )
+    .unwrap();
+    let run = home.only_run();
+
+    let shown = home.tw(&["runs", "show", &run]);
+    let call = stdout(&shown)
+        .lines()
+        .nth(1)
+        .and_then(|line| line.split(' ').next())
+        .and_then(|field| field.strip_prefix("call="))
+        .unwrap_or_default()
+        .to_owned();
+    let resolved = home.tw(&["resolve", &run, &call, "done"]);
+
+    assert_eq!(
+        (
+            shown.status.code(),
+            resolved.status.code(),
+            home.calls(&run),
+            home.call_log()
+        ),
+        (
+            Some(0),
+            Some(0),
+            vec!["target=fake.read_thing class=read state=done resolved_by=user".to_owned()],
+            Vec::<String>::new()
+        )
+    );
+}

@@ -146,6 +146,11 @@ impl Gateway {
             return Ok(unknown);
         }
         intent.annotations = annotations;
+        // Only a resend can bring back upstream text; a secret that cannot be loaded for
+        // scrubbing leaves the call Unknown instead of blocking the command.
+        if self.seed_scrubber().is_err() {
+            return Ok(unknown);
+        }
         self.send_attempts(
             run,
             epoch,

@@ -87,3 +87,31 @@ fn test_build_without_file_keystore_never_reaches_the_keychain() {
         )
     );
 }
+
+#[test]
+fn short_secret_blocks_calls_by_name_but_not_runs() {
+    let home = Home::fake("");
+    policy_with_secret(&home);
+    // Written past `tw secret set`, which refuses it, as another tool could.
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    std::fs::create_dir_all(home.keystore()).unwrap();
+    std::fs::write(
+        home.keystore()
+            .join(format!("{}.{}", hex("toolweir.tw.secret"), hex("github"))),
+        "abc",
+    )
+    .unwrap();
+
+    let runs = home.tw(&["runs", "list"]);
+    let call = home.tw(&["call", "fake.write_once", WRITE_ARGS, "--approve"]);
+
+    assert_eq!(
+        (runs.status.code(), call.status.code(), stderr(&call)),
+        (
+            Some(0),
+            Some(1),
+            "tw: cannot check the arguments against secret github: secret github must be at least 4 bytes, or scrubbing could not find it\n"
+                .to_owned()
+        )
+    );
+}

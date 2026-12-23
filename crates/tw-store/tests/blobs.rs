@@ -154,3 +154,14 @@ fn schema_one_plaintext_is_sealed_on_open() {
         (Some(Blob::Data(PAYLOAD.to_vec())), false)
     );
 }
+
+#[test]
+fn unlocked_store_without_sealed_data_forbids_a_new_master_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    drop(Store::open(&path, &master(), &key()).unwrap());
+
+    let reopened = Store::prepare(&path).unwrap();
+
+    assert!(!reopened.may_create_master());
+}

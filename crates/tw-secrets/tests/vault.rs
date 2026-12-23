@@ -198,3 +198,50 @@ fn legacy_file_not_matching_the_store_check_is_refused_and_kept() {
         )
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn known_values_runs_varlock_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let bin = fx.dir.path().join("varlock");
+    let count = fx.dir.path().join("count");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\necho x >> {count:?}\necho '{{\"A_TOKEN\":\"value-aaaa\",\"B_TOKEN\":\"value-bbbb\"}}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sources = SecretsFile::parse(&format!(
+        "[varlock]\nbin = {:?}\ndir = {:?}\n[secret.a]\nvarlock = \"A_TOKEN\"\n[secret.b]\nvarlock = \"B_TOKEN\"\n",
+        bin.to_str().unwrap(),
+        fx.dir.path().to_str().unwrap()
+    ))
+    .unwrap();
+    let vault = Vault::new(
+        Box::new(Keyring::new(fx.store.clone())),
+        fx.dir.path().join("keys.lock"),
+        sources,
+    );
+
+    let known = vault.known_values(&vault.configured_names()).unwrap();
+
+    assert_eq!(
+        (
+            known
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.expose().to_owned()))
+                .collect::<Vec<_>>(),
+            std::fs::read_to_string(&count).unwrap()
+        ),
+        (
+            vec![
+                ("a".to_owned(), "value-aaaa".to_owned()),
+                ("b".to_owned(), "value-bbbb".to_owned())
+            ],
+            "x\n".to_owned()
+        )
+    );
+}

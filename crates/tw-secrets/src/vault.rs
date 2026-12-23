@@ -367,6 +367,40 @@ impl Vault {
         checked(name, Resolved::Value(SecretValue::new(value)))
     }
 
+    /// The value of every one of `names` that has one, for scrubbing and plaintext
+    /// checks. Unset secrets and proxy placeholders are skipped; varlock runs at most
+    /// once. Any other failure is returned with the name it concerns.
+    pub fn known_values(
+        &self,
+        names: &BTreeSet<SecretName>,
+    ) -> Result<Vec<(SecretName, SecretValue)>, (SecretName, VaultError)> {
+        let mut varlock_output = None;
+        let mut known = Vec::new();
+        for name in names {
+            let resolved = match (self.sources.secret.get(name), &self.sources.varlock) {
+                (Some(_), Some(varlock)) if varlock.is_proxy() => continue,
+                (Some(source), Some(varlock)) => {
+                    if varlock_output.is_none() {
+                        varlock_output = Some(varlock.load().map_err(|e| (name.clone(), e))?);
+                    }
+                    let output = varlock_output.as_ref().ok_or_else(|| {
+                        (name.clone(), VaultError::Varlock("no output".to_owned()))
+                    })?;
+                    varlock
+                        .value_in(output, &source.varlock)
+                        .and_then(|r| checked(name, r))
+                }
+                _ => self.resolve(name),
+            };
+            match resolved {
+                Ok(Resolved::Value(value)) => known.push((name.clone(), value)),
+                Ok(Resolved::Placeholder(_)) | Err(VaultError::NotSet(_)) => {}
+                Err(err) => return Err((name.clone(), err)),
+            }
+        }
+        Ok(known)
+    }
+
     /// `args` with each `{"$secret": name}` replaced by its value.
     pub fn bind(&self, args: &Map<String, Value>) -> Result<Bound, VaultError> {
         let mut values = Vec::new();
