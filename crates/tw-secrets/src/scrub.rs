@@ -70,6 +70,9 @@ impl Scrubber {
     /// unescaped view, sorted and merged. A secret that itself holds a backslash
     /// sequence is found as written; one hidden behind escapes, in the view.
     fn matched_spans(&self, input: &str) -> Vec<(usize, usize)> {
+        if self.forms.is_empty() {
+            return Vec::new();
+        }
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for form in &self.forms {
             spans.extend(
@@ -78,12 +81,14 @@ impl Scrubber {
                     .map(|(found, _)| (found, found + form.len())),
             );
         }
-        if let Some(view) = unescaped_view(input) {
+        let Some(views) = unescaped_views(input) else {
+            // Escapes remain past the decode limit: the value could hide anywhere.
+            return vec![(0, input.len())];
+        };
+        for (level, view) in views.iter().enumerate() {
             for form in &self.forms {
                 for (found, _) in view.text.match_indices(form.as_str()) {
-                    let first = view.origin_at(found);
-                    let last = view.origin_at(found + form.len() - 1);
-                    spans.push((first.0, last.1));
+                    spans.push(origin_span(&views[..=level], found, found + form.len()));
                 }
             }
         }
@@ -171,7 +176,37 @@ impl View {
     }
 }
 
-/// `None` when `input` holds no backslash, so the common string costs nothing.
+/// How many levels of JSON string escaping are decoded: JSON text inside a JSON string
+/// inside a JSON string, and one more.
+const DECODE_DEPTH: usize = 4;
+
+/// The successive decodings of `input`, each from the one before, stopping at the first
+/// that decodes nothing; empty for text without escapes. `None` when escapes remain
+/// after [`DECODE_DEPTH`] levels.
+fn unescaped_views(input: &str) -> Option<Vec<View>> {
+    let mut views: Vec<View> = Vec::new();
+    loop {
+        let text = views.last().map_or(input, |view| view.text.as_str());
+        let Some(view) = unescaped_view(text) else {
+            return Some(views);
+        };
+        if views.len() == DECODE_DEPTH {
+            return None;
+        }
+        views.push(view);
+    }
+}
+
+/// The `input` range that bytes `start..end` of the last of `views` came from, mapped
+/// back through every level.
+fn origin_span(views: &[View], start: usize, end: usize) -> (usize, usize) {
+    views.iter().rev().fold((start, end), |(start, end), view| {
+        (view.origin_at(start).0, view.origin_at(end - 1).1)
+    })
+}
+
+/// `None` when `input` holds no decodable escape, so the common string costs nothing
+/// and decoding stops once a level changes nothing.
 fn unescaped_view(input: &str) -> Option<View> {
     if !input.contains('\\') {
         return None;
@@ -190,11 +225,14 @@ fn unescaped_view(input: &str) -> Option<View> {
             continue;
         }
         let (c, len) = decode_at(input, at);
-        view.segments.push((view.text.len(), at, len, true));
+        view.segments.push((view.text.len(), at, len, len > 1));
         view.text.push(c);
         at += len;
     }
-    Some(view)
+    view.segments
+        .iter()
+        .any(|(.., escaped)| *escaped)
+        .then_some(view)
 }
 
 /// The char starting at byte `at` and the bytes it spans: a JSON escape decoded, or
@@ -389,6 +427,84 @@ mod tests {
             .map(|(_, _, expected)| ((*expected).to_owned(), true))
             .collect();
         assert_eq!(got, want);
+    }
+
+    /// `text` as the body of a JSON string, the way a tool nests JSON in a string.
+    fn escape(text: &str) -> String {
+        let quoted = Value::from(text).to_string();
+        quoted[1..quoted.len() - 1].to_owned()
+    }
+
+    /// `{"t":"<inner>"}` two levels deep and `{"text":"<that>"}` three levels deep.
+    fn nested(inner: &str) -> (String, String) {
+        let two = escape(&format!(r#"{{"t":"{inner}"}}"#));
+        let three = escape(&format!(r#"{{"text":"{two}"}}"#));
+        (two, three)
+    }
+
+    #[test]
+    fn secrets_nested_two_and_three_levels_deep_are_redacted() {
+        let secrets = [r#"q"u\o"#, "line\nbreak", "caf\u{e9}-\u{1F600}"];
+        let got: Vec<(String, String)> = secrets
+            .iter()
+            .map(|secret| {
+                let scrubber = Scrubber::new([*secret]);
+                // The innermost level spells every non-ASCII char as \uXXXX units.
+                let inner: String = secret
+                    .chars()
+                    .map(|c| match c {
+                        c if c.is_ascii() => escape(&c.to_string()),
+                        c => c
+                            .encode_utf16(&mut [0u16; 2])
+                            .iter()
+                            .map(|u| format!("\\u{u:04X}"))
+                            .collect(),
+                    })
+                    .collect();
+                let (two, three) = nested(&inner);
+                (scrubber.scrub_str(&two), scrubber.scrub_str(&three))
+            })
+            .collect();
+
+        let redacted = nested(REDACTED);
+        assert_eq!(got, vec![redacted; 3]);
+    }
+
+    #[test]
+    fn escapes_past_the_decode_limit_redact_the_whole_string() {
+        let scrubber = Scrubber::new(["needle-1"]);
+        // Five levels of escaping around a newline; four are decoded.
+        let five = format!("x {}n y", "\\".repeat(31));
+
+        assert_eq!(scrubber.scrub_str(&five), REDACTED);
+    }
+
+    #[test]
+    fn backslash_heavy_text_is_not_redacted_wholesale() {
+        let scrubber = Scrubber::new(["needle-1"]);
+        let texts = [
+            r"C:\Users\new\table\file.txt",
+            r"^\d+\.\w*(\s|\\)$",
+            r"\\server\share\needle-1",
+        ];
+
+        let got: Vec<String> = texts.iter().map(|t| scrubber.scrub_str(t)).collect();
+
+        assert_eq!(
+            got,
+            vec![
+                texts[0].to_owned(),
+                texts[1].to_owned(),
+                r"\\server\share\[REDACTED]".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_scrubber_leaves_over_limit_text_alone() {
+        let five = format!("x {}n y", "\\".repeat(31));
+
+        assert_eq!(Scrubber::default().scrub_str(&five), five);
     }
 
     #[test]
