@@ -1,7 +1,9 @@
 //! The single effect path of the event-sourced core. Every upstream call goes through
 //! [`Gateway::invoke`]: classify, decide, limits, approval, one write-ahead `Intended`
-//! transaction, one send, and a terminal event committed before the outcome is
-//! returned. No other workspace crate depends on `tw-upstream`.
+//! transaction, binding of secret handles, one send, and a terminal event committed
+//! before the outcome is returned. Results and error text are scrubbed of every bound
+//! secret before they are persisted or returned. No other workspace crate depends on
+//! `tw-upstream`.
 
 mod failpoint;
 mod invoke;
@@ -17,7 +19,8 @@ use tw_model::{
     StepAssigner, StepLabel, Target, ToolName, UnknownCause,
 };
 use tw_policy::Policy;
-use tw_store::{EffectRow, Epoch, Store, StoreError};
+use tw_secrets::{Scrubber, Vault};
+use tw_store::{Blob, EffectRow, Epoch, Store, StoreError};
 use tw_upstream::Upstream;
 
 pub use limits::{CircuitBreaker, CircuitBreakerConfig, RateLimiter};
@@ -45,6 +48,8 @@ pub enum GatewayError {
     RunBusy(RunId),
     #[error("run {run}: blob {blob} is missing")]
     MissingBlob { run: RunId, blob: i64 },
+    #[error("run {run}: blob {blob} was shredded")]
+    ShreddedBlob { run: RunId, blob: i64 },
 }
 
 /// Asks the user whether one call may be sent.
@@ -121,6 +126,9 @@ pub struct Gateway {
     upstream: Upstream,
     policy: Policy,
     key: DigestKey,
+    vault: Vault,
+    /// Every secret value this process bound; scrubbed from all it stores or returns.
+    scrubber: Scrubber,
     /// Unique per process (pid plus a random nonce), so two processes never share a
     /// lease and the epoch fences each of them.
     owner: String,
@@ -135,6 +143,7 @@ impl Gateway {
         servers: ServersFile,
         policy: Policy,
         key: DigestKey,
+        vault: Vault,
         approver: Box<dyn Approver>,
     ) -> Result<Self, GatewayError> {
         Ok(Self {
@@ -142,6 +151,8 @@ impl Gateway {
             upstream: Upstream::new(servers.servers),
             policy,
             key,
+            vault,
+            scrubber: Scrubber::default(),
             owner: format!("tw:{}:{}", std::process::id(), random_hex(8)?),
             breaker: CircuitBreaker::new(),
             rate: RateLimiter::new(),
@@ -151,6 +162,14 @@ impl Gateway {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn vault(&self) -> &Vault {
+        &self.vault
     }
 
     /// Starts a run of the one-line script `tw.call(t, a)`, the shape S3 replays. A new
@@ -195,10 +214,11 @@ impl Gateway {
         run: &RunHandle,
         end: Result<&Value, &str>,
     ) -> Result<(), GatewayError> {
-        let (bytes, completed) = match end {
-            Ok(result) => (tw_model::canonical_json(result), true),
-            Err(message) => (tw_model::canonical_json(&Value::from(message)), false),
+        let (end, completed) = match end {
+            Ok(result) => (result.clone(), true),
+            Err(message) => (Value::from(message), false),
         };
+        let bytes = tw_model::canonical_json(&self.scrubber.scrub_json(&end));
         let blob = self.store.put_blob(&run.run, bytes.as_bytes())?;
         let end = if completed {
             tw_model::RunEnd::Completed(blob)
@@ -212,14 +232,12 @@ impl Gateway {
     }
 
     fn blob_json(&self, run: &RunId, blob: BlobRef) -> Result<Value, GatewayError> {
-        let bytes = self
-            .store
-            .get_blob(run, blob)?
-            .ok_or_else(|| GatewayError::MissingBlob {
-                run: run.clone(),
-                blob: blob.get(),
-            })?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let (run, id) = (run.clone(), blob.get());
+        match self.store.get_blob(&run, blob)? {
+            Some(Blob::Data(bytes)) => Ok(serde_json::from_slice(&bytes)?),
+            Some(Blob::Shredded) => Err(GatewayError::ShreddedBlob { run, blob: id }),
+            None => Err(GatewayError::MissingBlob { run, blob: id }),
+        }
     }
 }
 

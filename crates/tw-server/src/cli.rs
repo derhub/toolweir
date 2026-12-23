@@ -1,9 +1,10 @@
-//! `tw call`, `tw runs list|show`, `tw resolve`. Every command first recovers calls a
-//! crashed process left `Intended`. Shown text has control and hidden characters
-//! escaped (behaviour of the legacy `src/store/workflows.rs` `escape_control`).
+//! `tw call`, `tw runs list|show`, `tw resolve`, `tw secret set`. Every command but
+//! `secret set` first recovers calls a crashed process left `Intended`. Shown text has
+//! control and hidden characters escaped (behaviour of the legacy
+//! `src/store/workflows.rs` `escape_control`).
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -12,11 +13,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tw_gateway::{CallRequest, Delivered, Gateway, Recovered, ServersFile};
 use tw_model::{
-    Body, CallId, Class, DigestKey, EffectEvent, Event, LineageId, Outcome, Resolution, RunEnd,
-    RunId, ServerName, StepLabel, Target, ToolName, UnknownCause,
+    Body, CallId, Class, EffectEvent, Event, LineageId, Outcome, Resolution, RunEnd, RunId,
+    SecretName, ServerName, StepLabel, Target, ToolName, UnknownCause,
 };
 use tw_policy::Policy;
+use tw_secrets::{Resolved, Scrubber, SecretsFile, Vault, VaultError};
 use tw_store::Store;
+use zeroize::Zeroizing;
 
 use crate::approve::TerminalApprover;
 
@@ -43,6 +46,18 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Gateway(GatewayCommand),
+    /// Manage vault secrets. Arguments refer to one as `{"$secret": "<name>"}`.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+}
+
+/// Commands that open the store and recover first.
+#[derive(Subcommand)]
+enum GatewayCommand {
     /// Call one upstream tool through the gateway. Breaker and rate limits count only
     /// within one tw process, so they do not span separate `tw call` runs.
     Call {
@@ -68,6 +83,13 @@ enum Command {
         call: String,
         outcome: ResolveOutcome,
     },
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// Store a secret in the OS keychain. The value is read from stdin (not echoed on
+    /// a terminal), never from the command line.
+    Set { name: String },
 }
 
 #[derive(Subcommand)]
@@ -106,22 +128,28 @@ impl Paths {
 
 pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let paths = Paths::resolve(cli.home)?;
-    let preapproved = matches!(cli.command, Command::Call { approve: true, .. });
+    let command = match cli.command {
+        Command::Secret {
+            command: SecretCommand::Set { name },
+        } => return secret_set(&open_vault(&paths)?, &SecretName::parse(&name)?),
+        Command::Gateway(command) => command,
+    };
+    let preapproved = matches!(command, GatewayCommand::Call { approve: true, .. });
     let mut gateway = open_gateway(&paths, preapproved)?;
     for recovered in gateway.recover().await? {
         eprintln!("recovered {}", recovered_line(&recovered));
     }
-    match cli.command {
-        Command::Call {
+    match command {
+        GatewayCommand::Call {
             target, args, step, ..
         } => call(&mut gateway, &target, &args, step.as_deref()).await,
-        Command::Runs {
+        GatewayCommand::Runs {
             command: RunsCommand::List,
         } => runs_list(gateway.store()),
-        Command::Runs {
+        GatewayCommand::Runs {
             command: RunsCommand::Show { run },
         } => runs_show(gateway.store(), &RunId::parse(&run)?),
-        Command::Resolve { run, call, outcome } => {
+        GatewayCommand::Resolve { run, call, outcome } => {
             let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
             gateway.resolve(&run, &call, matches!(outcome, ResolveOutcome::Done))?;
             println!("resolved run={run} call={call}");
@@ -130,16 +158,38 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
+fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
+    let sources = SecretsFile::parse(&read_optional(&paths.config.join("secrets.toml"))?)?;
+    Ok(Vault::new(
+        tw_secrets::default_keystore()?,
+        paths.data.join("keys.lock"),
+        sources,
+    ))
+}
+
+/// Keys come from the vault; the digest key of the first release's `digest.key` file is
+/// imported once and the file removed.
 fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<Gateway> {
     let servers = ServersFile::parse(&read_optional(&paths.config.join("servers.toml"))?)?;
     let policy = Policy::parse(&read_optional(&paths.config.join("policy.toml"))?)?;
-    let store = Store::open(&paths.data.join("tw.db"))?;
-    let key = digest_key(&paths.data.join("digest.key"))?;
+    let vault = open_vault(paths)?;
+    // The store names its key entries and says whether new keys may be made; the
+    // unlock then refuses keys whose check value it does not hold.
+    let unkeyed = Store::prepare(&paths.data.join("tw.db"))?;
+    let master = vault.master_key(unkeyed.store_id(), unkeyed.may_create_master())?;
+    let key = vault.digest_key(
+        unkeyed.store_id(),
+        &paths.data.join("digest.key"),
+        unkeyed.digest_check(),
+        unkeyed.may_create_digest(),
+    )?;
+    let store = unkeyed.unlock(&master, &key)?;
     Ok(Gateway::new(
         store,
         servers,
         policy,
         key,
+        vault,
         Box::new(TerminalApprover { preapproved }),
     )?)
 }
@@ -150,54 +200,6 @@ fn read_optional(path: &Path) -> anyhow::Result<String> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
         Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
     }
-}
-
-/// The HMAC key of every digest, created once per store (0600). S2 moves it to the
-/// keychain. Created by hard link from a private temp file, so two processes racing
-/// the first call agree on one key.
-fn digest_key(path: &Path) -> anyhow::Result<DigestKey> {
-    if let Some(key) = read_key(path)? {
-        return Ok(key);
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("random source failed: {err}"))?;
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    write_private(&tmp, &bytes)?;
-    let linked = fs::hard_link(&tmp, path);
-    let _ = fs::remove_file(&tmp);
-    match linked {
-        Err(err) if err.kind() != ErrorKind::AlreadyExists => {
-            return Err(err).with_context(|| format!("failed to create {}", path.display()));
-        }
-        _ => {}
-    }
-    read_key(path)?.with_context(|| format!("{} vanished after creation", path.display()))
-}
-
-fn read_key(path: &Path) -> anyhow::Result<Option<DigestKey>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("{} must hold exactly 32 bytes", path.display()))?;
-    Ok(Some(DigestKey::from_bytes(bytes)))
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 async fn call(
@@ -218,6 +220,7 @@ async fn call(
         Ok(_) => bail!("arguments must be a JSON object"),
         Err(err) => bail!("arguments are not valid JSON: {err}"),
     };
+    refuse_plaintext_secrets(gateway, &args)?;
     let label = step.map(StepLabel::parse).transpose()?;
     let lineage = label
         .as_ref()
@@ -321,6 +324,94 @@ async fn call(
         println!("{}", escape_keeping_layout(&format!("{result:#}")));
     }
     Ok(exit)
+}
+
+/// Refuses arguments that hold the value of any secret the policy or `secrets.toml`
+/// names, in any scrubbed form: a secret is passed as `{"$secret": name}`, so its value
+/// never reaches the log or a tool the policy did not allow it for.
+fn refuse_plaintext_secrets(gateway: &Gateway, args: &Map<String, Value>) -> anyhow::Result<()> {
+    let mut names = gateway.policy().secret_names();
+    names.extend(gateway.vault().configured_names());
+    let args = Value::Object(args.clone());
+    for name in names {
+        let value = match gateway.vault().resolve(&name) {
+            Ok(Resolved::Value(value)) => value,
+            Ok(Resolved::Placeholder(_)) | Err(VaultError::NotSet(_)) => continue,
+            Err(err) => bail!("cannot check the arguments against secret {name}: {err}"),
+        };
+        if Scrubber::new([value.expose()]).found_in_json(&args) {
+            bail!(
+                "the arguments hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn secret_set(vault: &Vault, name: &SecretName) -> anyhow::Result<ExitCode> {
+    let value = read_secret_value(name)?;
+    vault.set_secret(name, &value)?;
+    println!("secret {name} set");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One line from a terminal with echo off, or all of piped stdin without its final
+/// newline.
+fn read_secret_value(name: &SecretName) -> anyhow::Result<Zeroizing<String>> {
+    let mut value = Zeroizing::new(String::new());
+    if let Some(_echo_off) = EchoOff::on_terminal()? {
+        eprint!("value for secret {name}: ");
+        std::io::stdin().read_line(&mut value)?;
+        eprintln!();
+    } else {
+        std::io::stdin().read_to_string(&mut value)?;
+    }
+    let trimmed = value.trim_end_matches(['\n', '\r']).len();
+    value.truncate(trimmed);
+    Ok(value)
+}
+
+/// Terminal echo turned off until drop.
+struct EchoOff {
+    #[cfg(unix)]
+    saved: libc::termios,
+}
+
+impl EchoOff {
+    #[cfg(unix)]
+    fn on_terminal() -> anyhow::Result<Option<Self>> {
+        // SAFETY: isatty and tcgetattr only read the state of fd 0 into `saved`.
+        unsafe {
+            if libc::isatty(libc::STDIN_FILENO) != 1 {
+                return Ok(None);
+            }
+            let mut saved: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut quiet = saved;
+            quiet.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Some(Self { saved }))
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn on_terminal() -> anyhow::Result<Option<Self>> {
+        Ok(None)
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        // SAFETY: restores the attributes tcgetattr returned for the same fd.
+        #[cfg(unix)]
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+        }
+    }
 }
 
 fn runs_list(store: &Store) -> anyhow::Result<ExitCode> {

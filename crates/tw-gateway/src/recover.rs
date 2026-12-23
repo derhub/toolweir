@@ -10,7 +10,7 @@ use tw_store::{Epoch, StoreError};
 use crate::invoke::{Intent, listed};
 use crate::{Delivered, Gateway, GatewayError, LEASE_MARGIN, now};
 use tw_model::Decision;
-use tw_policy::classify;
+use tw_policy::{classify, disallowed_secret};
 
 /// A call recovery settled.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,9 +134,14 @@ impl Gateway {
             tool: intent.tool.clone(),
         };
         let now_classified = classify(&self.policy, &target, &schema, &annotations);
+        let Ok(secrets) = tw_model::secret_handles(&serde_json::Value::Object(intent.args.clone()))
+        else {
+            return Ok(unknown);
+        };
         let still_allowed_read = schema == intent.schema
             && now_classified.class == Class::Read
-            && now_classified.decision == Decision::Allow;
+            && now_classified.decision == Decision::Allow
+            && disallowed_secret(&self.policy, &target, &schema, &secrets).is_none();
         if !still_allowed_read {
             return Ok(unknown);
         }

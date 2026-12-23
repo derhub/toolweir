@@ -18,7 +18,7 @@ fn legacy_database_is_refused_and_left_untouched() {
     }
     let before = std::fs::read(&path).unwrap();
 
-    let err = Store::open(&path).err().unwrap();
+    let err = Store::open(&path, &master(), &key()).err().unwrap();
 
     assert_eq!(
         (err.to_string(), std::fs::read(&path).unwrap() == before),
@@ -38,7 +38,10 @@ fn store_reopens_its_own_database() {
     let (store, _) = start_run(&path, &run, "owner", &lineage("l"));
     drop(store);
 
-    let events = Store::open(&path).unwrap().read_run(&run).unwrap();
+    let events = Store::open(&path, &master(), &key())
+        .unwrap()
+        .read_run(&run)
+        .unwrap();
 
     assert_eq!(events.len(), 1);
 }

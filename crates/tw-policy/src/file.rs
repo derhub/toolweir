@@ -1,11 +1,11 @@
 //! `policy.toml`: one `[server.<server>.tool.<tool>]` table per reviewed tool.
 //! Unknown keys are refused, so a typo never silently drops a rule.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use thiserror::Error;
-use tw_model::{Class, Decision, PolicyHash, SchemaHash, ServerName, Target, ToolName};
+use tw_model::{Class, Decision, PolicyHash, SchemaHash, SecretName, ServerName, Target, ToolName};
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
@@ -41,8 +41,9 @@ pub struct ToolPolicy {
     pub class: Option<Class>,
     pub decision: Option<Decision>,
     pub schema: Option<SchemaHash>,
+    /// Secrets a call to this tool may carry; honoured only while `schema` matches.
     #[serde(default)]
-    pub secrets: Vec<String>,
+    pub secrets: Vec<SecretName>,
     pub upstream_key: Option<UpstreamKeySlot>,
     pub compensate: Option<CallTemplate>,
     pub probe: Option<Probe>,
@@ -95,5 +96,14 @@ impl Policy {
     pub fn entry(&self, target: &Target) -> Option<&ToolPolicy> {
         let Target::Tool { server, tool } = target;
         self.servers.get(server)?.tool.get(tool)
+    }
+
+    /// Every secret name any entry allows.
+    pub fn secret_names(&self) -> BTreeSet<SecretName> {
+        self.servers
+            .values()
+            .flat_map(|server| server.tool.values())
+            .flat_map(|entry| entry.secrets.iter().cloned())
+            .collect()
     }
 }

@@ -42,7 +42,7 @@ fn existing_database_is_tightened() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let before = mode(dir.path());
 
-    Store::open(&path).unwrap();
+    Store::open(&path, &master(), &key()).unwrap();
 
     assert_eq!((mode(&path), mode(dir.path())), (0o600, before));
 }

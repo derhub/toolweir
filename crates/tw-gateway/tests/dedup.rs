@@ -7,15 +7,17 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use tw_gateway::{ApprovalRequest, Approver, CallRequest, Delivered, Gateway, ServersFile};
 use tw_model::{
-    Body, DigestKey, EffectEvent, LineageId, RuleId, SchemaHash, ServerName, StepLabel, ToolName,
+    Body, DigestKey, EffectEvent, LineageId, MasterKey, RuleId, SchemaHash, ServerName, StepLabel,
+    ToolName,
 };
 use tw_policy::Policy;
+use tw_secrets::{Keyring, SecretsFile, Vault};
 use tw_store::{EffectState, Store};
 
 const FAKE_MCP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py");
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     db: PathBuf,
     call_log: PathBuf,
 }
@@ -26,7 +28,7 @@ impl Fixture {
         Self {
             db: dir.path().join("tw.db"),
             call_log: dir.path().join("call.log"),
-            _dir: dir,
+            dir,
         }
     }
 
@@ -39,11 +41,23 @@ impl Fixture {
     }
 
     fn gateway(&self, servers: &str, policy: &str, approver: Counting) -> Gateway {
+        // The mock key store keeps every key in memory; no keychain is touched.
+        let vault = Vault::new(
+            Box::new(Keyring::new(keyring_core::mock::Store::new().unwrap())),
+            self.dir.path().join("keys.lock"),
+            SecretsFile::default(),
+        );
         Gateway::new(
-            Store::open(&self.db).unwrap(),
+            Store::open(
+                &self.db,
+                &MasterKey::from_bytes([8; 32]),
+                &DigestKey::from_bytes([9; 32]),
+            )
+            .unwrap(),
             ServersFile::parse(servers).unwrap(),
             Policy::parse(policy).unwrap(),
             DigestKey::from_bytes([9; 32]),
+            vault,
             Box::new(approver),
         )
         .unwrap()

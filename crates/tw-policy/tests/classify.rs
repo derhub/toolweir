@@ -1,8 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use serde_json::json;
-use tw_model::{Class, Decision, SchemaHash, ServerName, Target, ToolName};
-use tw_policy::{Annotations, Classification, Policy, classify};
+use std::collections::BTreeSet;
+
+use tw_model::{Class, Decision, SchemaHash, SecretName, ServerName, Target, ToolName};
+use tw_policy::{Annotations, Classification, Policy, classify, disallowed_secret};
 
 fn target(tool: &str) -> Target {
     Target::Tool {
@@ -168,7 +170,7 @@ dry_run      = {{ result = {{ number = 0 }} }}
             entry.dry_run.is_some(),
         ),
         (
-            vec!["github".to_owned()],
+            vec![SecretName::parse("github").unwrap()],
             Some(("/idempotency_key", 24)),
             Some("close_issue"),
             Some("$result/items/0"),
@@ -183,6 +185,72 @@ fn unknown_policy_key_is_refused() {
 
     assert!(
         err.to_string().contains("unknown field `clas`"),
+        "got {err}"
+    );
+}
+
+fn names(raw: &[&str]) -> BTreeSet<SecretName> {
+    raw.iter().map(|n| SecretName::parse(n).unwrap()).collect()
+}
+
+fn policy_allowing_github_on_x() -> Policy {
+    Policy::parse(&format!(
+        "[server.github.tool.list_issues]\nschema = \"{}\"\nsecrets = [\"github\"]\n",
+        schema_x()
+    ))
+    .unwrap()
+}
+
+#[test]
+fn allowlisted_secret_on_pinned_schema_is_allowed() {
+    let wanted = names(&["github"]);
+
+    let got = disallowed_secret(
+        &policy_allowing_github_on_x(),
+        &target("list_issues"),
+        &schema_x(),
+        &wanted,
+    );
+
+    assert_eq!(got, None);
+}
+
+#[test]
+fn secret_not_in_allowlist_is_disallowed() {
+    let wanted = names(&["github", "npm"]);
+
+    let got = disallowed_secret(
+        &policy_allowing_github_on_x(),
+        &target("list_issues"),
+        &schema_x(),
+        &wanted,
+    );
+
+    assert_eq!(got, Some(&SecretName::parse("npm").unwrap()));
+}
+
+#[test]
+fn allowlisted_secret_on_changed_schema_is_disallowed() {
+    let wanted = names(&["github"]);
+
+    let got = disallowed_secret(
+        &policy_allowing_github_on_x(),
+        &target("list_issues"),
+        &schema_y(),
+        &wanted,
+    );
+
+    assert_eq!(got, Some(&SecretName::parse("github").unwrap()));
+}
+
+#[test]
+fn invalid_secret_name_in_policy_is_refused() {
+    let err =
+        Policy::parse("[server.github.tool.list_issues]\nsecrets = [\"Bad Name\"]\n").unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains(r#"secret name "Bad Name" must match"#),
         "got {err}"
     );
 }

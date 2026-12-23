@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use tw_model::{Body, EffectEvent, Outcome, RunId};
+use tw_secrets::{FileKeyStore, SecretsFile, Vault};
 use tw_store::Store;
 
 const FAKE_MCP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py");
@@ -12,6 +13,8 @@ const FAKE_MCP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake
 pub struct Home {
     dir: tempfile::TempDir,
     pub call_log: PathBuf,
+    /// Overrides the per-home key store, so several homes can share one "keychain".
+    shared_keystore: Option<PathBuf>,
 }
 
 impl Home {
@@ -33,7 +36,11 @@ impl Home {
             if env.is_empty() { "" } else { ", " }
         );
         std::fs::write(dir.path().join("servers.toml"), servers).unwrap();
-        Self { dir, call_log }
+        Self {
+            dir,
+            call_log,
+            shared_keystore: None,
+        }
     }
 
     /// `fake` runs `command`, which need not exist.
@@ -43,17 +50,75 @@ impl Home {
         let servers =
             format!("[servers.fake]\ntransport = \"stdio\"\ncommand = {command:?}\n{extra}");
         std::fs::write(dir.path().join("servers.toml"), servers).unwrap();
-        Self { dir, call_log }
+        Self {
+            dir,
+            call_log,
+            shared_keystore: None,
+        }
     }
 
     pub fn path(&self) -> &Path {
         self.dir.path()
     }
 
+    /// The test build of `tw` keeps its keychain entries here, never in the OS keychain.
+    pub fn keystore(&self) -> PathBuf {
+        self.shared_keystore
+            .clone()
+            .unwrap_or_else(|| self.dir.path().join("keystore"))
+    }
+
+    /// This home keeps its keychain entries in `dir`, as homes of one user share the OS
+    /// keychain.
+    pub fn sharing_keystore(mut self, dir: PathBuf) -> Self {
+        self.shared_keystore = Some(dir);
+        self
+    }
+
+    /// The store, opened with the master key `tw` created in [`Self::keystore`].
+    pub fn store(&self) -> Store {
+        let vault = Vault::new(
+            Box::new(FileKeyStore::new(self.keystore())),
+            self.dir.path().join("keys.lock"),
+            SecretsFile::default(),
+        );
+        let unkeyed = Store::prepare(&self.dir.path().join("tw.db")).unwrap();
+        let master = vault.master_key(unkeyed.store_id(), false).unwrap();
+        let digest = vault
+            .digest_key(
+                unkeyed.store_id(),
+                &self.dir.path().join("digest.key"),
+                unkeyed.digest_check(),
+                false,
+            )
+            .unwrap();
+        unkeyed.unlock(&master, &digest).unwrap()
+    }
+
+    /// Runs `tw` with `input` on stdin.
+    pub fn tw_with_stdin(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .command_for(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn command_for(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tw"));
         cmd.args(args)
             .env("TW_HOME", self.dir.path())
+            .env("TW_INSECURE_FILE_KEYSTORE", self.keystore())
             .env_remove("TW_FAILPOINT")
             .env_remove("RUST_LOG")
             .stdin(Stdio::null());
@@ -100,7 +165,7 @@ impl Home {
 
     /// `(Intended, Completed(NotSent))` event counts of `run`.
     pub fn intents_and_not_sent(&self, run: &str) -> (usize, usize) {
-        let store = Store::open(&self.dir.path().join("tw.db")).unwrap();
+        let store = self.store();
         let events = store.read_run(&RunId::parse(run).unwrap()).unwrap();
         let count = |want: fn(&EffectEvent) -> bool| {
             events

@@ -1,13 +1,15 @@
 """Stdio MCP server for tw tests. Appends one CALL_LOG line per tools/call it reads.
 
 Tools: write_once and read_thing answer at once; slow answers after SLOW_SECONDS
-(default 3); die_after_read exits without answering. STDERR_NOISE is written to
+(default 3); die_after_read exits without answering; echo_encoded answers with its
+arguments plus each string argument base64- and URL-encoded. STDERR_NOISE is written to
 stderr at start. With CHANGE_MARKER set, the first spawn creates the marker and exits
-after answering tools/list; later spawns list every tool with a changed description.
+after answering tools/list; later spawns list every tool with a changed description,
+or with RESPAWN_FAILS set exit before the handshake.
 """
-import json, os, sys, time
+import base64, json, os, sys, time, urllib.parse
 
-TOOLS = ("write_once", "read_thing", "slow", "die_after_read")
+TOOLS = ("write_once", "read_thing", "slow", "die_after_read", "echo_encoded")
 
 
 def append(env_key, line):
@@ -26,6 +28,10 @@ noise = os.environ.get("STDERR_NOISE")
 if noise:
     sys.stderr.write(noise)
     sys.stderr.flush()
+
+marker = os.environ.get("CHANGE_MARKER")
+if marker and os.environ.get("RESPAWN_FAILS") and os.path.exists(marker):
+    sys.exit(1)
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -61,6 +67,11 @@ for raw in sys.stdin:
         if name == "slow":
             time.sleep(float(os.environ.get("SLOW_SECONDS", "3")))
         text = json.dumps({"tool": name, "args": args})
+        if name == "echo_encoded":
+            strings = [v for v in args.values() if isinstance(v, str)]
+            text += " " + " ".join(
+                base64.b64encode(v.encode()).decode() + " " + urllib.parse.quote(v, safe="")
+                for v in strings)
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "content": [{"type": "text", "text": text}]}})
     else:

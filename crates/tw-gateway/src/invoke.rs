@@ -1,5 +1,6 @@
 //! `Gateway::invoke`: the ordered steps of one guarded call, and the send loop shared
-//! with recovery.
+//! with recovery. Arguments are logged and digested with secret handles in place; each
+//! attempt binds the values after its `Intended` commits and only for its send.
 
 use std::time::Duration;
 
@@ -7,9 +8,9 @@ use serde_json::{Map, Value};
 use tw_model::{
     ArgsDigest, BlobRef, Body, CallId, Class, ContentKey, Decision, EffectEvent, EffectKey,
     LineageId, Outcome, RuleId, RunId, SchemaHash, ServerName, StepKey, Target, ToolName,
-    canonical_json,
+    canonical_json, secret_handles,
 };
-use tw_policy::{Annotations, Classification, classify};
+use tw_policy::{Annotations, Classification, classify, disallowed_secret};
 use tw_store::{Appended, EffectState, Epoch};
 use tw_upstream::{CallReply, Connection, SendError, ServerConfig};
 
@@ -37,6 +38,12 @@ pub(crate) struct Intent {
     pub(crate) content: ContentKey,
     /// The listed hints the decision used; a fresh connection must list the same.
     pub(crate) annotations: Annotations,
+}
+
+/// Per attempt: the arguments with secrets bound, or why binding sent nothing.
+enum Binding {
+    Bound(Map<String, Value>),
+    Failed(String),
 }
 
 /// Why one attempt sent nothing or has no known outcome.
@@ -71,9 +78,10 @@ impl Intent {
 }
 
 impl Gateway {
-    /// Runs one call: step key, classify, decide (deny refuses), breaker and rate slot,
-    /// approval, then per attempt one transaction (epoch check, ledger reserve for a
-    /// Write, `Intended`) and one send. The terminal event is committed before this
+    /// Runs one call: step key, classify, decide (deny, or a secret handle the policy
+    /// does not allow for this tool, refuses), breaker and rate slot, approval, then per
+    /// attempt one transaction (epoch check, ledger reserve for a Write, `Intended`),
+    /// secret binding, and one send. The terminal event is committed before this
     /// returns. Only `NotSent`, and a Read's `Unknown`, are sent again, per the server's
     /// retry policy and with the same effect key.
     pub async fn invoke(
@@ -105,6 +113,14 @@ impl Gateway {
             classify(&self.policy, &target, &schema, &annotations);
         if decision == Decision::Deny {
             return self.deny(run, call, "policy:deny");
+        }
+        // Checked before `Intended`: a refusal after the commit would leave a reserved
+        // row and an intent recovery marks `Unknown` for a call never sent.
+        let Ok(secrets) = secret_handles(&Value::Object(args.clone())) else {
+            return self.deny(run, call, "secret:invalid_handle");
+        };
+        if disallowed_secret(&self.policy, &target, &schema, &secrets).is_some() {
+            return self.deny(run, call, "secret:not_allowed");
         }
         // A send needs a fresh listing equal to the one decided on, so a tool that could
         // not be listed can never be sent; refuse it before anyone is asked.
@@ -267,7 +283,23 @@ impl Gateway {
                 });
             }
             failpoint::hit(Failpoint::IntentCommitted);
-            let sent = self.send_once(intent, conn).await;
+            let args = match self.bind(&intent.args) {
+                Binding::Bound(args) => args,
+                // Nothing reached the upstream: not a breaker failure, and the vault
+                // will not answer differently on a retry milliseconds later.
+                Binding::Failed(reason) => {
+                    let completed = Body::Effect(EffectEvent::Completed {
+                        call: intent.call.clone(),
+                        outcome: Outcome::NotSent,
+                    });
+                    let _ = self.store.append(run, epoch, completed)?;
+                    return Ok(Delivered::NotSent {
+                        call: intent.call.clone(),
+                        reason,
+                    });
+                }
+            };
+            let sent = self.send_once(intent, &args, conn).await;
             failpoint::hit(Failpoint::SendReturned);
             let call = intent.call.clone();
             match sent {
@@ -280,6 +312,7 @@ impl Gateway {
                     });
                     let _ = self.store.append(run, epoch, completed)?;
                     *conn = None;
+                    let reason = self.scrubber.scrub_str(&reason);
                     last = Delivered::NotSent { call, reason };
                     break;
                 }
@@ -290,6 +323,7 @@ impl Gateway {
                     });
                     let _ = self.store.append(run, epoch, completed)?;
                     *conn = None;
+                    let reason = self.scrubber.scrub_str(&reason);
                     last = Delivered::NotSent { call, reason };
                 }
                 Err(Failure::Send(SendError::Unknown { cause, .. })) => {
@@ -311,9 +345,27 @@ impl Gateway {
         Ok(last)
     }
 
+    /// Resolves every handle in `args`. The values join the scrubber before anything
+    /// can come back carrying them.
+    fn bind(&mut self, args: &Map<String, Value>) -> Binding {
+        match self.vault.bind(args) {
+            Ok(bound) => {
+                for value in &bound.values {
+                    self.scrubber.add(value.expose());
+                }
+                Binding::Bound(bound.args)
+            }
+            Err(err) => Binding::Failed(
+                self.scrubber
+                    .scrub_str(&format!("secret binding failed, nothing was sent: {err}")),
+            ),
+        }
+    }
+
     async fn send_once(
         &self,
         intent: &Intent,
+        args: &Map<String, Value>,
         conn: &mut Option<Connection>,
     ) -> Result<CallReply, Failure> {
         let live = match conn.take() {
@@ -339,13 +391,14 @@ impl Gateway {
                 }
             }
         };
-        let reply = live.call(intent.tool.as_str(), &intent.args).await;
+        let reply = live.call(intent.tool.as_str(), args).await;
         *conn = Some(live);
         Ok(reply?)
     }
 
     /// The server answered: an `isError` reply counts as healthy for the breaker, and
-    /// neither kind is sent again.
+    /// neither kind is sent again. The result is scrubbed before it is sealed and
+    /// returned, so live and replayed deliveries are the same bytes.
     fn complete(
         &mut self,
         run: &RunId,
@@ -354,9 +407,10 @@ impl Gateway {
         config: &ServerConfig,
         reply: CallReply,
     ) -> Result<Delivered, GatewayError> {
+        let result = self.scrubber.scrub_json(&reply.result);
         let blob = self
             .store
-            .put_blob(run, canonical_json(&reply.result).as_bytes())?;
+            .put_blob(run, canonical_json(&result).as_bytes())?;
         failpoint::hit(Failpoint::ResponseUncommitted);
         let outcome = if reply.is_error {
             Outcome::ToolError(blob)
@@ -372,15 +426,9 @@ impl Gateway {
             .record_success(&intent.server, breaker_config(config));
         let call = intent.call.clone();
         Ok(if reply.is_error {
-            Delivered::ToolError {
-                call,
-                result: reply.result,
-            }
+            Delivered::ToolError { call, result }
         } else {
-            Delivered::Ok {
-                call,
-                result: reply.result,
-            }
+            Delivered::Ok { call, result }
         })
     }
 }

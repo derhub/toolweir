@@ -4,5 +4,5 @@
 mod classify;
 mod file;
 
-pub use classify::{Annotations, Classification, classify};
+pub use classify::{Annotations, Classification, classify, disallowed_secret};
 pub use file::{CallTemplate, DryRunStub, Policy, PolicyError, Probe, ToolPolicy, UpstreamKeySlot};

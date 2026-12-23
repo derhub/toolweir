@@ -14,7 +14,7 @@ fn seq_dense_under_two_writers() {
     let path = dir.path().join("tw.db");
     let run = run_id("run1");
     let lin = lineage("lin1");
-    let mut store = Store::open(&path).unwrap();
+    let mut store = Store::open(&path, &master(), &key()).unwrap();
     let epoch = store
         .acquire(&run, "owner", tw_model::WallMs::new(1_000), TTL)
         .unwrap();
@@ -26,7 +26,7 @@ fn seq_dense_under_two_writers() {
     let writer = |name: &'static str, first_is_start: bool| {
         let (path, run, lin, started) = (path.clone(), run.clone(), lin.clone(), started.clone());
         thread::spawn(move || {
-            let mut store = Store::open(&path).unwrap();
+            let mut store = Store::open(&path, &master(), &key()).unwrap();
             if first_is_start {
                 recorded(store.append(&run, epoch, run_started(&lin)).unwrap());
             }
@@ -46,7 +46,7 @@ fn seq_dense_under_two_writers() {
         handle.join().unwrap();
     }
 
-    let seqs: Vec<u64> = Store::open(&path)
+    let seqs: Vec<u64> = Store::open(&path, &master(), &key())
         .unwrap()
         .read_run(&run)
         .unwrap()
@@ -60,7 +60,7 @@ fn seq_dense_under_two_writers() {
 fn append_before_run_started_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let run = run_id("run1");
-    let mut store = Store::open(&dir.path().join("tw.db")).unwrap();
+    let mut store = Store::open(&dir.path().join("tw.db"), &master(), &key()).unwrap();
     let epoch = store
         .acquire(&run, "owner", tw_model::WallMs::new(1_000), TTL)
         .unwrap();

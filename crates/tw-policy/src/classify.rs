@@ -1,7 +1,9 @@
 //! Class and decision of one call. Default Write; annotations are untrusted and may
 //! only tighten (MCP 2026-07-28 Tools).
 
-use tw_model::{Class, Decision, SchemaHash, Target};
+use std::collections::BTreeSet;
+
+use tw_model::{Class, Decision, SchemaHash, SecretName, Target};
 
 use crate::file::Policy;
 
@@ -57,4 +59,21 @@ pub fn classify(
         };
     }
     reviewed
+}
+
+/// The first of `names` that a call to `target` may not carry. A secret is allowed only
+/// by an entry whose pinned `schema` equals the tool's current hash, so a changed or
+/// unlisted tool never receives one.
+pub fn disallowed_secret<'a>(
+    policy: &Policy,
+    target: &Target,
+    schema: &SchemaHash,
+    names: &'a BTreeSet<SecretName>,
+) -> Option<&'a SecretName> {
+    let allowed = policy
+        .entry(target)
+        .filter(|entry| *schema != SchemaHash::UNLISTED && entry.schema.as_ref() == Some(schema))
+        .map(|entry| entry.secrets.as_slice())
+        .unwrap_or_default();
+    names.iter().find(|name| !allowed.contains(name))
 }

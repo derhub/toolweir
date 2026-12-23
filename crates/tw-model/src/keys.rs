@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 use crate::ids::{LineageId, StepLabel, Target};
 
@@ -158,7 +159,7 @@ impl PolicyHash {
     }
 }
 
-/// HMAC key for every keyed digest. Supplied by the caller (S2 reads it from the keychain).
+/// HMAC key for every keyed digest. Supplied by the caller from the keychain vault.
 #[derive(Clone)]
 pub struct DigestKey([u8; 32]);
 
@@ -178,11 +179,55 @@ impl DigestKey {
         mac.update(data);
         mac.finalize().into_bytes().into()
     }
+
+    /// A value that identifies this key without revealing it; a store records it to
+    /// refuse a different key later.
+    pub fn check(&self) -> [u8; 32] {
+        self.mac("tw.key_check.digest", b"")
+    }
+}
+
+impl Drop for DigestKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl fmt::Debug for DigestKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("DigestKey(..)")
+    }
+}
+
+/// Key that wraps every run's data key. Supplied by the caller from the OS keychain;
+/// the store never writes it.
+#[derive(Clone)]
+pub struct MasterKey([u8; 32]);
+
+impl MasterKey {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// A value that identifies this key without revealing it; see [`DigestKey::check`].
+    pub fn check(&self) -> [u8; 32] {
+        DigestKey(self.0).mac("tw.key_check.master", b"")
+    }
+}
+
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterKey(..)")
     }
 }
 

@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::json;
 use tw_model::{
     ArgsDigest, BlobRef, Body, CallId, Class, ContentKey, DigestKey, EffectEvent, EffectKey,
-    LineageId, Mode, PolicyHash, RuleId, RunId, SchemaHash, ScriptHash, Seed, ServerName, StepKey,
-    StepLabel, Target, ToolName, WallMs,
+    LineageId, MasterKey, Mode, PolicyHash, RuleId, RunId, SchemaHash, ScriptHash, Seed,
+    ServerName, StepKey, StepLabel, Target, ToolName, WallMs,
 };
 use tw_store::{Appended, Epoch, Store};
 
@@ -30,6 +30,10 @@ pub fn target() -> Target {
         server: ServerName::parse("github").unwrap(),
         tool: ToolName::parse("create_issue").unwrap(),
     }
+}
+
+pub fn master() -> MasterKey {
+    MasterKey::from_bytes([4; 32])
 }
 
 pub fn key() -> DigestKey {
@@ -92,7 +96,7 @@ pub fn denied(call: &str) -> Body {
 
 /// Opens a store at `path`, leases `run` to `owner`, and appends its `RunStarted`.
 pub fn start_run(path: &Path, run: &RunId, owner: &str, lineage: &LineageId) -> (Store, Epoch) {
-    let mut store = Store::open(path).unwrap();
+    let mut store = Store::open(path, &master(), &key()).unwrap();
     let epoch = store.acquire(run, owner, WallMs::new(1_000), TTL).unwrap();
     recorded(store.append(run, epoch, run_started(lineage)).unwrap());
     (store, epoch)

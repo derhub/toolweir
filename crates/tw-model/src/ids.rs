@@ -131,6 +131,12 @@ validated_string!(
     validate_text
 );
 validated_string!(
+    /// Name of a vault secret; `tw.secret(name)` and policy `secrets` lists use it.
+    SecretName,
+    "secret name",
+    validate_identifier
+);
+validated_string!(
     /// The rule that refused a call, such as `policy:deny` or `limit:rate`.
     RuleId,
     "rule id",
