@@ -1,0 +1,27 @@
+[package]
+name = "tw-guest"
+version = "0.1.0"
+edition = "2024"
+description = "QuickJS-NG behind the submit/deliver interface of tw-sandbox; built to wasm by its build.rs"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rand_chacha = { version = "0.10", default-features = false }
+rquickjs = { version = "=0.15.0", features = ["allocator"] }
+
+[profile.release]
+panic = "abort"
+strip = true
+lto = true
+codegen-units = 1
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Its own workspace: the root workspace builds for the host only.
+[workspace]

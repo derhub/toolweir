@@ -12,6 +12,12 @@ use crate::ids::{IdentifierError, SecretName};
 /// The one member of a handle object.
 pub const HANDLE_KEY: &str = "$secret";
 
+/// Environment variable with the bearer token `tw mcp --http` asks clients for.
+pub const HTTP_TOKEN_ENV: &str = "TW_HTTP_TOKEN";
+/// The bearer tokens of the `tw` and the legacy `toolweir` HTTP server. Every child
+/// process is started without them: whoever holds one can run tools as the user.
+pub const HTTP_TOKEN_ENVS: [&str; 2] = [HTTP_TOKEN_ENV, "TOOLWEIR_HTTP_TOKEN"];
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum HandleError {
     /// The object is not echoed: its other members may hold anything.

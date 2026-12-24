@@ -3,7 +3,9 @@
 use serde_json::json;
 use std::collections::BTreeSet;
 
-use tw_model::{Class, Decision, SchemaHash, SecretName, ServerName, Target, ToolName};
+use tw_model::{
+    Class, Decision, PromptName, ResourceUri, SchemaHash, SecretName, ServerName, Target, ToolName,
+};
 use tw_policy::{Annotations, Classification, Policy, classify, disallowed_secret};
 
 fn target(tool: &str) -> Target {
@@ -252,5 +254,46 @@ fn invalid_secret_name_in_policy_is_refused() {
         err.to_string()
             .contains(r#"secret name "Bad Name" must match"#),
         "got {err}"
+    );
+}
+
+#[test]
+fn retrieval_is_read_and_allowed_unless_the_server_says_otherwise() {
+    let policy = Policy::parse("[server.github]\nread = \"approve\"\nprompt = \"deny\"\n").unwrap();
+    let of = |server: &str| {
+        let server = ServerName::parse(server).unwrap();
+        [
+            Target::Resource {
+                server: server.clone(),
+                uri: ResourceUri::parse("file:///notes").unwrap(),
+            },
+            Target::Prompt {
+                server,
+                prompt: PromptName::parse("greet").unwrap(),
+            },
+        ]
+        .map(|target| {
+            let got = classify(
+                &policy,
+                &target,
+                &SchemaHash::UNLISTED,
+                &Annotations::default(),
+            );
+            (got.class, got.decision)
+        })
+    };
+
+    assert_eq!(
+        [of("github"), of("jira")],
+        [
+            [
+                (Class::Read, Decision::Approve),
+                (Class::Read, Decision::Deny)
+            ],
+            [
+                (Class::Read, Decision::Allow),
+                (Class::Read, Decision::Allow)
+            ],
+        ]
     );
 }

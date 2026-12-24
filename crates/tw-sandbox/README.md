@@ -1,0 +1,53 @@
+# tw-sandbox
+
+Runs `execute` scripts. A script lives in QuickJS-NG compiled to core wasm, inside
+wasmtime, with no WASI and no I/O. It submits effects and the host settles them in the
+order their outcomes were committed, so replaying a run's log reproduces the script.
+
+## Building
+
+`build.rs` compiles `guest/` (its own cargo workspace, with its own lockfile) to
+`wasm32-unknown-unknown` and embeds the result. It needs:
+
+- `rustup target add wasm32-unknown-unknown`
+- LLVM's `clang` with the wasm32 target, and `llvm-ar`. Apple's `ar` writes an empty
+  library for wasm objects.
+
+The tools are looked up in this order:
+
+1. `CC_wasm32_unknown_unknown` and `AR_wasm32_unknown_unknown`
+2. `WASI_SDK_PATH/bin` ([wasi-sdk](https://github.com/WebAssembly/wasi-sdk); only its
+   compiler is used)
+3. `llvm-ar` on `PATH`, then in Homebrew's `llvm`; a `clang` beside it is preferred
+
+The first build fetches the guest's crates; later ones work offline. The module carries no
+machine path, but its bytes depend on the C compiler, and with them its hash.
+
+## Modules and resume
+
+Each run records the hash of its guest module and the store keeps the bytes. A resumed run
+uses its recorded module, so upgrading `tw` does not change a suspended run. A script that
+does not repeat its recorded calls ends as `Diverged` and nothing is sent.
+
+## What a script can rely on
+
+- `Date.now()` is the time of the latest delivery and does not move while the script
+  computes. `Math.random()` and `crypto` draw from the seed of the run.
+- Calls start in issue order, at most 16 at a time. When the script returns, calls it did
+  not await still run to their end. When it throws, calls not started yet are dropped.
+- When a call waits for approval or has an unknown outcome, calls in flight finish and the
+  run suspends.
+- `ToolError`, `ToolDenied`, `DuplicateBlocked` and `NotSent` are the names of the errors
+  a call rejects with.
+
+## Limits
+
+| Limit | Value | Effect |
+| --- | --- | --- |
+| Script heap | 64 MiB | the run fails, even if the script catches the error |
+| Linear memory | 256 MiB | the run fails |
+| JavaScript stack | 256 KiB | catchable `RangeError` |
+| Fuel, live stretches only | 10^10 per run and process | the run fails |
+| Time between two host calls | 10 s | the run fails; a replay can be resumed again |
+| Calls | 5,000 per run | the run fails |
+| Requests, logs and result | 8 MiB per stretch | the run fails |

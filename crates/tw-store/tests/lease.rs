@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use tw_model::WallMs;
+use tw_model::{Body, EffectEvent, WallMs};
 use tw_store::StoreError;
 
 #[test]
@@ -29,6 +29,79 @@ fn stale_epoch_append_refused() {
         "stale append wrote an event"
     );
     recorded(store.append(&run, second_epoch, denied("c1")).unwrap());
+}
+
+/// The first owner's send returns after its run was taken over and the call recovered.
+#[test]
+fn stale_lease_append_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_id("run1");
+    let (mut store, first_epoch) =
+        start_run(&dir.path().join("tw.db"), &run, "first", &lineage("l"));
+    recorded(
+        store
+            .append(
+                &run,
+                first_epoch,
+                intended_write("c1", effect_key(&lineage("l"), 1)),
+            )
+            .unwrap(),
+    );
+    let second_epoch = store
+        .take_over(&run, "second", "first", WallMs::new(2_000), TTL)
+        .unwrap();
+    recorded(store.append(&run, second_epoch, unknown("c1")).unwrap());
+
+    let late = store
+        .append(&run, first_epoch, completed_not_sent("c1"))
+        .unwrap_err();
+
+    let terminal = store
+        .read_run(&run)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event.body,
+                Body::Effect(EffectEvent::Completed { .. } | EffectEvent::Unknown { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        (late.to_string(), terminal),
+        (
+            "run run1: epoch 1 is not the current lease epoch".to_owned(),
+            1
+        )
+    );
+}
+
+#[test]
+fn released_lease_is_free_at_once_and_fences_its_old_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_id("run1");
+    let (mut store, first_epoch) =
+        start_run(&dir.path().join("tw.db"), &run, "first", &lineage("l"));
+
+    store.release(&run, "first", first_epoch).unwrap();
+    let second_epoch = store
+        .acquire(&run, "second", WallMs::new(1_001), TTL)
+        .unwrap();
+    let late = store.append(&run, first_epoch, denied("c1")).unwrap_err();
+    // Releasing a lease someone else holds by now changes nothing.
+    store.release(&run, "first", first_epoch).unwrap();
+    let third = store
+        .acquire(&run, "third", WallMs::new(1_002), TTL)
+        .unwrap_err();
+
+    assert_eq!(
+        (second_epoch.get(), late.to_string(), third.to_string()),
+        (
+            2,
+            "run run1: epoch 1 is not the current lease epoch".to_owned(),
+            "run run1 is leased by second until 31001 ms".to_owned()
+        )
+    );
 }
 
 #[test]

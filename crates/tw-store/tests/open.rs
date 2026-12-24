@@ -3,6 +3,7 @@
 mod common;
 
 use common::*;
+use tw_model::{Body, Waiting};
 use tw_store::Store;
 
 /// The legacy toolweir store stamps `user_version` 1 too; only `application_id`
@@ -44,4 +45,55 @@ fn store_reopens_its_own_database() {
         .unwrap();
 
     assert_eq!(events.len(), 1);
+}
+
+/// Version 2 allowed fewer run and call states, which a `CHECK` in its tables lists.
+#[test]
+fn version_2_database_keeps_its_runs_and_accepts_the_new_states() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let run = run_id("run1");
+    let (mut store, epoch) = start_run(&path, &run, "owner", &lineage("l"));
+    recorded(
+        store
+            .append(
+                &run,
+                epoch,
+                intended_write("c1", effect_key(&lineage("l"), 1)),
+            )
+            .unwrap(),
+    );
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE r AS SELECT * FROM runs;
+             DROP TABLE runs;
+             CREATE TABLE runs (
+                 run TEXT PRIMARY KEY, lineage TEXT NOT NULL, script TEXT NOT NULL,
+                 policy TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK (state IN ('running','completed','failed')),
+                 started_at INTEGER NOT NULL, ended_at INTEGER
+             );
+             INSERT INTO runs SELECT * FROM r;
+             DROP TABLE r;
+             DROP TABLE modules; DROP TABLE breakers; DROP TABLE rate_slots;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+    let mut store = Store::open(&path, &master(), &key()).unwrap();
+    let waiting = Waiting::Resolution(call_id("c1"));
+    recorded(store.append(&run, epoch, unknown("c1")).unwrap());
+    recorded(
+        store
+            .append(&run, epoch, Body::Suspended { waiting })
+            .unwrap(),
+    );
+
+    let runs = store.list_runs().unwrap();
+    assert_eq!(
+        (runs.len(), &runs[0].run, runs[0].state.to_string()),
+        (1, &run, "suspended".to_owned())
+    );
 }

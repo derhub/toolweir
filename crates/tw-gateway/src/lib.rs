@@ -4,31 +4,43 @@
 //! before the outcome is returned. Results and error text are scrubbed of every bound
 //! secret before they are persisted or returned. No other workspace crate depends on
 //! `tw-upstream`.
+//!
+//! A `Gateway` belongs to one thread. Its methods take `&self`, so the calls of one
+//! script run concurrently; no borrow of the store or scrubber is held across an await.
 
+mod approval;
+mod catalog;
 mod failpoint;
+mod history;
 mod invoke;
-mod limits;
 mod recover;
+mod script;
 
+use std::cell::{Cell, Ref, RefCell};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
-    BlobRef, CallId, DigestKey, IdentifierError, LineageId, RuleId, RunId, ServerName,
-    StepAssigner, StepLabel, Target, ToolName, UnknownCause,
+    BlobRef, CallId, DigestKey, IdentifierError, LineageId, RuleId, RunId, Seed, StepAssigner,
+    StepLabel, Target, UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
-use tw_store::{Blob, EffectRow, Epoch, Store, StoreError};
+use tw_store::{Appended, Blob, EffectRow, Epoch, Store, StoreError};
 use tw_upstream::Upstream;
 
-pub use limits::{CircuitBreaker, CircuitBreakerConfig, RateLimiter};
+pub use approval::PendingApproval;
+pub use catalog::{Catalog, CatalogTool};
+pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
+pub use script::ResumedRun;
 pub use tw_upstream::{ConfigError, ServerConfig, ServersFile};
 
 /// Lease time past the call timeout, so a live holder never loses its run mid-call.
 const LEASE_MARGIN: Duration = Duration::from_secs(30);
+/// How often a process driving a script extends its lease; well inside [`LEASE_MARGIN`].
+pub const HEARTBEAT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum GatewayError {
@@ -42,16 +54,23 @@ pub enum GatewayError {
     Random(String),
     #[error("cannot load secret {name} for scrubbing: {source}")]
     Vault { name: String, source: VaultError },
-    #[error("unknown upstream server {0}")]
-    UnknownServer(ServerName),
-    #[error("upstream {server} lists no tool {tool:?}")]
-    UnknownTool { server: ServerName, tool: ToolName },
     #[error("run {0} is held by a live tw process; retry after it exits")]
     RunBusy(RunId),
     #[error("run {run}: blob {blob} is missing")]
     MissingBlob { run: RunId, blob: i64 },
     #[error("run {run}: blob {blob} was shredded")]
     ShreddedBlob { run: RunId, blob: i64 },
+    #[error("run {run} cannot be replayed: {reason}")]
+    NotReplayable { run: RunId, reason: &'static str },
+    #[error("run {0} has already ended")]
+    Finished(RunId),
+    /// Replay issued a call the log does not hold in that position.
+    #[error("run {run} diverged from its log at call {call}")]
+    Diverged { run: RunId, call: CallId },
+    #[error("run {run} call {call} is not waiting for approval")]
+    NoApprovalPending { run: RunId, call: CallId },
+    #[error("run {run} call {call} changed since it was shown; look at it again")]
+    ApprovalChanged { run: RunId, call: CallId },
 }
 
 /// Asks the user whether one call may be sent.
@@ -68,11 +87,10 @@ pub struct ApprovalRequest<'a> {
     pub schema: tw_model::SchemaHash,
 }
 
-/// One `tw.call(target, args, { step })`.
+/// One `tw.call(target, args, { step })`, `tw.read`, or `tw.prompt`.
 #[derive(Debug, Clone)]
 pub struct CallRequest {
-    pub server: ServerName,
-    pub tool: ToolName,
+    pub target: Target,
     pub args: Map<String, Value>,
     pub label: Option<StepLabel>,
 }
@@ -102,16 +120,28 @@ pub enum Delivered {
         call: CallId,
         rule: RuleId,
     },
-    /// The lineage already holds this step's effect key; nothing was written or sent.
+    /// A script run needs the user's decision before this call may be sent.
+    AwaitingApproval {
+        call: CallId,
+    },
+    /// The lineage already holds this step's effect key; nothing was sent.
     DuplicateBlocked {
         holder: Option<EffectRow>,
     },
     /// The step label was already used with other arguments. A label matches history
     /// only with equal arguments, but sending would reuse its effect key, so the call
-    /// is refused; nothing was written or sent.
+    /// is refused; nothing was sent.
     LabelArgsChanged {
         holder: EffectRow,
     },
+}
+
+/// An outcome and when the event behind it was committed. The time feeds the virtual
+/// clock, so live and replayed deliveries show a script the same time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settlement {
+    pub at: WallMs,
+    pub delivered: Delivered,
 }
 
 /// A run this process holds the lease on.
@@ -119,27 +149,41 @@ pub enum Delivered {
 pub struct RunHandle {
     pub run: RunId,
     pub lineage: LineageId,
+    pub seed: Seed,
+    pub started_at: WallMs,
     epoch: Epoch,
-    steps: StepAssigner,
+    /// A script run waits for approval by suspending, because replay can resume it. Any
+    /// other run asks the [`Approver`] and waits in place.
+    suspends: bool,
+    steps: RefCell<StepAssigner>,
+    /// Calls issued so far; the next one is `c-<issued + 1>`. Issue order is fixed by
+    /// the script, so a call keeps its id on replay.
+    issued: Cell<u32>,
+    history: RefCell<history::History>,
 }
 
 pub struct Gateway {
-    store: Store,
+    store: RefCell<Store>,
     upstream: Upstream,
     policy: Policy,
     key: DigestKey,
     vault: Vault,
     /// Every secret value known to this process; scrubbed from all it stores or returns.
-    scrubber: Scrubber,
+    scrubber: RefCell<Scrubber>,
     /// Whether `scrubber` holds every policy and vault secret yet; done on first need,
     /// so commands that read no upstream reply never touch the secrets.
-    seeded: bool,
-    /// Unique per process (pid plus a random nonce), so two processes never share a
-    /// lease and the epoch fences each of them.
+    seeded: Cell<bool>,
+    /// Unique per gateway (pid plus a random nonce), so two holders never share a lease
+    /// and the epoch fences each of them.
     owner: String,
-    breaker: CircuitBreaker,
-    rate: RateLimiter,
     approver: Box<dyn Approver>,
+}
+
+/// How a run begins: a `tw call`, or a script with the guest module it runs on.
+struct Start<'a> {
+    source: &'a str,
+    input: &'a Value,
+    module: Option<&'a [u8]>,
 }
 
 impl Gateway {
@@ -152,22 +196,20 @@ impl Gateway {
         approver: Box<dyn Approver>,
     ) -> Result<Self, GatewayError> {
         Ok(Self {
-            store,
+            store: RefCell::new(store),
             upstream: Upstream::new(servers.servers),
             policy,
             key,
             vault,
-            scrubber: Scrubber::default(),
-            seeded: false,
+            scrubber: RefCell::default(),
+            seeded: Cell::new(false),
             owner: format!("tw:{}:{}", std::process::id(), random_hex(8)?),
-            breaker: CircuitBreaker::new(),
-            rate: RateLimiter::new(),
             approver,
         })
     }
 
-    pub fn store(&self) -> &Store {
-        &self.store
+    pub fn store(&self) -> Ref<'_, Store> {
+        self.store.borrow()
     }
 
     pub fn policy(&self) -> &Policy {
@@ -178,71 +220,125 @@ impl Gateway {
         &self.vault
     }
 
-    /// Starts a run of the one-line script `tw.call(t, a)`, the shape S3 replays. A new
-    /// lineage is minted unless one is given.
+    /// Starts a run of the one-line script `tw.call(t, a)`. It records no guest module,
+    /// so it is never replayed. A new lineage is minted unless one is given.
     pub fn start_run(
-        &mut self,
+        &self,
         lineage: Option<LineageId>,
         input: &Value,
+    ) -> Result<RunHandle, GatewayError> {
+        let start = Start {
+            source: CALL_SCRIPT,
+            input,
+            module: None,
+        };
+        self.start(lineage, &start)
+    }
+
+    fn start(
+        &self,
+        lineage: Option<LineageId>,
+        start: &Start<'_>,
     ) -> Result<RunHandle, GatewayError> {
         let run = RunId::parse(format!("r-{}", random_hex(10)?))?;
         let lineage = match lineage {
             Some(lineage) => lineage,
             None => LineageId::parse(format!("l-{}", random_hex(10)?))?,
         };
-        let epoch = self.store.acquire(&run, &self.owner, now(), LEASE_MARGIN)?;
-        let input = self
-            .store
-            .put_blob(&run, tw_model::canonical_json(input).as_bytes())?;
         let mut seed = [0u8; 32];
         fill_random(&mut seed)?;
+        let seed = Seed::from_bytes(seed);
+        let mut store = self.store.borrow_mut();
+        let epoch = store.acquire(&run, &self.owner, now(), LEASE_MARGIN)?;
+        let input = store.put_blob(&run, tw_model::canonical_json(start.input).as_bytes())?;
+        let (runtime, source) = match start.module {
+            Some(module) => (
+                Some(store.put_module(module)?),
+                Some(store.put_blob(&run, start.source.as_bytes())?),
+            ),
+            None => (None, None),
+        };
         let started = tw_model::Body::RunStarted {
-            script: tw_model::ScriptHash::of(CALL_SCRIPT.as_bytes()),
+            script: tw_model::ScriptHash::of(start.source.as_bytes()),
             input,
             mode: tw_model::Mode::Live,
-            seed: tw_model::Seed::from_bytes(seed),
+            seed,
             policy: self.policy.hash,
+            runtime,
+            source,
             lineage: lineage.clone(),
         };
-        let _ = self.store.append(&run, epoch, started)?;
+        let started_at = committed_at(&store.append(&run, epoch, started)?);
         Ok(RunHandle {
             run,
             lineage,
+            seed,
+            started_at,
             epoch,
-            steps: StepAssigner::default(),
+            suspends: runtime.is_some(),
+            steps: RefCell::default(),
+            issued: Cell::new(0),
+            history: RefCell::default(),
         })
     }
 
-    /// Appends `Finished`. `Ok` completes the run with `result`; `Err` fails it with the
-    /// message.
+    /// Appends `Finished` and gives up the lease. `Ok` completes the run with `result`;
+    /// `Err` fails it with the message. Returns what was recorded, scrubbed of secrets.
     pub fn finish(
-        &mut self,
+        &self,
         run: &RunHandle,
         end: Result<&Value, &str>,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Value, GatewayError> {
         let (end, completed) = match end {
             Ok(result) => (result.clone(), true),
             Err(message) => (Value::from(message), false),
         };
-        let bytes = tw_model::canonical_json(&self.scrubber.scrub_json(&end));
-        let blob = self.store.put_blob(&run.run, bytes.as_bytes())?;
+        let recorded = self.scrubber.borrow().scrub_json(&end);
+        let blob = self.put_json(&run.run, &recorded)?;
         let end = if completed {
             tw_model::RunEnd::Completed(blob)
         } else {
             tw_model::RunEnd::Failed(blob)
         };
-        let _ = self
-            .store
-            .append(&run.run, run.epoch, tw_model::Body::Finished { end })?;
-        Ok(())
+        self.append(&run.run, run.epoch, tw_model::Body::Finished { end })?;
+        self.release(run)?;
+        Ok(recorded)
+    }
+
+    /// Gives up the lease without an event: the run stays open for another process.
+    pub fn release(&self, run: &RunHandle) -> Result<(), GatewayError> {
+        let mut store = self.store.borrow_mut();
+        Ok(store.release(&run.run, &self.owner, run.epoch)?)
+    }
+
+    /// Extends the lease; fails once another process has taken the run over.
+    pub fn heartbeat(&self, run: &RunHandle) -> Result<(), GatewayError> {
+        let mut store = self.store.borrow_mut();
+        Ok(store.heartbeat(&run.run, &self.owner, run.epoch, now(), LEASE_MARGIN)?)
+    }
+
+    /// Appends one event that is no `Intended`, so the ledger cannot block it.
+    fn append(
+        &self,
+        run: &RunId,
+        epoch: Epoch,
+        body: tw_model::Body,
+    ) -> Result<WallMs, GatewayError> {
+        let appended = self.store.borrow_mut().append(run, epoch, body)?;
+        Ok(committed_at(&appended))
+    }
+
+    fn put_json(&self, run: &RunId, value: &Value) -> Result<BlobRef, GatewayError> {
+        let bytes = tw_model::canonical_json(value);
+        Ok(self.store.borrow_mut().put_blob(run, bytes.as_bytes())?)
     }
 
     /// Loads every secret the policy or the vault's sources name into the scrubber, so a
     /// tool that echoes one is scrubbed even when this process never binds it (plain
     /// text arguments, recovery). Unset secrets are skipped; any other failure refuses
     /// the call path that needed it.
-    fn seed_scrubber(&mut self) -> Result<(), GatewayError> {
-        if self.seeded {
+    fn seed_scrubber(&self) -> Result<(), GatewayError> {
+        if self.seeded.get() {
             return Ok(());
         }
         let mut names = self.policy.secret_names();
@@ -255,16 +351,20 @@ impl Gateway {
                     source,
                 })?;
         for (_, value) in &known {
-            self.scrubber.add(value.expose());
+            self.scrubber.borrow_mut().add(value.expose());
         }
-        self.seeded = true;
+        self.seeded.set(true);
         Ok(())
     }
 
     fn blob_json(&self, run: &RunId, blob: BlobRef) -> Result<Value, GatewayError> {
+        Ok(serde_json::from_slice(&self.blob_bytes(run, blob)?)?)
+    }
+
+    fn blob_bytes(&self, run: &RunId, blob: BlobRef) -> Result<Vec<u8>, GatewayError> {
         let (run, id) = (run.clone(), blob.get());
-        match self.store.get_blob(&run, blob)? {
-            Some(Blob::Data(bytes)) => Ok(serde_json::from_slice(&bytes)?),
+        match self.store.borrow().get_blob(&run, blob)? {
+            Some(Blob::Data(bytes)) => Ok(bytes),
             Some(Blob::Shredded) => Err(GatewayError::ShreddedBlob { run, blob: id }),
             None => Err(GatewayError::MissingBlob { run, blob: id }),
         }
@@ -273,6 +373,15 @@ impl Gateway {
 
 /// The script every `tw call` run records.
 const CALL_SCRIPT: &str = "tw.call(t, a)";
+
+/// The commit time of an appended event. A blocked duplicate commits nothing; it is
+/// only possible for `Intended`, whose caller handles it first.
+fn committed_at(appended: &Appended) -> WallMs {
+    match appended {
+        Appended::Recorded(event) => event.at,
+        Appended::DuplicateBlocked => now(),
+    }
+}
 
 /// Connect and the call are each bounded by the call timeout, so a live send never
 /// outlasts its lease and is never taken over and marked `Unknown(Crash)`.

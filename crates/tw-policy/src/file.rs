@@ -1,4 +1,5 @@
-//! `policy.toml`: one `[server.<server>.tool.<tool>]` table per reviewed tool.
+//! `policy.toml`: one `[server.<server>.tool.<tool>]` table per reviewed tool, and
+//! optional `read` and `prompt` decisions in `[server.<server>]`.
 //! Unknown keys are refused, so a typo never silently drops a rule.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,10 @@ struct PolicyFile {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServerPolicy {
+    /// Decision for reading this server's resources.
+    read: Option<Decision>,
+    /// Decision for this server's prompts.
+    prompt: Option<Decision>,
     #[serde(default)]
     tool: BTreeMap<ToolName, ToolPolicy>,
 }
@@ -94,8 +99,23 @@ impl Policy {
     }
 
     pub fn entry(&self, target: &Target) -> Option<&ToolPolicy> {
-        let Target::Tool { server, tool } = target;
+        let Target::Tool { server, tool } = target else {
+            return None;
+        };
         self.servers.get(server)?.tool.get(tool)
+    }
+
+    /// The decision for a resource or prompt: allowed unless the server's table says
+    /// otherwise, because installing the server is what grants its retrieval methods.
+    pub(crate) fn retrieval(&self, target: &Target) -> Decision {
+        let entry = self.servers.get(target.server());
+        entry
+            .and_then(|server| match target {
+                Target::Resource { .. } => server.read,
+                Target::Prompt { .. } => server.prompt,
+                Target::Tool { .. } => Some(Decision::Approve),
+            })
+            .unwrap_or(Decision::Allow)
     }
 
     /// Every secret name any entry allows.

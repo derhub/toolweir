@@ -30,12 +30,19 @@ const UNREVIEWED: Classification = Classification {
 /// hash. An entry with no pin or a stale pin is unclassified: Write, and its
 /// decision raised to at least `approve`, so a `deny` still holds.
 /// `readOnlyHint` is never read; `destructiveHint: true` raises `allow` to `approve`.
+/// Resources and prompts are retrieval methods by protocol, so they are Reads.
 pub fn classify(
     policy: &Policy,
     target: &Target,
     schema: &SchemaHash,
     annotations: &Annotations,
 ) -> Classification {
+    if !matches!(target, Target::Tool { .. }) {
+        return Classification {
+            class: Class::Read,
+            decision: policy.retrieval(target),
+        };
+    }
     let reviewed = match policy.entry(target) {
         None => UNREVIEWED,
         Some(entry) if *schema != SchemaHash::UNLISTED && entry.schema.as_ref() == Some(schema) => {

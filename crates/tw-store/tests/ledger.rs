@@ -105,6 +105,8 @@ fn ledger_not_sent_write_may_be_reserved_again() {
             .unwrap(),
     );
     let not_sent = Body::Effect(EffectEvent::Completed {
+        reason: None,
+        will_retry: false,
         call: call_id("c1"),
         outcome: Outcome::NotSent,
     });
@@ -119,6 +121,28 @@ fn ledger_not_sent_write_may_be_reserved_again() {
     assert_eq!(
         store.effect(&effect_key(&lin, 0)).unwrap(),
         Some(row(&lin, &run, "c2", EffectState::Intended, retry.at))
+    );
+}
+
+#[test]
+fn not_sent_call_whose_row_another_call_took_over_is_a_duplicate() {
+    let dir = tempfile::tempdir().unwrap();
+    let lin = lineage("lin1");
+    let run = run_id("run1");
+    let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lin);
+    let intend = |call| intended_write(call, effect_key(&lin, 0));
+    for body in [intend("c1"), completed_not_sent("c1"), intend("c2")] {
+        recorded(store.append(&run, epoch, body).unwrap());
+    }
+
+    let while_in_flight = store.append(&run, epoch, intend("c1")).unwrap();
+    recorded(store.append(&run, epoch, completed_not_sent("c2")).unwrap());
+    let taken_back = recorded(store.append(&run, epoch, intend("c1")).unwrap());
+
+    assert_eq!(while_in_flight, Appended::DuplicateBlocked);
+    assert_eq!(
+        store.effect(&effect_key(&lin, 0)).unwrap(),
+        Some(row(&lin, &run, "c1", EffectState::Intended, taken_back.at))
     );
 }
 
@@ -154,6 +178,8 @@ fn not_sent_after_unknown_is_refused_and_blocks_resend() {
     );
     let unknown = recorded(store.append(&run, epoch, unknown("c1")).unwrap());
     let not_sent = Body::Effect(EffectEvent::Completed {
+        reason: None,
+        will_retry: false,
         call: call_id("c1"),
         outcome: Outcome::NotSent,
     });
@@ -216,7 +242,7 @@ fn denied_after_intended_is_refused() {
 
     assert_eq!(
         err.to_string(),
-        "run run1 call c1: no new record to move to denied"
+        "run run1 call c1 is intended; it cannot move to denied"
     );
     assert_eq!(store.read_run(&run).unwrap().last(), Some(&intended));
 }

@@ -5,12 +5,16 @@
 use std::collections::BTreeMap;
 
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, CallToolResponse};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
+    ReadResourceRequestParams, ReadResourceResponse,
+};
 use rmcp::service::{RoleClient, RunningService, ServiceError};
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
+use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tw_model::{SchemaHash, ServerName, UnknownCause};
+use tw_model::{SchemaHash, ServerName, Target, UnknownCause};
 
 use crate::config::ServerConfig;
 use crate::transport::{ListError, SendError, child_command, scrub};
@@ -24,6 +28,10 @@ pub struct Upstream {
 impl Upstream {
     pub fn new(servers: BTreeMap<ServerName, ServerConfig>) -> Self {
         Self { servers }
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &ServerName> {
+        self.servers.keys()
     }
 
     pub fn server(&self, name: &ServerName) -> Option<&ServerConfig> {
@@ -64,12 +72,14 @@ impl Upstream {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolInfo {
     pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Value,
     pub schema: SchemaHash,
     pub read_only_hint: Option<bool>,
     pub destructive_hint: Option<bool>,
 }
 
-/// What the server answered to one `tools/call`.
+/// What the server answered to one request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallReply {
     /// `isError`, a JSON-RPC error, or a reply shape this client does not drive; the
@@ -101,24 +111,24 @@ impl Connection {
             .into_iter()
             .map(|tool| {
                 let annotations = tool.annotations.as_ref();
+                let input_schema = Value::Object(tool.input_schema.as_ref().clone());
                 ToolInfo {
-                    schema: SchemaHash::of_tool(
-                        tool.description.as_deref(),
-                        &Value::Object(tool.input_schema.as_ref().clone()),
-                    ),
+                    schema: SchemaHash::of_tool(tool.description.as_deref(), &input_schema),
                     read_only_hint: annotations.and_then(|a| a.read_only_hint),
                     destructive_hint: annotations.and_then(|a| a.destructive_hint),
                     name: tool.name.into_owned(),
+                    description: tool.description.map(|text| text.into_owned()),
+                    input_schema,
                 }
             })
             .collect())
     }
 
-    /// Writes one `tools/call` and waits up to the call timeout. Never resends:
-    /// `call_tool_once` drives no input-required rounds, each of which would be a send.
+    /// Writes one request and waits up to the call timeout. Never resends: the `_once`
+    /// methods drive no input-required rounds, each of which would be a send.
     pub async fn call(
         &self,
-        tool: &str,
+        target: &Target,
         args: &Map<String, Value>,
     ) -> Result<CallReply, SendError> {
         if self.is_closed() {
@@ -128,27 +138,14 @@ impl Connection {
                 self.config.command
             )));
         }
-        let params = CallToolRequestParams::new(tool.to_owned()).with_arguments(args.clone());
-        let answered = tokio::time::timeout(
-            self.config.call_timeout(),
-            self.service.call_tool_once(params),
-        )
-        .await
-        .map_err(|_| SendError::Unknown {
-            cause: UnknownCause::Timeout,
-            detail: format!("no reply within {}ms", self.config.call_timeout_ms),
-        })?;
+        let answered = tokio::time::timeout(self.config.call_timeout(), self.request(target, args))
+            .await
+            .map_err(|_| SendError::Unknown {
+                cause: UnknownCause::Timeout,
+                detail: format!("no reply within {}ms", self.config.call_timeout_ms),
+            })?;
         match answered {
-            Ok(CallToolResponse::Complete(result)) => Ok(CallReply {
-                is_error: result.is_error == Some(true),
-                result: serde_json::to_value(&result).map_err(|err| SendError::Unknown {
-                    cause: UnknownCause::TransportLost,
-                    detail: format!("reply not representable as JSON: {err}"),
-                })?,
-            }),
-            Ok(CallToolResponse::InputRequired(_)) => Ok(unsupported("input_required")),
-            Ok(CallToolResponse::Task(_)) => Ok(unsupported("task")),
-            Ok(_) => Ok(unsupported("non-final")),
+            Ok(reply) => reply,
             Err(ServiceError::McpError(error)) => Ok(CallReply {
                 is_error: true,
                 result: json!({ "error": error }),
@@ -161,6 +158,50 @@ impl Connection {
             }),
         }
     }
+
+    async fn request(
+        &self,
+        target: &Target,
+        args: &Map<String, Value>,
+    ) -> Result<Result<CallReply, SendError>, ServiceError> {
+        Ok(match target {
+            Target::Tool { tool, .. } => {
+                let params = CallToolRequestParams::new(tool.as_str().to_owned())
+                    .with_arguments(args.clone());
+                match self.service.call_tool_once(params).await? {
+                    CallToolResponse::Complete(result) => {
+                        reply(result.is_error == Some(true), &result)
+                    }
+                    CallToolResponse::InputRequired(_) => Ok(unsupported("input_required")),
+                    CallToolResponse::Task(_) => Ok(unsupported("task")),
+                    _ => Ok(unsupported("non-final")),
+                }
+            }
+            Target::Resource { uri, .. } => {
+                let params = ReadResourceRequestParams::new(uri.as_str());
+                match self.service.read_resource_once(params).await? {
+                    ReadResourceResponse::Complete(result) => reply(false, &result),
+                    _ => Ok(unsupported("input_required")),
+                }
+            }
+            Target::Prompt { prompt, .. } => {
+                let params =
+                    GetPromptRequestParams::new(prompt.as_str()).with_arguments(args.clone());
+                match self.service.get_prompt_once(params).await? {
+                    GetPromptResponse::Complete(result) => reply(false, &result),
+                    _ => Ok(unsupported("input_required")),
+                }
+            }
+        })
+    }
+}
+
+fn reply(is_error: bool, result: &impl Serialize) -> Result<CallReply, SendError> {
+    let result = serde_json::to_value(result).map_err(|err| SendError::Unknown {
+        cause: UnknownCause::TransportLost,
+        detail: format!("reply not representable as JSON: {err}"),
+    })?;
+    Ok(CallReply { is_error, result })
 }
 
 fn unsupported(kind: &str) -> CallReply {

@@ -3,6 +3,11 @@
 
 mod approve;
 mod cli;
+mod http;
+mod mcp;
+mod runs;
+mod script;
+mod search;
 
 use std::process::ExitCode;
 
@@ -13,7 +18,7 @@ async fn main() -> ExitCode {
     match cli::run(cli::Cli::parse()).await {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("tw: {}", cli::escape_control(&format!("{err:#}")));
+            cli::note(&format!("tw: {}", cli::escape_control(&format!("{err:#}"))));
             ExitCode::FAILURE
         }
     }

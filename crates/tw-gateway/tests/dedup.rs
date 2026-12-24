@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use tw_gateway::{ApprovalRequest, Approver, CallRequest, Delivered, Gateway, ServersFile};
 use tw_model::{
     Body, DigestKey, EffectEvent, LineageId, MasterKey, RuleId, SchemaHash, ServerName, StepLabel,
-    ToolName,
+    Target, ToolName,
 };
 use tw_policy::Policy;
 use tw_secrets::{Keyring, SecretsFile, Vault};
@@ -98,8 +98,10 @@ fn request(tool: &str, label: Option<&str>) -> CallRequest {
     let mut args = Map::new();
     args.insert("n".to_owned(), Value::from(1));
     CallRequest {
-        server: ServerName::parse("fake").unwrap(),
-        tool: ToolName::parse(tool).unwrap(),
+        target: Target::Tool {
+            server: ServerName::parse("fake").unwrap(),
+            tool: ToolName::parse(tool).unwrap(),
+        },
         args,
         label: label.map(|l| StepLabel::parse(l).unwrap()),
     }
@@ -117,22 +119,22 @@ fn intended_count(store: &Store, run: &tw_model::RunId) -> usize {
 #[tokio::test]
 async fn lineage_duplicate_blocked() {
     let fx = Fixture::new();
-    let mut gw = fx.gateway(&fx.fake_server(), "", Counting::default());
+    let gw = fx.gateway(&fx.fake_server(), "", Counting::default());
     let lineage = LineageId::parse("lin-1").unwrap();
-    let mut first = gw.start_run(Some(lineage.clone()), &json!({})).unwrap();
+    let first = gw.start_run(Some(lineage.clone()), &json!({})).unwrap();
     let Delivered::Ok {
         call: done_call, ..
     } = gw
-        .invoke(&mut first, request("write_once", Some("charge:42")))
+        .invoke(&first, request("write_once", Some("charge:42")))
         .await
         .unwrap()
     else {
         panic!("first write did not complete");
     };
 
-    let mut second = gw.start_run(Some(lineage), &json!({})).unwrap();
+    let second = gw.start_run(Some(lineage), &json!({})).unwrap();
     let again = gw
-        .invoke(&mut second, request("write_once", Some("charge:42")))
+        .invoke(&second, request("write_once", Some("charge:42")))
         .await
         .unwrap();
 
@@ -165,16 +167,13 @@ async fn read_has_no_ledger_row() {
         "[server.fake.tool.read_thing]\nclass = \"read\"\ndecision = \"allow\"\nschema = \"{schema}\"\n"
     );
     let approver = Counting::default();
-    let mut gw = fx.gateway(&fx.fake_server(), &policy, approver.clone());
+    let gw = fx.gateway(&fx.fake_server(), &policy, approver.clone());
     let lineage = LineageId::parse("lin-1").unwrap();
 
     let mut outcomes = Vec::new();
     for _ in 0..2 {
-        let mut run = gw.start_run(Some(lineage.clone()), &json!({})).unwrap();
-        let delivered = gw
-            .invoke(&mut run, request("read_thing", None))
-            .await
-            .unwrap();
+        let run = gw.start_run(Some(lineage.clone()), &json!({})).unwrap();
+        let delivered = gw.invoke(&run, request("read_thing", None)).await.unwrap();
         outcomes.push(matches!(delivered, Delivered::Ok { .. }));
     }
 
@@ -201,18 +200,15 @@ async fn breaker_open_denies_before_intent() {
         fx.fake_server()
     );
     let approver = Counting::default();
-    let mut gw = fx.gateway(&servers, "", approver.clone());
-    let mut tripping = gw.start_run(None, &json!({})).unwrap();
-    let first = gw
-        .invoke(&mut tripping, request("slow", None))
-        .await
-        .unwrap();
+    let gw = fx.gateway(&servers, "", approver.clone());
+    let tripping = gw.start_run(None, &json!({})).unwrap();
+    let first = gw.invoke(&tripping, request("slow", None)).await.unwrap();
     assert!(matches!(first, Delivered::Unknown { .. }), "{first:?}");
     let prompts_before = approver.0.get();
 
-    let mut refused = gw.start_run(None, &json!({})).unwrap();
+    let refused = gw.start_run(None, &json!({})).unwrap();
     let delivered = gw
-        .invoke(&mut refused, request("write_once", None))
+        .invoke(&refused, request("write_once", None))
         .await
         .unwrap();
 
@@ -222,7 +218,7 @@ async fn breaker_open_denies_before_intent() {
     assert_eq!(
         (
             rule,
-            intended_count(gw.store(), &refused.run),
+            intended_count(&gw.store(), &refused.run),
             approver.0.get() - prompts_before
         ),
         (RuleId::parse("limit:breaker").unwrap(), 0, 0)
@@ -232,18 +228,18 @@ async fn breaker_open_denies_before_intent() {
 #[tokio::test]
 async fn label_reused_with_other_args_is_refused_distinctly() {
     let fx = Fixture::new();
-    let mut gw = fx.gateway(&fx.fake_server(), "", Counting::default());
+    let gw = fx.gateway(&fx.fake_server(), "", Counting::default());
     let lineage = LineageId::parse("lin-1").unwrap();
-    let mut first = gw.start_run(Some(lineage.clone()), &json!({})).unwrap();
+    let first = gw.start_run(Some(lineage.clone()), &json!({})).unwrap();
     let _ = gw
-        .invoke(&mut first, request("write_once", Some("charge:42")))
+        .invoke(&first, request("write_once", Some("charge:42")))
         .await
         .unwrap();
     let mut changed = request("write_once", Some("charge:42"));
     changed.args.insert("n".to_owned(), Value::from(2));
 
-    let mut second = gw.start_run(Some(lineage), &json!({})).unwrap();
-    let got = gw.invoke(&mut second, changed).await.unwrap();
+    let second = gw.start_run(Some(lineage), &json!({})).unwrap();
+    let got = gw.invoke(&second, changed).await.unwrap();
 
     let Delivered::LabelArgsChanged { holder } = got else {
         panic!("not refused as a changed label: {got:?}");

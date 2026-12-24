@@ -112,7 +112,8 @@ impl Store {
         Ok(epoch)
     }
 
-    /// Extends the lease to `now + ttl` while `owner` still holds `epoch`.
+    /// Extends the lease to at least `now + ttl` while `owner` still holds `epoch`; a
+    /// longer extension granted for a slow call stays.
     pub fn heartbeat(
         &mut self,
         run: &RunId,
@@ -122,7 +123,7 @@ impl Store {
         ttl: Duration,
     ) -> Result<(), StoreError> {
         let changed = self.conn.execute(
-            "UPDATE leases SET expires_at = ?1 WHERE run = ?2 AND owner = ?3 AND epoch = ?4",
+            "UPDATE leases SET expires_at = MAX(expires_at, ?1) WHERE run = ?2 AND owner = ?3 AND epoch = ?4",
             params![expiry(now, ttl), run.as_str(), owner, epoch.to_column()?],
         )?;
         if changed == 0 {
@@ -131,6 +132,16 @@ impl Store {
                 epoch,
             });
         }
+        Ok(())
+    }
+
+    /// Ends the lease early, so the next owner need not wait for it to expire. The epoch
+    /// stays, and the next acquisition increments it. A lease already lost is no error.
+    pub fn release(&mut self, run: &RunId, owner: &str, epoch: Epoch) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE leases SET expires_at = 0 WHERE run = ?1 AND owner = ?2 AND epoch = ?3",
+            params![run.as_str(), owner, epoch.to_column()?],
+        )?;
         Ok(())
     }
 }

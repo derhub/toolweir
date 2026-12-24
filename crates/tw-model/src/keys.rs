@@ -119,6 +119,12 @@ bytes32!(
     "sha256:"
 );
 bytes32!(
+    /// SHA-256 of a guest module's bytes.
+    ModuleHash,
+    "module hash",
+    "sha256:"
+);
+bytes32!(
     /// SHA-256 of the policy file bytes a run started under.
     PolicyHash,
     "policy hash",
@@ -132,7 +138,8 @@ bytes32!(
 );
 
 impl SchemaHash {
-    /// Recorded for a tool whose server could not be listed. No SHA-256 output is known
+    /// Recorded for a tool whose server could not be listed, and for resources and
+    /// prompts, which have no schema. No SHA-256 output is known
     /// to equal it, so no policy pin matches and the call stays unclassified.
     pub const UNLISTED: Self = Self([0; 32]);
 
@@ -150,6 +157,12 @@ impl SchemaHash {
 impl ScriptHash {
     pub fn of(source: &[u8]) -> Self {
         Self(sha256(source))
+    }
+}
+
+impl ModuleHash {
+    pub fn of(module: &[u8]) -> Self {
+        Self(sha256(module))
     }
 }
 
@@ -280,6 +293,12 @@ pub enum StepKey {
 }
 
 impl StepKey {
+    pub fn target(&self) -> &Target {
+        match self {
+            Self::Labeled { target, .. } | Self::Derived { target, .. } => target,
+        }
+    }
+
     fn hash_json(&self) -> Value {
         let mut inner = Map::new();
         let tag = match self {
@@ -302,12 +321,16 @@ impl StepKey {
 }
 
 fn target_json(target: &Target) -> Value {
-    let Target::Tool { server, tool } = target;
+    let (tag, field, name) = match target {
+        Target::Tool { tool, .. } => ("tool", "tool", tool.as_str()),
+        Target::Resource { uri, .. } => ("resource", "uri", uri.as_str()),
+        Target::Prompt { prompt, .. } => ("prompt", "prompt", prompt.as_str()),
+    };
     let mut inner = Map::new();
-    inner.insert("server".to_owned(), Value::from(server.as_str()));
-    inner.insert("tool".to_owned(), Value::from(tool.as_str()));
+    inner.insert("server".to_owned(), Value::from(target.server().as_str()));
+    inner.insert(field.to_owned(), Value::from(name));
     let mut outer = Map::new();
-    outer.insert("tool".to_owned(), Value::Object(inner));
+    outer.insert(tag.to_owned(), Value::Object(inner));
     Value::Object(outer)
 }
 

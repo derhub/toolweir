@@ -6,7 +6,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use common::*;
-use tw_store::{Store, StoreError};
+use serde_json::json;
+use tw_model::{ApprovalReason, ArgsDigest, BlobRef, Body, Class, EffectEvent, SchemaHash};
+use tw_store::{Appended, Store, StoreError};
 
 #[test]
 fn seq_dense_under_two_writers() {
@@ -104,7 +106,7 @@ fn call_id_is_not_intended_again_after_done() {
 
     assert_eq!(
         err.to_string(),
-        "run run1 call c1: no not_sent record to move to intended"
+        "run run1 call c1 is done; it cannot be intended again with this class and effect key"
     );
 }
 
@@ -128,12 +130,107 @@ fn not_sent_call_is_not_intended_again_with_another_effect_key() {
         (
             other_key.unwrap_err().to_string(),
             same_key
-                .map(|appended| matches!(appended, tw_store::Appended::Recorded(_)))
+                .map(|appended| matches!(appended, Appended::Recorded(_)))
                 .unwrap()
         ),
         (
-            "run run1 call c1: no not_sent record to move to intended".to_owned(),
+            "run run1 call c1 is not_sent; it cannot be intended again with this class and effect key"
+                .to_owned(),
             true
         )
     );
+}
+
+fn intended_read(call: &str) -> Body {
+    let Body::Effect(EffectEvent::Intended {
+        call,
+        step,
+        target,
+        schema,
+        args,
+        effect,
+        content,
+        ..
+    }) = intended_write(call, effect_key(&lineage("lin1"), 0))
+    else {
+        unreachable!()
+    };
+    Body::Effect(EffectEvent::Intended {
+        call,
+        step,
+        target,
+        class: Class::Read,
+        schema,
+        args,
+        effect,
+        content,
+    })
+}
+
+fn approval_requested(call: &str, class: Class) -> Body {
+    Body::Effect(EffectEvent::ApprovalRequested {
+        call: call_id(call),
+        step: step(),
+        class,
+        schema: SchemaHash::of_tool(None, &json!({})),
+        args: BlobRef::new(0),
+        args_digest: ArgsDigest::compute(&key(), &json!({})),
+        reason: ApprovalReason::Policy,
+    })
+}
+
+fn approved(call: &str) -> Body {
+    Body::Effect(EffectEvent::ApprovalDecided {
+        call: call_id(call),
+        approved: true,
+        args_digest: ArgsDigest::compute(&key(), &json!({})),
+    })
+}
+
+#[test]
+fn approved_call_is_intended_only_with_the_approved_class() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_id("run1");
+    let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lineage("lin1"));
+    for body in [approval_requested("c1", Class::Write), approved("c1")] {
+        recorded(store.append(&run, epoch, body).unwrap());
+    }
+
+    let other_class = store.append(&run, epoch, intended_read("c1")).unwrap_err();
+    for body in [approval_requested("c1", Class::Read), approved("c1")] {
+        recorded(store.append(&run, epoch, body).unwrap());
+    }
+    let asked_again = store.append(&run, epoch, intended_read("c1"));
+
+    assert_eq!(
+        (
+            other_class.to_string(),
+            asked_again.map(|appended| matches!(appended, Appended::Recorded(_))).unwrap()
+        ),
+        (
+            "run run1 call c1 is approved; it cannot be intended again with this class and effect key"
+                .to_owned(),
+            true
+        )
+    );
+}
+
+#[test]
+fn not_sent_call_may_be_asked_about_or_refused() {
+    let lin = lineage("lin1");
+    for next in [approval_requested("c1", Class::Read), denied("c1")] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = run_id("run1");
+        let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lin);
+        for body in [
+            intended_write("c1", effect_key(&lin, 0)),
+            completed_not_sent("c1"),
+        ] {
+            recorded(store.append(&run, epoch, body).unwrap());
+        }
+
+        let event = recorded(store.append(&run, epoch, next.clone()).unwrap());
+
+        assert_eq!(event.body, next);
+    }
 }

@@ -8,12 +8,10 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use serde_json::Value;
+use tw_model::HTTP_TOKEN_ENVS;
 use zeroize::Zeroizing;
 
 use crate::vault::{Resolved, SecretValue, VaultError};
-
-/// Kept from the varlock child so it cannot read the toolweir daemon's token.
-const HTTP_TOKEN_ENV: &str = "TOOLWEIR_HTTP_TOKEN";
 
 /// The `[varlock]` table of `secrets.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -51,13 +49,17 @@ impl VarlockSource {
         Ok(Resolved::Value(SecretValue::new(value)))
     }
 
-    /// One run of `varlock load --format json`.
+    /// One run of `varlock load --format json`, without the bearer tokens of the HTTP
+    /// servers in its environment.
     pub(crate) fn load(&self) -> Result<Value, VaultError> {
+        let mut command = Command::new(&self.bin);
+        for name in HTTP_TOKEN_ENVS {
+            command.env_remove(name);
+        }
         // stderr is dropped: it may echo values, and it is no part of the answer.
-        let output = Command::new(&self.bin)
+        let output = command
             .args(["load", "--format", "json"])
             .current_dir(&self.dir)
-            .env_remove(HTTP_TOKEN_ENV)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()

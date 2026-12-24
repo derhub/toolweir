@@ -55,6 +55,38 @@ fn crash_after_response_before_commit() {
     );
 }
 
+/// A script must not act on a result the log does not hold: its next line would run
+/// again after a resume, with an outcome it may not get twice.
+#[test]
+fn result_after_commit() {
+    let home = Home::fake("");
+    home.decide(&[("write_once", "allow")]);
+    let mut mcp = home
+        .mcp(&[], &[("TW_FAILPOINT", "after_response_before_commit")])
+        .initialize();
+    let code = r#"await tw.call("fake.write_once", { n: 1 }); console.log("got the result");"#;
+
+    let answer = mcp.call("execute", serde_json::json!({ "code": code }));
+    let printed = mcp.finish();
+    let run = home.only_run();
+
+    assert_eq!(
+        (
+            answer,
+            printed.contains("script:"),
+            home.calls(&run),
+            home.call_log()
+        ),
+        (
+            None,
+            false,
+            vec![UNKNOWN_CRASH.to_owned()],
+            vec![r#"write_once {"n": 1}"#.to_owned()]
+        ),
+        "{printed}"
+    );
+}
+
 fn pin_read_thing(home: &Home, decision: &str) {
     let schema = tw_model::SchemaHash::of_tool(
         Some("read_thing"),
@@ -157,4 +189,14 @@ fn bad_secret_does_not_block_settling_an_open_intent() {
             Vec::<String>::new()
         )
     );
+}
+
+#[test]
+fn server_starts_when_nobody_reads_what_it_recovered() {
+    let home = Home::fake("");
+    home.tw_failing_at("after_send", &WRITE);
+
+    let answer = home.mcp_unread(&[]).initialize().execute("return 1;");
+
+    assert_eq!(answer["status"], "completed", "{answer}");
 }

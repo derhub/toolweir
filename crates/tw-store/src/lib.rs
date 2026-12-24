@@ -5,7 +5,9 @@
 mod blobs;
 mod lease;
 mod ledger;
+mod limits;
 mod log;
+mod modules;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,11 +19,15 @@ use tw_model::{CallId, DigestKey, MasterKey, RunId, WallMs};
 pub use blobs::Blob;
 pub use lease::Epoch;
 pub use ledger::{EffectRow, EffectState};
+pub use limits::CircuitBreakerConfig;
 pub use log::{Appended, RunSummary};
 
 /// Stamped into `PRAGMA user_version`; a database stamped higher is refused. Version 1
-/// held plaintext blobs; opening one seals them (version 2).
-const SCHEMA_VERSION: i64 = 2;
+/// held plaintext blobs; opening one seals them (version 2). Version 3 adds the
+/// suspended and approval states to the projections.
+const SCHEMA_VERSION: i64 = 3;
+/// First version whose blobs are sealed and whose digest key check precedes the log.
+const SEALED_VERSION: i64 = 2;
 /// Stamped into `PRAGMA application_id` ("TWE1"). The legacy toolweir database also
 /// stamps `user_version` 1, so the version alone cannot tell the two apart.
 const APPLICATION_ID: i64 = 0x5457_4531;
@@ -66,6 +72,21 @@ pub enum StoreError {
         call: CallId,
         from: &'static str,
         to: &'static str,
+    },
+    #[error("run {run} call {call} is {state}; it cannot move to {to}")]
+    CannotMove {
+        run: RunId,
+        call: CallId,
+        state: String,
+        to: &'static str,
+    },
+    #[error(
+        "run {run} call {call} is {state}; it cannot be intended again with this class and effect key"
+    )]
+    Reintent {
+        run: RunId,
+        call: CallId,
+        state: String,
     },
     #[error("run {0} was shredded; its payloads cannot be read or added")]
     Shredded(RunId),
@@ -213,8 +234,8 @@ impl Unkeyed {
         let exists = |sql: &str| tx.query_row(sql, [], |row| row.get::<_, bool>(0));
         let sealed = exists("SELECT EXISTS (SELECT 1 FROM run_keys)")?;
         // A schema-1 store's log was digested under the imported legacy key, which has
-        // no check yet; a schema-2 store records its check before logging anything.
-        let logged = version >= SCHEMA_VERSION
+        // no check yet; a sealed store records its check before logging anything.
+        let logged = version >= SEALED_VERSION
             && exists("SELECT EXISTS (SELECT 1 FROM effects) OR EXISTS (SELECT 1 FROM events)")?;
         verify("master", master_check, master.check(), sealed)?;
         verify("digest", digest_check, digest.check(), logged)?;
@@ -222,13 +243,16 @@ impl Unkeyed {
             "UPDATE store_meta SET master_check = ?1, digest_check = ?2",
             rusqlite::params![master.check().as_slice(), digest.check().as_slice()],
         )?;
-        if version < SCHEMA_VERSION {
+        if version < SEALED_VERSION {
             blobs::seal_plaintext(&tx, master)?;
             // The plaintext may survive in freed pages and WAL frames until compaction.
             tx.execute(
                 "INSERT OR IGNORE INTO compact_pending (id, stage) VALUES (1, 'vacuum')",
                 [],
             )?;
+        }
+        if version < SCHEMA_VERSION {
+            widen_states(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -238,6 +262,23 @@ impl Unkeyed {
             master: master.clone(),
         })
     }
+}
+
+/// Rebuilds `runs` and `calls` under the current schema: SQLite cannot alter the
+/// `CHECK` that lists their states.
+fn widen_states(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "ALTER TABLE runs RENAME TO runs_old;
+         ALTER TABLE calls RENAME TO calls_old;",
+    )?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(
+        "INSERT INTO runs SELECT run, lineage, script, policy, state, started_at, ended_at FROM runs_old;
+         INSERT INTO calls SELECT run, call, target, step, class, state, at FROM calls_old;
+         DROP TABLE runs_old;
+         DROP TABLE calls_old;",
+    )?;
+    Ok(())
 }
 
 fn verify(
@@ -267,7 +308,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          lineage TEXT NOT NULL,
          script TEXT NOT NULL,
          policy TEXT NOT NULL,
-         state TEXT NOT NULL CHECK (state IN ('running','completed','failed')),
+         state TEXT NOT NULL CHECK (state IN
+             ('running','suspended','completed','failed','diverged')),
          started_at INTEGER NOT NULL,
          ended_at INTEGER
      );
@@ -278,7 +320,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          step TEXT,
          class TEXT CHECK (class IN ('read','write')),
          state TEXT NOT NULL CHECK (state IN
-             ('intended','denied','done','error','not_sent','unknown','not_done')),
+             ('awaiting_approval','approved','intended','denied','done','error','not_sent',
+              'unknown','not_done')),
          at INTEGER NOT NULL,
          PRIMARY KEY (run, call)
      );
@@ -314,6 +357,20 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          master_check BLOB,
          digest_check BLOB
      );
+     CREATE TABLE IF NOT EXISTS modules (
+         hash TEXT PRIMARY KEY,
+         bytes BLOB NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS breakers (
+         server TEXT PRIMARY KEY,
+         failures INTEGER NOT NULL,
+         opened_at INTEGER
+     );
+     CREATE TABLE IF NOT EXISTS rate_slots (
+         server TEXT NOT NULL,
+         at INTEGER NOT NULL
+     );
+     CREATE INDEX IF NOT EXISTS rate_slots_by_server ON rate_slots (server, at);
      CREATE TABLE IF NOT EXISTS compact_pending (
          id INTEGER PRIMARY KEY CHECK (id = 1),
          stage TEXT NOT NULL CHECK (stage IN ('vacuum','checkpoint'))

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tw_gateway::{ApprovalRequest, Approver, CallRequest, Delivered, Gateway, ServersFile};
 use tw_model::{
     Body, DigestKey, EffectEvent, MasterKey, Outcome, RuleId, RunId, SchemaHash, SecretName,
-    ServerName, ToolName,
+    ServerName, Target, ToolName,
 };
 use tw_policy::Policy;
 use tw_secrets::{Keyring, SecretsFile, Vault};
@@ -133,8 +133,10 @@ fn request_with_handle() -> CallRequest {
         panic!()
     };
     CallRequest {
-        server: ServerName::parse("fake").unwrap(),
-        tool: ToolName::parse("echo_encoded").unwrap(),
+        target: Target::Tool {
+            server: ServerName::parse("fake").unwrap(),
+            tool: ToolName::parse("echo_encoded").unwrap(),
+        },
         args,
         label: None,
     }
@@ -167,10 +169,10 @@ async fn secret_never_logged() {
     fx.vault()
         .set_secret(&SecretName::parse("github").unwrap(), SECRET)
         .unwrap();
-    let mut gw = fx.gateway(&policy_allowing("github"));
-    let mut run = gw.start_run(None, &json!({})).unwrap();
+    let gw = fx.gateway(&policy_allowing("github"));
+    let run = gw.start_run(None, &json!({})).unwrap();
 
-    let delivered = gw.invoke(&mut run, request_with_handle()).await.unwrap();
+    let delivered = gw.invoke(&run, request_with_handle()).await.unwrap();
     gw.finish(&run, Ok(&json!({"echo": SECRET}))).unwrap();
 
     let Delivered::Ok { result, .. } = &delivered else {
@@ -215,10 +217,10 @@ async fn secret_not_allowed_denied_before_intent() {
     fx.vault()
         .set_secret(&SecretName::parse("github").unwrap(), SECRET)
         .unwrap();
-    let mut gw = fx.gateway(&policy_allowing("other"));
-    let mut run = gw.start_run(None, &json!({})).unwrap();
+    let gw = fx.gateway(&policy_allowing("other"));
+    let run = gw.start_run(None, &json!({})).unwrap();
 
-    let delivered = gw.invoke(&mut run, request_with_handle()).await.unwrap();
+    let delivered = gw.invoke(&run, request_with_handle()).await.unwrap();
 
     let Delivered::Denied { rule, .. } = delivered else {
         panic!("call was not denied: {delivered:?}");
@@ -226,7 +228,7 @@ async fn secret_not_allowed_denied_before_intent() {
     assert_eq!(
         (
             rule,
-            intended_count(gw.store(), &run.run),
+            intended_count(&gw.store(), &run.run),
             fx.sql_count("SELECT COUNT(*) FROM effects"),
             fx.call_log()
         ),
@@ -242,10 +244,10 @@ async fn secret_not_allowed_denied_before_intent() {
 #[tokio::test]
 async fn unset_secret_is_not_sent() {
     let fx = Fixture::new();
-    let mut gw = fx.gateway(&policy_allowing("github"));
-    let mut run = gw.start_run(None, &json!({})).unwrap();
+    let gw = fx.gateway(&policy_allowing("github"));
+    let run = gw.start_run(None, &json!({})).unwrap();
 
-    let delivered = gw.invoke(&mut run, request_with_handle()).await.unwrap();
+    let delivered = gw.invoke(&run, request_with_handle()).await.unwrap();
 
     let not_sent = gw
         .store()
@@ -284,12 +286,12 @@ async fn secret_echoed_without_binding_is_scrubbed() {
     fx.vault()
         .set_secret(&SecretName::parse("github").unwrap(), SECRET)
         .unwrap();
-    let mut gw = fx.gateway(&policy_allowing("github"));
-    let mut run = gw.start_run(None, &json!({})).unwrap();
+    let gw = fx.gateway(&policy_allowing("github"));
+    let run = gw.start_run(None, &json!({})).unwrap();
     let mut request = request_with_handle();
     request.args.insert("token".to_owned(), Value::from(SECRET));
 
-    let delivered = gw.invoke(&mut run, request).await.unwrap();
+    let delivered = gw.invoke(&run, request).await.unwrap();
 
     let Delivered::Ok { result, .. } = &delivered else {
         panic!("call did not complete: {delivered:?}");
@@ -312,7 +314,7 @@ async fn unresolvable_secret_refuses_the_call_not_the_gateway() {
         fx.dir.path().join("keys.lock"),
         sources,
     );
-    let mut gw = Gateway::new(
+    let gw = Gateway::new(
         Store::open(
             &fx.db,
             &MasterKey::from_bytes([8; 32]),
@@ -326,12 +328,9 @@ async fn unresolvable_secret_refuses_the_call_not_the_gateway() {
         Box::new(Refuse),
     )
     .unwrap();
-    let mut run = gw.start_run(None, &json!({})).unwrap();
+    let run = gw.start_run(None, &json!({})).unwrap();
 
-    let err = gw
-        .invoke(&mut run, request_with_handle())
-        .await
-        .unwrap_err();
+    let err = gw.invoke(&run, request_with_handle()).await.unwrap_err();
 
     assert!(
         err.to_string().starts_with(

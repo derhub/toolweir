@@ -63,3 +63,14 @@ members = ["crates/*"]
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Compiling the guest module in a debug build takes about 20 s per process otherwise.
+[profile.dev.package]
+cranelift-codegen = { opt-level = 2 }
+cranelift-entity = { opt-level = 2 }
+cranelift-frontend = { opt-level = 2 }
+regalloc2 = { opt-level = 2 }
+wasmparser = { opt-level = 2 }
+wasmtime = { opt-level = 2 }
+wasmtime-environ = { opt-level = 2 }
+wasmtime-internal-cranelift = { opt-level = 2 }

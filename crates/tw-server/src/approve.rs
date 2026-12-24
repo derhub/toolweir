@@ -1,4 +1,4 @@
-//! Terminal approval for `tw call`. Adapted from the legacy `src/promotion/approval.rs`
+//! Terminal approval for `tw call` and `tw approve`. Adapted from the legacy `src/promotion/approval.rs`
 //! (`tool_call_message`, `prompt_tty`), TTY only: without a terminal on stdin the call
 //! is declined, so nothing is approved by piping an answer in.
 
@@ -22,8 +22,18 @@ impl Approver for TerminalApprover {
             eprintln!("{message}\nApproved by --approve.");
             return true;
         }
-        prompt_tty(&message)
+        prompt_tty(&message, "--approve")
     }
+}
+
+/// Shows the call a script waits for and asks for it, unless `yes` already answers.
+pub(crate) fn confirm(request: &ApprovalRequest<'_>, yes: bool) -> bool {
+    let message = tool_call_message(request);
+    if yes {
+        eprintln!("{message}\nApproved by --yes.");
+        return true;
+    }
+    prompt_tty(&message, "--yes")
 }
 
 /// Text every approval prompt shows. The tool name and arguments come from the user and
@@ -47,11 +57,12 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
     )
 }
 
-fn prompt_tty(message: &str) -> bool {
+/// `flag` is the option that approves without a terminal.
+fn prompt_tty(message: &str, flag: &str) -> bool {
     eprintln!("\n--- tw approval request ---\n{message}");
     if !io::stdin().is_terminal() {
         eprintln!(
-            "Declined: stdin is not a terminal. Pass --approve, or allow the tool in policy.toml with the schema above."
+            "Declined: stdin is not a terminal. Pass {flag}, or allow the tool in policy.toml with the schema above."
         );
         return false;
     }

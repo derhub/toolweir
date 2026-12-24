@@ -14,6 +14,8 @@ pub enum IdentifierError {
     InvalidToken { kind: &'static str, value: String },
     #[error("{kind} {value:?} must be 1 to 128 bytes without control characters")]
     InvalidText { kind: &'static str, value: String },
+    #[error("{kind} {value:?} must be 1 to 2048 bytes without control characters")]
+    InvalidUri { kind: &'static str, value: String },
 }
 
 fn validate_identifier(kind: &'static str, raw: &str) -> Result<String, IdentifierError> {
@@ -49,6 +51,17 @@ fn validate_text(kind: &'static str, raw: &str) -> Result<String, IdentifierErro
         return Ok(raw.to_owned());
     }
     Err(IdentifierError::InvalidText {
+        kind,
+        value: raw.to_owned(),
+    })
+}
+
+fn validate_uri(kind: &'static str, raw: &str) -> Result<String, IdentifierError> {
+    let valid = (1..=2048).contains(&raw.len()) && !raw.chars().any(char::is_control);
+    if valid {
+        return Ok(raw.to_owned());
+    }
+    Err(IdentifierError::InvalidUri {
         kind,
         value: raw.to_owned(),
     })
@@ -125,6 +138,18 @@ validated_string!(
     validate_text
 );
 validated_string!(
+    /// Prompt name as the upstream lists it.
+    PromptName,
+    "prompt name",
+    validate_text
+);
+validated_string!(
+    /// Resource URI, passed to the upstream as written.
+    ResourceUri,
+    "resource uri",
+    validate_uri
+);
+validated_string!(
     /// Caller-chosen step label (`tw.call(t, a, { step })`).
     StepLabel,
     "step label",
@@ -147,13 +172,36 @@ validated_string!(
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
-    Tool { server: ServerName, tool: ToolName },
+    Tool {
+        server: ServerName,
+        tool: ToolName,
+    },
+    Resource {
+        server: ServerName,
+        uri: ResourceUri,
+    },
+    Prompt {
+        server: ServerName,
+        prompt: PromptName,
+    },
+}
+
+impl Target {
+    pub fn server(&self) -> &ServerName {
+        match self {
+            Self::Tool { server, .. }
+            | Self::Resource { server, .. }
+            | Self::Prompt { server, .. } => server,
+        }
+    }
 }
 
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Tool { server, tool } => write!(f, "{server}.{tool}"),
+            Self::Resource { server, uri } => write!(f, "{server} resource {uri}"),
+            Self::Prompt { server, prompt } => write!(f, "{server} prompt {prompt}"),
         }
     }
 }

@@ -98,7 +98,7 @@ impl Store {
 pub struct RunSummary {
     pub run: RunId,
     pub lineage: LineageId,
-    /// `running`, `completed`, or `failed`.
+    /// `running`, `suspended`, `completed`, `failed`, or `diverged`.
     pub state: String,
     pub started_at: WallMs,
 }
@@ -194,10 +194,13 @@ fn project(
         }
         (_, None) => Err(StoreError::UnknownRun(run.clone())),
         (Body::Effect(effect), Some(lineage)) => project_effect(tx, run, &lineage, at, effect),
+        (Body::Suspended { .. }, Some(_)) => set_run_state(tx, run, "suspended"),
+        (Body::Resumed, Some(_)) => set_run_state(tx, run, "running"),
         (Body::Finished { end }, Some(_)) => {
             let state = match end {
                 RunEnd::Completed(_) => "completed",
                 RunEnd::Failed(_) => "failed",
+                RunEnd::Diverged => "diverged",
             };
             tx.execute(
                 "UPDATE runs SET state = ?1, ended_at = ?2 WHERE run = ?3",
@@ -206,6 +209,18 @@ fn project(
             Ok(Reservation::Reserved)
         }
     }
+}
+
+fn set_run_state(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    state: &str,
+) -> Result<Reservation, StoreError> {
+    tx.execute(
+        "UPDATE runs SET state = ?1 WHERE run = ?2",
+        params![state, run.as_str()],
+    )?;
+    Ok(Reservation::Reserved)
 }
 
 fn project_effect(
@@ -258,22 +273,53 @@ fn project_effect(
             )?;
             return Ok(Reservation::Reserved);
         }
+        EffectEvent::ApprovalRequested {
+            call, step, class, ..
+        } => {
+            let asked = tx.execute(
+                "INSERT INTO calls (run, call, target, step, class, state, at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'awaiting_approval', ?6)
+                 ON CONFLICT (run, call) DO UPDATE SET
+                     class = excluded.class, state = excluded.state, at = excluded.at
+                 WHERE calls.state IN ('approved','not_done','not_sent')",
+                params![
+                    run.as_str(),
+                    call.as_str(),
+                    serde_json::to_string(step.target())?,
+                    serde_json::to_string(step)?,
+                    class_column(*class),
+                    at.get()
+                ],
+            )?;
+            return moved(tx, asked, run, call, "awaiting_approval");
+        }
+        EffectEvent::ApprovalDecided { call, approved, .. } => {
+            let to = if *approved { "approved" } else { "denied" };
+            let decided = tx.execute(
+                "UPDATE calls SET state = ?1, at = ?2
+                 WHERE run = ?3 AND call = ?4 AND state = 'awaiting_approval'",
+                params![to, at.get(), run.as_str(), call.as_str()],
+            )?;
+            if decided == 1 {
+                return Ok(Reservation::Reserved);
+            }
+            return Err(StoreError::InvalidTransition {
+                run: run.clone(),
+                call: call.clone(),
+                from: "awaiting_approval",
+                to,
+            });
+        }
         EffectEvent::Denied { call, .. } => {
-            // A refusal is recorded instead of `Intended`, never after one.
-            let inserted = tx.execute(
+            // A refusal is recorded instead of `Intended`, never after one, unless that
+            // attempt sent nothing or the user resolved it as not done.
+            let denied = tx.execute(
                 "INSERT INTO calls (run, call, state, at) VALUES (?1, ?2, 'denied', ?3)
-                 ON CONFLICT (run, call) DO NOTHING",
+                 ON CONFLICT (run, call) DO UPDATE SET state = 'denied', at = excluded.at
+                 WHERE calls.state IN ('approved','not_done','not_sent')",
                 params![run.as_str(), call.as_str(), at.get()],
             )?;
-            if inserted == 0 {
-                return Err(StoreError::InvalidTransition {
-                    run: run.clone(),
-                    call: call.clone(),
-                    from: "new",
-                    to: "denied",
-                });
-            }
-            return Ok(Reservation::Reserved);
+            return moved(tx, denied, run, call, "denied");
         }
         EffectEvent::Completed { outcome, .. } => match outcome {
             Outcome::Ok(_) => EffectState::Done,
@@ -320,9 +366,36 @@ fn project_effect(
     Ok(Reservation::Reserved)
 }
 
+/// Refuses with the state the call is in when its upsert changed no row.
+fn moved(
+    tx: &Transaction<'_>,
+    changed: usize,
+    run: &RunId,
+    call: &CallId,
+    to: &'static str,
+) -> Result<Reservation, StoreError> {
+    if changed == 1 {
+        return Ok(Reservation::Reserved);
+    }
+    let state = tx.query_row(
+        "SELECT state FROM calls WHERE run = ?1 AND call = ?2",
+        params![run.as_str(), call.as_str()],
+        |row| row.get(0),
+    )?;
+    Err(StoreError::CannotMove {
+        run: run.clone(),
+        call: call.clone(),
+        state,
+        to,
+    })
+}
+
 /// A call id is intended again only to retry it: after `NotSent`, or for a Read after
-/// `Unknown`, with the same class, and for a Write with the same effect key. Any other
-/// reuse would detach the call from its ledger row.
+/// `Unknown`, with the same class, and for a Write with the same effect key. It is also
+/// intended after an approval, and after `NotDone`, where a Write needs a new effect
+/// key because the old one stays with the attempt the user resolved. Any other reuse
+/// would detach the call from its ledger row. While a Write waits to be retried, another
+/// call with its step may take over that row; the ledger then decides who may send.
 fn check_reintent(
     tx: &Transaction<'_>,
     run: &RunId,
@@ -341,30 +414,30 @@ fn check_reintent(
         return Ok(());
     };
     let same_class = existing_class.as_deref() == Some(class_column(class));
-    let retryable = match class {
-        Class::Write => state == EffectState::NotSent.as_str(),
-        Class::Read => {
-            state == EffectState::NotSent.as_str() || state == EffectState::Unknown.as_str()
-        }
+    let same_effect = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM effects WHERE run = ?1 AND call = ?2 AND effect_key = ?3)",
+        params![run.as_str(), call.as_str(), effect.as_bytes()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let row_taken_over = !tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM effects WHERE run = ?1 AND call = ?2 AND state = 'not_sent')",
+        params![run.as_str(), call.as_str()],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let allowed = match (state.as_str(), class) {
+        ("approved", _) => same_class,
+        ("not_done", _) => !same_effect,
+        ("not_sent", Class::Write) => same_class && (same_effect || row_taken_over),
+        ("not_sent" | "unknown", Class::Read) => same_class,
+        _ => false,
     };
-    let same_effect = class == Class::Read || {
-        let held: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT effect_key FROM effects WHERE run = ?1 AND call = ?2",
-                params![run.as_str(), call.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        held.as_deref() == Some(effect.as_bytes().as_slice())
-    };
-    if same_class && retryable && same_effect {
+    if allowed {
         return Ok(());
     }
-    Err(StoreError::InvalidTransition {
+    Err(StoreError::Reintent {
         run: run.clone(),
         call: call.clone(),
-        from: EffectState::NotSent.as_str(),
-        to: "intended",
+        state,
     })
 }
 

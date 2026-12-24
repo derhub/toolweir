@@ -53,6 +53,8 @@ pub fn effect_key(lineage: &LineageId, attempt: u32) -> EffectKey {
 
 pub fn run_started(lineage: &LineageId) -> Body {
     Body::RunStarted {
+        runtime: None,
+        source: None,
         script: ScriptHash::of(b"tw.call(t, a)"),
         input: BlobRef::new(0),
         mode: Mode::Live,
@@ -89,6 +91,7 @@ pub fn intended_write(call: &str, effect: EffectKey) -> Body {
 
 pub fn denied(call: &str) -> Body {
     Body::Effect(EffectEvent::Denied {
+        issued: None,
         call: call_id(call),
         rule: RuleId::parse("policy:deny").unwrap(),
     })
@@ -111,6 +114,8 @@ pub fn recorded(appended: Appended) -> tw_model::Event {
 
 pub fn completed_ok(call: &str) -> Body {
     Body::Effect(EffectEvent::Completed {
+        reason: None,
+        will_retry: false,
         call: call_id(call),
         outcome: tw_model::Outcome::Ok(BlobRef::new(0)),
     })
@@ -118,6 +123,8 @@ pub fn completed_ok(call: &str) -> Body {
 
 pub fn completed_not_sent(call: &str) -> Body {
     Body::Effect(EffectEvent::Completed {
+        reason: None,
+        will_retry: false,
         call: call_id(call),
         outcome: tw_model::Outcome::NotSent,
     })

@@ -7,12 +7,10 @@
 
 use thiserror::Error;
 use tokio::process::Command;
-use tw_model::UnknownCause;
+use tw_model::{HTTP_TOKEN_ENVS, UnknownCause};
 
 use crate::config::ServerConfig;
 
-/// Kept from upstream children so a server cannot read the toolweir daemon's token.
-const HTTP_TOKEN_ENV: &str = "TOOLWEIR_HTTP_TOKEN";
 const REDACTED: &str = "[REDACTED]";
 /// Shorter values would redact ordinary words.
 const MIN_SECRET_LEN: usize = 4;
@@ -31,11 +29,14 @@ pub enum SendError {
 #[error("listing tools failed: {0}")]
 pub struct ListError(pub String);
 
-/// The child's command: configured args and env, without the daemon token unless the
-/// server's own `env` sets it.
+/// The child's command: configured args and env, without the bearer tokens of the HTTP
+/// servers unless the server's own `env` sets them.
 pub(crate) fn child_command(config: &ServerConfig) -> Command {
     let mut cmd = Command::new(&config.command);
-    cmd.args(&config.args).env_remove(HTTP_TOKEN_ENV);
+    cmd.args(&config.args);
+    for name in HTTP_TOKEN_ENVS {
+        cmd.env_remove(name);
+    }
     for (key, value) in &config.env {
         cmd.env(key, value);
     }
@@ -87,8 +88,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn child_env_drops_daemon_token() {
-        // SAFETY: no other thread of this test binary reads or writes this variable.
-        unsafe { std::env::set_var(HTTP_TOKEN_ENV, "do-not-leak") };
+        for name in ["TW_HTTP_TOKEN", "TOOLWEIR_HTTP_TOKEN"] {
+            // SAFETY: no other thread of this test binary reads or writes these variables.
+            unsafe { std::env::set_var(name, "do-not-leak") };
+        }
         let mut cmd = config(&[("KEEP", "kept")]);
         cmd.command = "/usr/bin/env".to_owned();
 
@@ -97,7 +100,7 @@ mod tests {
 
         assert_eq!(
             (
-                env.lines().any(|l| l.starts_with("TOOLWEIR_HTTP_TOKEN=")),
+                env.contains("do-not-leak"),
                 env.lines().any(|l| l == "KEEP=kept")
             ),
             (false, true)

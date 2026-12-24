@@ -1,4 +1,5 @@
-"""Stdio MCP server for tw tests. Appends one CALL_LOG line per tools/call it reads.
+"""Stdio MCP server for tw tests. Appends one CALL_LOG line per tools/call,
+resources/read, and prompts/get it reads.
 
 Tools: write_once and read_thing answer at once; slow answers after SLOW_SECONDS
 (default 3); die_after_read exits without answering; echo_encoded answers with its
@@ -43,7 +44,7 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": "fake", "version": "0.1.0"}}})
     elif method.startswith("notifications/"):
         continue
@@ -74,5 +75,16 @@ for raw in sys.stdin:
                 for v in strings)
         send({"jsonrpc": "2.0", "id": mid, "result": {
             "content": [{"type": "text", "text": text}]}})
+    elif method == "resources/read":
+        uri = msg["params"]["uri"]
+        append("CALL_LOG", "read " + uri)
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "contents": [{"uri": uri, "text": "contents of " + uri}]}})
+    elif method == "prompts/get":
+        name = msg["params"]["name"]
+        args = msg["params"].get("arguments") or {}
+        append("CALL_LOG", "prompt " + name + " " + json.dumps(args, sort_keys=True))
+        send({"jsonrpc": "2.0", "id": mid, "result": {"messages": [
+            {"role": "user", "content": {"type": "text", "text": name}}]}})
     else:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "not found"}})

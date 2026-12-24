@@ -1,8 +1,10 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
+use serde_json::{Value, json};
 use tw_model::{Body, EffectEvent, Outcome, RunId};
 use tw_secrets::{FileKeyStore, SecretsFile, Vault};
 use tw_store::Store;
@@ -97,7 +99,6 @@ impl Home {
 
     /// Runs `tw` with `input` on stdin.
     pub fn tw_with_stdin(&self, args: &[&str], input: &str) -> Output {
-        use std::io::Write;
         let mut child = self
             .command_for(args)
             .stdin(Stdio::piped())
@@ -134,6 +135,51 @@ impl Home {
             .env("TW_FAILPOINT", failpoint)
             .output()
             .unwrap()
+    }
+
+    /// Allows or denies `fake.<tool>` in `policy.toml`, replacing what was there.
+    pub fn decide(&self, rules: &[(&str, &str)]) {
+        let schema_of = |tool| {
+            tw_model::SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}))
+        };
+        let policy: String = rules
+            .iter()
+            .map(|(tool, decision)| {
+                format!(
+                    "[server.fake.tool.{tool}]\nclass = \"write\"\ndecision = \"{decision}\"\nschema = \"{}\"\n",
+                    schema_of(tool)
+                )
+            })
+            .collect();
+        std::fs::write(self.dir.path().join("policy.toml"), policy).unwrap();
+    }
+
+    /// `tw mcp <args>` with piped stdio.
+    pub fn mcp(&self, args: &[&str], env: &[(&str, &str)]) -> Mcp {
+        self.mcp_writing_to(Stdio::piped(), args, env)
+    }
+
+    /// [`Self::mcp`] whose stderr has no reader, so every write to it fails.
+    pub fn mcp_unread(&self, args: &[&str]) -> Mcp {
+        let (_, unread) = std::io::pipe().unwrap();
+        self.mcp_writing_to(unread.into(), args, &[])
+    }
+
+    fn mcp_writing_to(&self, stderr: Stdio, args: &[&str], env: &[(&str, &str)]) -> Mcp {
+        let mut command = self.command_for(&[&["mcp"], args].concat());
+        let mut child = command
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        Mcp {
+            stdin: child.stdin.take(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            last_id: 0,
+        }
     }
 
     pub fn call_log(&self) -> Vec<String> {
@@ -185,6 +231,84 @@ impl Home {
                 )
             }),
         )
+    }
+}
+
+/// A `tw mcp` process, killed on drop.
+pub struct Mcp {
+    pub child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    last_id: u32,
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Mcp {
+    pub fn initialize(mut self) -> Self {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            }),
+        )
+        .unwrap();
+        self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        self
+    }
+
+    fn send(&mut self, message: &Value) {
+        writeln!(self.stdin.as_mut().unwrap(), "{message}").unwrap();
+    }
+
+    /// The response to one request, `None` when the process ended without one.
+    pub fn request(&mut self, method: &str, params: Value) -> Option<Value> {
+        self.last_id += 1;
+        let id = self.last_id;
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        loop {
+            let mut line = String::new();
+            if self.stdout.read_line(&mut line).unwrap() == 0 {
+                return None;
+            }
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == id {
+                return Some(message);
+            }
+        }
+    }
+
+    /// The text of a tool's answer, `None` when the process died first.
+    pub fn call(&mut self, tool: &str, args: Value) -> Option<String> {
+        let response = self.request("tools/call", json!({ "name": tool, "arguments": args }))?;
+        let text = &response["result"]["content"][0]["text"];
+        Some(
+            text.as_str()
+                .unwrap_or_else(|| panic!("{response}"))
+                .to_owned(),
+        )
+    }
+
+    pub fn execute(&mut self, code: &str) -> Value {
+        let text = self.call("execute", json!({ "code": code })).unwrap();
+        serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"))
+    }
+
+    /// Closes stdin and waits; returns what is left on stderr.
+    pub fn finish(mut self) -> String {
+        self.stdin = None;
+        let mut text = String::new();
+        let mut stderr = self.child.stderr.take().unwrap();
+        stderr.read_to_string(&mut text).unwrap();
+        self.child.wait().unwrap();
+        text
     }
 }
 

@@ -1,30 +1,30 @@
-//! `tw call`, `tw runs list|show`, `tw resolve`, `tw secret set`. Every command but
-//! `secret set` first recovers calls a crashed process left `Intended`. Shown text has
+//! The `tw` commands. Every command but `secret set` first recovers calls a crashed process left `Intended`. Shown text has
 //! control and hidden characters escaped (behaviour of the legacy
 //! `src/store/workflows.rs` `escape_control`).
 
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
-use tw_gateway::{CallRequest, Delivered, Gateway, Recovered, ServersFile};
-use tw_model::{
-    Body, CallId, Class, EffectEvent, Event, LineageId, Outcome, Resolution, RunEnd, RunId,
-    SecretName, ServerName, StepLabel, Target, ToolName, UnknownCause,
-};
+use tw_gateway::{CallRequest, Delivered, Gateway, GatewayError, Recovered, ServersFile};
+use tw_model::{CallId, LineageId, RunId, SecretName, ServerName, StepLabel, Target, ToolName};
 use tw_policy::Policy;
+use tw_sandbox::SandboxError;
 use tw_secrets::{Scrubber, SecretsFile, Vault};
 use tw_store::Store;
 use zeroize::Zeroizing;
 
-use crate::approve::TerminalApprover;
+use crate::approve::{self, TerminalApprover};
+use crate::runs::cause_name;
+use crate::{mcp, runs, script};
 
-/// `tw call` exits with this when the outcome is unknown and needs `tw resolve`.
-const EXIT_UNKNOWN: u8 = 3;
+/// Exit code when the outcome of a call is unknown and needs `tw resolve`.
+pub(crate) const EXIT_UNKNOWN: u8 = 3;
 /// Lineage of every `tw call --step`: one label names one effect across CLI runs, so
 /// repeating a labeled call is blocked as a duplicate. Unlabeled calls get a fresh
 /// lineage per run.
@@ -58,8 +58,7 @@ enum Command {
 /// Commands that open the store and recover first.
 #[derive(Subcommand)]
 enum GatewayCommand {
-    /// Call one upstream tool through the gateway. Breaker and rate limits count only
-    /// within one tw process, so they do not span separate `tw call` runs.
+    /// Call one upstream tool through the gateway.
     Call {
         /// `<server>.<tool>`
         target: String,
@@ -77,11 +76,35 @@ enum GatewayCommand {
         #[command(subcommand)]
         command: RunsCommand,
     },
-    /// Settle a call whose outcome is unknown.
+    /// Settle a call whose outcome is unknown, then resume its script.
     Resolve {
         run: String,
         call: String,
         outcome: ResolveOutcome,
+    },
+    /// Show the call a suspended script waits for, approve it, and resume the script.
+    /// Answering no leaves it waiting; `deny` refuses it.
+    Approve {
+        run: String,
+        call: String,
+        /// Approve the shown call without a prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Refuse the call a suspended script waits for and resume the script, which gets a
+    /// `ToolDenied` error.
+    Deny { run: String, call: String },
+    /// Continue a script run whose process died.
+    Resume { run: String },
+    /// Serve `search` and `execute` to an agent over MCP, on stdio by default.
+    Mcp {
+        /// Serve Streamable HTTP at `http://<addr>/mcp` instead. Clients authenticate
+        /// with the bearer token in TW_HTTP_TOKEN when it is set.
+        #[arg(long, value_name = "ADDR")]
+        http: Option<SocketAddr>,
+        /// Allow --http on an address other hosts can reach; needs TW_HTTP_TOKEN.
+        #[arg(long, requires = "http")]
+        allow_non_loopback: bool,
     },
 }
 
@@ -104,8 +127,9 @@ enum ResolveOutcome {
     NotDone,
 }
 
-struct Paths {
-    config: PathBuf,
+#[derive(Debug, Clone)]
+pub(crate) struct Paths {
+    pub(crate) config: PathBuf,
     data: PathBuf,
 }
 
@@ -135,24 +159,58 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Gateway(command) => command,
     };
     let preapproved = matches!(command, GatewayCommand::Call { approve: true, .. });
-    let mut gateway = open_gateway(&paths, preapproved)?;
+    let gateway = open_gateway(&paths, preapproved)?;
     for recovered in gateway.recover().await? {
-        eprintln!("recovered {}", recovered_line(&recovered));
+        note(&format!("recovered {}", recovered_line(&recovered)));
     }
     match command {
         GatewayCommand::Call {
             target, args, step, ..
-        } => call(&mut gateway, &target, &args, step.as_deref()).await,
+        } => call(&gateway, &target, &args, step.as_deref()).await,
         GatewayCommand::Runs {
             command: RunsCommand::List,
-        } => runs_list(gateway.store()),
+        } => runs::list(&gateway.store()),
         GatewayCommand::Runs {
             command: RunsCommand::Show { run },
-        } => runs_show(gateway.store(), &RunId::parse(&run)?),
+        } => runs::show(&gateway.store(), &RunId::parse(&run)?),
         GatewayCommand::Resolve { run, call, outcome } => {
             let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
             gateway.resolve(&run, &call, matches!(outcome, ResolveOutcome::Done))?;
             println!("resolved run={run} call={call}");
+            match script::resume(&gateway, &run).await {
+                // A `tw call` run has no script to continue.
+                Err(SandboxError::Gateway(GatewayError::NotReplayable { .. })) => {
+                    Ok(ExitCode::SUCCESS)
+                }
+                report => Ok(script::print(&report?)),
+            }
+        }
+        GatewayCommand::Approve { run, call, yes } => {
+            let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
+            let pending = gateway.pending_approval(&run, &call)?;
+            if !approve::confirm(&pending.request(), yes) {
+                println!("still_waiting run={run} call={call}");
+                return Ok(ExitCode::FAILURE);
+            }
+            gateway.decide(&pending, true)?;
+            Ok(script::print(&script::resume(&gateway, &run).await?))
+        }
+        GatewayCommand::Deny { run, call } => {
+            let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
+            gateway.decide(&gateway.pending_approval(&run, &call)?, false)?;
+            Ok(script::print(&script::resume(&gateway, &run).await?))
+        }
+        GatewayCommand::Resume { run } => {
+            let report = script::resume(&gateway, &RunId::parse(&run)?).await?;
+            Ok(script::print(&report))
+        }
+        GatewayCommand::Mcp {
+            http,
+            allow_non_loopback,
+        } => {
+            // Each script opens its own gateway; this one has only recovered old runs.
+            drop(gateway);
+            mcp::serve(paths, http, allow_non_loopback).await?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -169,7 +227,7 @@ fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
 
 /// Keys come from the vault; the digest key of the first release's `digest.key` file is
 /// imported once and the file removed.
-fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<Gateway> {
+pub(crate) fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<Gateway> {
     let servers = ServersFile::parse(&read_optional(&paths.config.join("servers.toml"))?)?;
     let policy = Policy::parse(&read_optional(&paths.config.join("policy.toml"))?)?;
     let vault = open_vault(paths)?;
@@ -194,7 +252,7 @@ fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<Gateway> {
     )?)
 }
 
-fn read_optional(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn read_optional(path: &Path) -> anyhow::Result<String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(String::new()),
@@ -203,7 +261,7 @@ fn read_optional(path: &Path) -> anyhow::Result<String> {
 }
 
 async fn call(
-    gateway: &mut Gateway,
+    gateway: &Gateway,
     target: &str,
     args: &str,
     step: Option<&str>,
@@ -220,21 +278,20 @@ async fn call(
         Ok(_) => bail!("arguments must be a JSON object"),
         Err(err) => bail!("arguments are not valid JSON: {err}"),
     };
-    refuse_plaintext_secrets(gateway, &args)?;
+    refuse_plaintext_secrets(gateway, "arguments", &Value::Object(args.clone()))?;
     let label = step.map(StepLabel::parse).transpose()?;
     let lineage = label
         .as_ref()
         .map(|_| LineageId::parse(CLI_LINEAGE))
         .transpose()?;
     let input = json!({ "t": format!("{server}.{tool}"), "a": args, "step": step });
-    let mut run = gateway.start_run(lineage, &input)?;
+    let run = gateway.start_run(lineage, &input)?;
     let request = CallRequest {
-        server,
-        tool,
+        target: Target::Tool { server, tool },
         args,
         label,
     };
-    let delivered = match gateway.invoke(&mut run, request).await {
+    let delivered = match gateway.invoke(&run, request).await {
         Ok(delivered) => delivered,
         Err(err) => {
             // A failure after `Intended` leaves the call open; finishing may fail too,
@@ -296,6 +353,11 @@ async fn call(
                 ExitCode::FAILURE,
             )
         }
+        // Only a script run suspends; `tw call` asks the terminal.
+        Delivered::AwaitingApproval { call } => {
+            let line = format!("awaiting_approval run={run_id} call={call}");
+            (line, None, ExitCode::FAILURE)
+        }
         Delivered::LabelArgsChanged { holder } => {
             gateway.finish(&run, Err("step label reused with other arguments"))?;
             eprintln!(
@@ -326,23 +388,26 @@ async fn call(
     Ok(exit)
 }
 
-/// Refuses arguments that hold the value of any secret the policy or `secrets.toml`
-/// names, in any scrubbed form: a secret is passed as `{"$secret": name}`, so its value
-/// never reaches the log or a tool the policy did not allow it for.
-fn refuse_plaintext_secrets(gateway: &Gateway, args: &Map<String, Value>) -> anyhow::Result<()> {
+/// Refuses input that holds the value of any secret the policy or `secrets.toml` names,
+/// in any scrubbed form: a secret is passed as `{"$secret": name}`, so its value never
+/// reaches the log or a tool the policy did not allow it for.
+pub(crate) fn refuse_plaintext_secrets(
+    gateway: &Gateway,
+    what: &str,
+    input: &Value,
+) -> anyhow::Result<()> {
     let mut names = gateway.policy().secret_names();
     names.extend(gateway.vault().configured_names());
-    let args = Value::Object(args.clone());
     let known = gateway
         .vault()
         .known_values(&names)
         .map_err(|(name, err)| {
-            anyhow::anyhow!("cannot check the arguments against secret {name}: {err}")
+            anyhow::anyhow!("cannot check the {what} against secret {name}: {err}")
         })?;
     for (name, value) in known {
-        if Scrubber::new([value.expose()]).found_in_json(&args) {
+        if Scrubber::new([value.expose()]).found_in_json(input) {
             bail!(
-                "the arguments hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"
+                "the {what} hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"
             );
         }
     }
@@ -415,118 +480,6 @@ impl Drop for EchoOff {
     }
 }
 
-fn runs_list(store: &Store) -> anyhow::Result<ExitCode> {
-    for run in store.list_runs()? {
-        println!(
-            "{} state={} lineage={} started_at={}",
-            run.run,
-            run.state,
-            run.lineage,
-            run.started_at.get()
-        );
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-/// One run's calls, folded from its events in `seq` order.
-fn runs_show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
-    let events = store.read_run(run)?;
-    if events.is_empty() {
-        bail!("no run {run}");
-    }
-    let mut lineage = String::new();
-    let mut state = "running";
-    let mut calls: Vec<(CallId, CallView)> = Vec::new();
-    for Event { body, .. } in &events {
-        match body {
-            Body::RunStarted { lineage: l, .. } => lineage = l.to_string(),
-            Body::Finished { end } => {
-                state = match end {
-                    RunEnd::Completed(_) => "completed",
-                    RunEnd::Failed(_) => "failed",
-                }
-            }
-            Body::Effect(effect) => fold_call(&mut calls, effect),
-        }
-    }
-    println!("run={run} lineage={lineage} state={state}");
-    for (call, view) in calls {
-        println!(
-            "{}",
-            escape_control(&format!("call={call} {}", view.render()))
-        );
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-#[derive(Default)]
-struct CallView {
-    target: Option<Target>,
-    class: Option<Class>,
-    state: &'static str,
-    detail: String,
-}
-
-impl CallView {
-    fn render(&self) -> String {
-        let target = self
-            .target
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), Target::to_string);
-        let class = match self.class {
-            Some(Class::Read) => "read",
-            Some(Class::Write) => "write",
-            None => "-",
-        };
-        format!(
-            "target={target} class={class} state={}{}",
-            self.state, self.detail
-        )
-    }
-}
-
-fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
-    let id = effect.call();
-    let index = match calls.iter().position(|(call, _)| call == id) {
-        Some(index) => index,
-        None => {
-            calls.push((id.clone(), CallView::default()));
-            calls.len() - 1
-        }
-    };
-    let view = &mut calls[index].1;
-    view.detail.clear();
-    match effect {
-        EffectEvent::Intended { target, class, .. } => {
-            view.target = Some(target.clone());
-            view.class = Some(*class);
-            view.state = "intended";
-        }
-        EffectEvent::Denied { rule, .. } => {
-            view.state = "denied";
-            view.detail = format!(" rule={rule}");
-        }
-        EffectEvent::Completed { outcome, .. } => {
-            view.state = match outcome {
-                Outcome::Ok(_) => "done",
-                Outcome::ToolError(_) => "error",
-                Outcome::NotSent => "not_sent",
-            };
-        }
-        EffectEvent::Unknown { cause, .. } => {
-            view.state = "unknown";
-            view.detail = format!(" cause={}", cause_name(*cause));
-        }
-        EffectEvent::Resolved { to, .. } => {
-            view.state = match to {
-                Resolution::Done(_) => "done",
-                Resolution::NotDone => "not_done",
-            };
-            view.detail = " resolved_by=user".to_owned();
-        }
-    }
-}
-
 fn recovered_line(recovered: &Recovered) -> String {
     let outcome = match &recovered.outcome {
         Delivered::Unknown { cause, .. } => format!("unknown cause={}", cause_name(*cause)),
@@ -534,6 +487,7 @@ fn recovered_line(recovered: &Recovered) -> String {
         Delivered::ToolError { .. } => "tool_error".to_owned(),
         Delivered::NotSent { .. } => "not_sent".to_owned(),
         Delivered::Denied { rule, .. } => format!("denied rule={rule}"),
+        Delivered::AwaitingApproval { .. } => "awaiting_approval".to_owned(),
         Delivered::DuplicateBlocked { .. } => "duplicate_blocked".to_owned(),
         Delivered::LabelArgsChanged { .. } => "label_args_changed".to_owned(),
     };
@@ -543,12 +497,10 @@ fn recovered_line(recovered: &Recovered) -> String {
     ))
 }
 
-const fn cause_name(cause: UnknownCause) -> &'static str {
-    match cause {
-        UnknownCause::Crash => "crash",
-        UnknownCause::Timeout => "timeout",
-        UnknownCause::TransportLost => "transport_lost",
-    }
+/// Prints a line for whoever reads stderr. That reader may be gone, for a server when its
+/// client closed its end, and `eprintln!` would then panic in the middle of a run.
+pub(crate) fn note(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Renders control, format and default-ignorable characters as Rust escapes, so shown
