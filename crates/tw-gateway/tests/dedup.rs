@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 use tw_gateway::{ApprovalRequest, Approver, CallRequest, Delivered, Gateway, ServersFile};
 use tw_model::{
-    Body, CallId, DigestKey, EarlierSend, EffectEvent, LineageId, MasterKey, RuleId, RunId,
+    Body, CallId, DigestKey, EarlierSend, EffectEvent, LineageId, MasterKey, Mode, RuleId, RunId,
     SchemaHash, ServerName, StepLabel, Target, ToolName, Waiting,
 };
 use tw_policy::Policy;
@@ -125,7 +125,7 @@ async fn sent_by_script(gw: &Gateway) -> EarlierSend {
 }
 
 async fn script_sends(gw: &Gateway, request: CallRequest) -> EarlierSend {
-    let run = gw.start_script("s", b"guest").unwrap();
+    let run = gw.start_script("s", b"guest", Mode::Live).unwrap();
     let sent = gw.invoke(&run, request).await.unwrap();
     assert!(matches!(sent, Delivered::Ok { .. }), "{sent:?}");
     let at = gw.store().read_run(&run.run).unwrap().last().unwrap().at;
@@ -311,7 +311,7 @@ async fn cross_run_content_duplicate() {
     let gw = fx.gateway(&fx.fake_server(), &write_allowed(), Counting::default());
     let earlier = sent_by_script(&gw).await;
 
-    let run = gw.start_script("s", b"guest").unwrap();
+    let run = gw.start_script("s", b"guest", Mode::Live).unwrap();
     let asked = gw.invoke(&run, request("write_once", None)).await.unwrap();
     let sends_when_asked = fx.call_log().len();
     gw.suspend(&run, Waiting::Approval(c1())).unwrap();
@@ -509,7 +509,7 @@ async fn script_write_overtaken_by_another_run_suspends_instead_of_sending() {
     };
     let servers = fx.fake_server();
     let gw = fx.gateway_with(&servers, &write_with_secret(), Counting::default(), keys);
-    let run = gw.start_script("s", b"guest").unwrap();
+    let run = gw.start_script("s", b"guest", Mode::Live).unwrap();
 
     let asked = gw.invoke(&run, request_with_secret()).await.unwrap();
     gw.suspend(&run, Waiting::Approval(c1())).unwrap();

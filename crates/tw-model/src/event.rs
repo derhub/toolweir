@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::class::{Class, Outcome, UnknownCause};
+use crate::fork::ForkOrigin;
 use crate::ids::{BlobRef, CallId, LineageId, RuleId, RunId, Seq, Target, WallMs};
 use crate::keys::{
     ArgsDigest, ContentKey, EffectKey, ModuleHash, PolicyHash, SchemaHash, ScriptHash, Seed,
@@ -42,6 +43,9 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<BlobRef>,
         lineage: LineageId,
+        /// Present exactly in a forked run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ForkOrigin>,
     },
     Effect(EffectEvent),
     /// The run waits for the user; no call is in flight and no guest exists.
@@ -76,15 +80,19 @@ impl Waiting {
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Live,
+    /// Reads are sent; a write is recorded and never sent.
+    DryRun,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunEnd {
     Completed(BlobRef),
     Failed(BlobRef),
     /// Replay issued other calls than the log holds; nothing was sent for it.
     Diverged,
+    /// This fork took the unfinished run's place; the run is never resumed.
+    Superseded(RunId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +146,22 @@ pub enum EffectEvent {
         /// it, so replay does not deliver it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         will_retry: bool,
+        /// What was not sent, for `DryRun`, which no `Intended` precedes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issued: Option<Issued>,
+    },
+    /// A forked run took the call's outcome from its parent; nothing was sent.
+    Reused {
+        call: CallId,
+        step: StepKey,
+        content: ContentKey,
+        class: Class,
+        args: BlobRef,
+        /// The send the outcome is from; its run is an ancestor when the parent had itself
+        /// reused it.
+        from: EarlierSend,
+        /// `Ok` or `ToolError`, holding this run's copy of the result.
+        outcome: Outcome,
     },
     Unknown {
         call: CallId,
@@ -162,6 +186,7 @@ impl EffectEvent {
             | Self::ApprovalDecided { call, .. }
             | Self::Denied { call, .. }
             | Self::Completed { call, .. }
+            | Self::Reused { call, .. }
             | Self::Unknown { call, .. }
             | Self::Resolved { call, .. } => call,
         }
@@ -195,9 +220,30 @@ pub enum ApprovalReason {
     Policy,
     /// Another run sent the same call recently. Policy may also want the approval.
     Repeats(EarlierSend),
+    /// A forked run issued a write that looks like one its parent sent with other
+    /// arguments. Asked even when policy allows the write.
+    Changed(ChangedWrite),
+    /// The user chose to send this write again when a run was forked, and that choice no
+    /// longer sends it: it was for an earlier fork that did not take the write over, or this
+    /// run has asked about the same content since. Asked even when policy allows the write.
+    CarriedOver {
+        from: EarlierSend,
+        /// As [`ChangedWrite::attempt`].
+        attempt: u32,
+    },
 }
 
-/// A write of another run with the same target and arguments.
+/// The parent's write a changed one is likely an edit of.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChangedWrite {
+    pub from: EarlierSend,
+    /// This run's copy of the arguments that write had.
+    pub args: BlobRef,
+    /// The attempt the call is sent as once approved: the first the ledger held no row for.
+    pub attempt: u32,
+}
+
+/// A write another run sent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EarlierSend {
     pub run: RunId,

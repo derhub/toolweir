@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use tw_model::{Body, EffectEvent, WallMs};
+use tw_model::{Body, EffectEvent, RunEnd, WallMs};
 use tw_store::StoreError;
 
 #[test]
@@ -176,5 +176,49 @@ fn take_over_naming_another_holder_leaves_a_live_lease() {
     assert_eq!(
         err.to_string(),
         "run run1 is leased by first until 31000 ms"
+    );
+}
+
+/// A parent taken over since the fork looked at it may have sent more: nothing is written.
+#[test]
+fn superseding_run_starts_only_while_it_holds_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (parent, child) = (run_id("parent"), run_id("child"));
+    let (mut store, stale) = start_run(&dir.path().join("tw.db"), &parent, "first", &lineage("l"));
+    let held = store
+        .take_over(&parent, "second", "first", WallMs::new(2_000), TTL)
+        .unwrap();
+    let epoch = store
+        .acquire(&child, "second", WallMs::new(2_000), TTL)
+        .unwrap();
+    let started = || run_started(&lineage("l"));
+
+    let refused = store
+        .append_superseding(&child, epoch, started(), (&parent, stale))
+        .unwrap_err();
+    let after_refusal = (
+        store.read_run(&child).unwrap().len(),
+        store.read_run(&parent).unwrap().len(),
+    );
+    store
+        .append_superseding(&child, epoch, started(), (&parent, held))
+        .unwrap();
+
+    let ended = store.read_run(&parent).unwrap().pop().unwrap().body;
+    assert_eq!(
+        (
+            refused.to_string(),
+            after_refusal,
+            store.read_run(&child).unwrap().len(),
+            ended
+        ),
+        (
+            "run parent: epoch 1 is not the current lease epoch".to_owned(),
+            (0, 1),
+            1,
+            Body::Finished {
+                end: RunEnd::Superseded(child)
+            }
+        )
     );
 }

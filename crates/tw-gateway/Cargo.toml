@@ -29,6 +29,8 @@ keyring-core = "1.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3.27"
 tokio = { version = "1.54", features = ["macros", "rt", "time"] }
+# Runs the scripts of the fork and dry-run tests.
+tw-sandbox = { path = "../tw-sandbox" }
 zeroize = "1.9"
 
 [lints]

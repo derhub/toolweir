@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use tw_model::{Body, Waiting};
+use tw_model::{Body, RunEnd, Waiting};
 use tw_store::Store;
 
 /// The legacy toolweir store stamps `user_version` 1 too; only `application_id`
@@ -95,5 +95,41 @@ fn version_2_database_keeps_its_runs_and_accepts_the_new_states() {
     assert_eq!(
         (runs.len(), &runs[0].run, runs[0].state.to_string()),
         (1, &run, "suspended".to_owned())
+    );
+}
+
+#[test]
+fn version_3_database_accepts_a_superseded_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let run = run_id("run1");
+    let (store, epoch) = start_run(&path, &run, "owner", &lineage("l"));
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE r AS SELECT * FROM runs;
+             DROP TABLE runs;
+             CREATE TABLE runs (
+                 run TEXT PRIMARY KEY, lineage TEXT NOT NULL, script TEXT NOT NULL,
+                 policy TEXT NOT NULL,
+                 state TEXT NOT NULL
+                     CHECK (state IN ('running','suspended','completed','failed','diverged')),
+                 started_at INTEGER NOT NULL, ended_at INTEGER
+             );
+             INSERT INTO runs SELECT * FROM r;
+             DROP TABLE r;
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+
+    let mut store = Store::open(&path, &master(), &key()).unwrap();
+    let end = RunEnd::Superseded(run_id("child"));
+    recorded(store.append(&run, epoch, Body::Finished { end }).unwrap());
+
+    let runs = store.list_runs().unwrap();
+    assert_eq!(
+        (runs.len(), &runs[0].run, runs[0].state.to_string()),
+        (1, &run, "superseded".to_owned())
     );
 }

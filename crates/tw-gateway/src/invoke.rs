@@ -5,17 +5,18 @@
 
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tw_model::{
-    ApprovalReason, ArgsDigest, BlobRef, Body, CallId, Class, ContentKey, Decision, EarlierSend,
-    EffectEvent, EffectKey, Issued, LineageId, Outcome, RuleId, RunId, SchemaHash, SendDigest,
-    SentKey, StepKey, Target, ToolName, UpstreamKey, WallMs, secret_handles,
+    ApprovalReason, ArgsDigest, BlobRef, Body, CallId, ChangedWrite, Class, ContentKey, Decision,
+    EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, RuleId, RunId, SchemaHash,
+    SendDigest, SentKey, StepKey, Target, ToolName, UpstreamKey, WallMs, secret_handles,
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
 use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
 use tw_upstream::{CallReply, Connection, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
+use crate::fork::ForkMatch;
 use crate::history::{DECLINED, PastCall, PastState};
 use crate::{
     ApprovalRequest, CallRequest, Delivered, Gateway, GatewayError, RunHandle, Settlement,
@@ -60,12 +61,14 @@ pub(crate) enum Sent {
 /// A call with its identity fixed: position, step, and content.
 #[derive(Debug)]
 pub struct IssuedCall {
-    call: CallId,
-    target: Target,
-    args: Map<String, Value>,
-    step: StepKey,
-    digest: ArgsDigest,
+    pub(crate) call: CallId,
+    pub(crate) target: Target,
+    pub(crate) args: Map<String, Value>,
+    pub(crate) step: StepKey,
+    pub(crate) digest: ArgsDigest,
     past: Option<PastCall>,
+    /// What a call of a forked run has to do with its parent.
+    fork: Option<ForkMatch>,
 }
 
 impl IssuedCall {
@@ -166,9 +169,14 @@ impl Gateway {
         let call = CallId::parse(format!("c-{position}"))?;
         let digest = ArgsDigest::compute(&self.key, &Value::Object(args.clone()));
         let step = run.steps.borrow_mut().assign(&target, digest, label);
+        let content = ContentKey::derive(&self.key, &target, &digest);
+        // Also for a call the log holds: it takes what it matched from the later ones.
+        let fork = run
+            .fork
+            .as_ref()
+            .and_then(|plan| plan.borrow_mut().lookup(&step, &content));
         let past = run.history.borrow().call(position).cloned();
         if let Some(past) = &past {
-            let content = ContentKey::derive(&self.key, &target, &digest);
             if past.step != step || past.content != content {
                 return Err(GatewayError::Diverged {
                     run: run.run.clone(),
@@ -186,18 +194,22 @@ impl Gateway {
             step,
             digest,
             past,
+            fork,
         }))
     }
 
     /// Runs one issued call: classify, decide (deny, or a secret handle the policy does
     /// not allow for this tool, refuses), breaker, approval (also for a write another run
-    /// sent within the last 7 days), rate slot, then per attempt secret binding, one
-    /// transaction (epoch check, ledger reserve for a Write, `Intended`), and one send. The terminal event is committed before this
-    /// returns. Only `NotSent`, and a Read's `Unknown`, are sent again, per the server's
-    /// retry policy and with the same effect key.
+    /// sent within the last 7 days, or one that changes a write of the run forked from, or
+    /// that an earlier fork was to send again, or any call with content this run asked about
+    /// before), rate slot, then per attempt secret binding, one transaction (epoch check, ledger
+    /// reserve for a Write, `Intended`), and one send. The terminal event is committed
+    /// before this returns. Only `NotSent`, and a Read's `Unknown`, are sent again, per the
+    /// server's retry policy and with the same effect key.
     ///
     /// A call the log left unknown or undecided returns that state again and sends
-    /// nothing.
+    /// nothing. So does a call a forked run keeps from its parent, and every write of a dry
+    /// run once it has passed the checks that refuse a call without asking.
     pub async fn settle(
         &self,
         run: &RunHandle,
@@ -214,6 +226,9 @@ impl Gateway {
                 return Ok(Settlement { at, delivered });
             }
             Some(PastState::Settled | PastState::Sendable) | None => {}
+        }
+        if let Some(ForkMatch::Reuse(kept)) = &issued.fork {
+            return self.reuse(run, &issued, kept);
         }
         self.seed_scrubber()?;
         let server = issued.target.server().clone();
@@ -268,20 +283,89 @@ impl Gateway {
         let reclassified = past
             .and_then(|past| past.class)
             .is_some_and(|past| past != class);
-        let effect = match past.and_then(|past| past.attempt) {
+        let changed = match &issued.fork {
+            Some(ForkMatch::Changed { from, .. }) if class == Class::Write => Some(from),
+            _ => None,
+        };
+        let content = ContentKey::derive(&self.key, &issued.target, &issued.digest);
+        // The one rule every way to match a call goes through: once the run asked about some
+        // content, neither policy nor a choice made earlier sends it without a new approval.
+        let asked = run.history.borrow().asked(&content).cloned();
+        let suspected_before = class == Class::Write
+            && matches!(&issued.fork, Some(ForkMatch::Rerun { again: true, .. }));
+        let asks_again = !approved && (asked.is_some() || suspected_before);
+        let carried_over = match &issued.fork {
+            Some(ForkMatch::CarriedOver(from)) if class == Class::Write => Some(from),
+            Some(ForkMatch::Rerun { from, .. }) if class == Class::Write && asks_again => {
+                Some(from)
+            }
+            _ => None,
+        };
+        let asked_before = matches!(
+            &issued.fork,
+            Some(ForkMatch::Changed { again: true, .. } | ForkMatch::Relabeled { again: true, .. })
+        );
+        if class == Class::Write && asked_before && !approved {
+            // Being asked before gives the step no new attempt: one that was sent is refused.
+            let effect = self.next_attempt_key(&run.lineage, &issued.step)?;
+            if self.held(&effect)? {
+                return self.blocked(run, &issued, &effect, &content);
+            }
+        }
+        let attempt = match (past.and_then(|past| past.attempt), &issued.fork) {
+            (Some(attempt), _) => Some(attempt),
+            (None, Some(ForkMatch::Rerun { attempt, .. })) => Some(*attempt),
+            // The ledger may hold the effect key of its step, sent by an earlier run.
+            _ if changed.is_some() || carried_over.is_some() => {
+                Some(self.first_free_attempt(&run.lineage, &issued.step)?)
+            }
+            _ => None,
+        };
+        let effect = match attempt {
             Some(attempt) => EffectKey::derive(&self.key, &run.lineage, &issued.step, attempt),
             None => self.next_attempt_key(&run.lineage, &issued.step)?,
         };
-        let content = ContentKey::derive(&self.key, &issued.target, &issued.digest);
-        let accepted = past.and_then(|past| past.repeats.clone());
+        if run.dry_run && class == Class::Write {
+            return self.dry_run(run, &issued, &schema, &effect, &content);
+        }
+        if asks_again && self.held(&effect)? {
+            return self.blocked(run, &issued, &effect, &content);
+        }
+        let accepted = match (past.and_then(|past| past.repeats.clone()), &issued.fork) {
+            // The user chose to repeat this send. One made since is asked about.
+            (None, Some(ForkMatch::Rerun { from, .. })) => Some(from.clone()),
+            (accepted, _) => accepted,
+        };
         // Asked about here so one prompt covers policy and repeat; the append checks again.
         let repeats = match class {
-            Class::Write => self.repeated(&run.run, &effect, &content, accepted.as_ref())?,
+            Class::Write => self
+                .repeated(&run.run, &effect, &content, accepted.as_ref())?
+                .or_else(|| match &issued.fork {
+                    Some(ForkMatch::Relabeled { from, .. }) if accepted.is_none() => {
+                        Some(from.clone())
+                    }
+                    _ => None,
+                })
+                .or_else(|| asked.filter(|_| asks_again)?.repeats),
             Class::Read => None,
         };
-        let must_ask = decision == Decision::Approve || reclassified;
+        if let (Some(earlier), Some(attempt), false) = (changed, attempt, approved) {
+            let reason = ApprovalReason::Changed(ChangedWrite {
+                from: earlier.from.clone(),
+                args: self.copy_args(&run.run, earlier)?,
+                attempt,
+            });
+            return self.ask(run, &issued, class, schema, reason);
+        }
+        if let (Some(from), Some(attempt), false) = (carried_over, attempt, approved) {
+            let from = from.clone();
+            let reason = ApprovalReason::CarriedOver { from, attempt };
+            return self.ask(run, &issued, class, schema, reason);
+        }
+        let must_ask = decision == Decision::Approve || reclassified || asks_again;
         if run.suspends && (repeats.is_some() || must_ask && !approved) {
-            return self.ask(run, &issued, class, schema, repeats);
+            let reason = repeats.map_or(ApprovalReason::Policy, ApprovalReason::Repeats);
+            return self.ask(run, &issued, class, schema, reason);
         }
         if !self.take_rate_slot(&issued.target, &config)? {
             return self.deny(run, &issued, "limit:rate");
@@ -292,6 +376,8 @@ impl Gateway {
             class,
             schema,
             repeats: repeats.as_ref(),
+            carried_over: false,
+            changed: None,
         };
         let must_ask = decision == Decision::Approve || repeats.is_some();
         if must_ask && !run.suspends && !self.approver.approve(&request) {
@@ -322,12 +408,15 @@ impl Gateway {
                 .await?;
             let earlier = match sent {
                 Sent::Settled(settled) => return Ok(settled),
-                Sent::Blocked => return self.blocked(run, &issued, &intent),
+                Sent::Blocked => {
+                    return self.blocked(run, &issued, &intent.effect, &intent.content);
+                }
                 Sent::Repeats(earlier) => earlier,
             };
             // Another run sent the same content since the check above.
             if run.suspends {
-                return self.ask(run, &issued, class, schema, Some(earlier));
+                let reason = ApprovalReason::Repeats(earlier);
+                return self.ask(run, &issued, class, schema, reason);
             }
             let request = ApprovalRequest {
                 repeats: Some(&earlier),
@@ -349,14 +438,62 @@ impl Gateway {
         content: &ContentKey,
         accepted: Option<&EarlierSend>,
     ) -> Result<Option<EarlierSend>, GatewayError> {
-        let store = self.store.borrow();
-        let held = store
-            .effect(effect)?
-            .is_some_and(|row| row.state != EffectState::NotSent);
-        if held {
+        if self.held(effect)? {
             return Ok(None);
         }
-        Ok(store.earlier_send(content, run, repeat_check(accepted))?)
+        Ok(self
+            .store
+            .borrow()
+            .earlier_send(content, run, repeat_check(accepted))?)
+    }
+
+    /// Whether the ledger would refuse a write with this effect key.
+    fn held(&self, effect: &EffectKey) -> Result<bool, GatewayError> {
+        let row = self.store.borrow().effect(effect)?;
+        Ok(row.is_some_and(|row| row.state != EffectState::NotSent))
+    }
+
+    /// Records a write a dry run does not send, and gives the script the stand-in result
+    /// policy names for the tool, or an empty one.
+    fn dry_run(
+        &self,
+        run: &RunHandle,
+        issued: &IssuedCall,
+        schema: &SchemaHash,
+        effect: &EffectKey,
+        content: &ContentKey,
+    ) -> Result<Settlement, GatewayError> {
+        if self.held(effect)? {
+            return self.blocked(run, issued, effect, content);
+        }
+        let stub = self
+            .policy
+            .reviewed(&issued.target, schema)
+            .and_then(|entry| entry.dry_run.as_ref());
+        let result = match stub {
+            Some(stub) => {
+                let stub = serde_json::to_value(&stub.result)?;
+                json!({
+                    "content": [{ "type": "text", "text": stub.to_string() }],
+                    "structuredContent": stub,
+                })
+            }
+            None => json!({ "content": [] }),
+        };
+        let call = issued.call.clone();
+        let completed = Body::Effect(EffectEvent::Completed {
+            call: call.clone(),
+            outcome: Outcome::DryRun(self.put_json(&run.run, &result)?),
+            reason: None,
+            will_retry: false,
+            issued: Some(Issued {
+                step: issued.step.clone(),
+                args_digest: issued.digest,
+            }),
+        });
+        let at = self.append(&run.run, run.epoch, completed)?;
+        let delivered = Delivered::Ok { call, result };
+        Ok(Settlement { at, delivered })
     }
 
     /// Lists the server to classify a tool. A server that cannot be reached or listed
@@ -406,8 +543,10 @@ impl Gateway {
         issued: &IssuedCall,
         class: Class,
         schema: SchemaHash,
-        repeats: Option<EarlierSend>,
+        reason: ApprovalReason,
     ) -> Result<Settlement, GatewayError> {
+        let content = ContentKey::derive(&self.key, &issued.target, &issued.digest);
+        run.history.borrow_mut().ask(content, &reason);
         let call = issued.call.clone();
         let requested = Body::Effect(EffectEvent::ApprovalRequested {
             call: call.clone(),
@@ -416,7 +555,7 @@ impl Gateway {
             schema,
             args: self.put_json(&run.run, &Value::Object(issued.args.clone()))?,
             args_digest: issued.digest,
-            reason: repeats.map_or(ApprovalReason::Policy, ApprovalReason::Repeats),
+            reason,
         });
         let at = self.append(&run.run, run.epoch, requested)?;
         let delivered = Delivered::AwaitingApproval { call };
@@ -429,12 +568,11 @@ impl Gateway {
         &self,
         run: &RunHandle,
         issued: &IssuedCall,
-        intent: &Intent,
+        effect: &EffectKey,
+        content: &ContentKey,
     ) -> Result<Settlement, GatewayError> {
-        let holder = self.store.borrow().effect(&intent.effect)?;
-        let relabeled = holder
-            .as_ref()
-            .is_some_and(|row| row.content != intent.content);
+        let holder = self.store.borrow().effect(effect)?;
+        let relabeled = holder.as_ref().is_some_and(|row| row.content != *content);
         let rule = if relabeled {
             "step:label_args_changed"
         } else {
@@ -603,6 +741,7 @@ impl Gateway {
             outcome: Outcome::NotSent,
             reason: Some(self.put_json(run, &Value::from(reason.as_str()))?),
             will_retry,
+            issued: None,
         });
         let at = self.append(run, epoch, completed)?;
         let delivered = Delivered::NotSent { call, reason };
@@ -699,6 +838,7 @@ impl Gateway {
             outcome,
             reason: None,
             will_retry: false,
+            issued: None,
         });
         let at: WallMs = self.append(run, epoch, completed)?;
         self.store

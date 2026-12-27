@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tw_model::{
-    Body, CallId, Class, Decision, EffectEvent, EffectKey, Event, LineageId, Resolution, Resolver,
-    RunId, ServerName, Target, UnknownCause,
+    Body, CallId, Class, Decision, EffectEvent, EffectKey, Event, LineageId, Mode, Resolution,
+    Resolver, RunId, ServerName, StepKey, Target, UnknownCause,
 };
 use tw_policy::{
     Annotations, Probe, ToolPolicy, UpstreamKeySlot, classify, disallowed_secret, expand,
@@ -114,13 +114,25 @@ impl Gateway {
         let (Some(lineage), Some(step)) = (lineage, step) else {
             return Ok(None);
         };
-        for attempt in 0..=u32::MAX {
-            let key = EffectKey::derive(&self.key, lineage, step, attempt);
-            if store.effect(&key)?.is_none() {
-                return Ok(Some(attempt));
-            }
+        self.first_free_attempt(lineage, step).map(Some)
+    }
+
+    /// One past the highest attempt of `step` the ledger holds a row for: attempts are
+    /// only ever added in order.
+    pub(crate) fn first_free_attempt(
+        &self,
+        lineage: &LineageId,
+        step: &StepKey,
+    ) -> Result<u32, GatewayError> {
+        let store = self.store.borrow();
+        let mut attempt = 0;
+        while store
+            .effect(&EffectKey::derive(&self.key, lineage, step, attempt))?
+            .is_some()
+        {
+            attempt += 1;
         }
-        Ok(None)
+        Ok(attempt)
     }
 
     /// Settles the unknown writes of unfinished runs that policy gives a way to settle:
@@ -477,6 +489,8 @@ impl Gateway {
             source: PROBE_SCRIPT,
             input: &call.input,
             module: None,
+            mode: Mode::Live,
+            fork: None,
         };
         let mut handle = self.start(Some(call.lineage), &start)?;
         handle.suspends = true;

@@ -2,11 +2,11 @@
 //! against. A call is identified by its issue position, which its id carries, and must
 //! have the same step and content there.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use tw_model::{
-    ApprovalReason, Body, CallId, Class, ContentKey, EarlierSend, EffectEvent, Event, Outcome,
-    Resolution, RuleId, RunId, SchemaHash, Seq, StepKey, UnknownCause, WallMs,
+    ApprovalReason, Body, CallId, Class, ContentKey, EarlierSend, EffectEvent, Event, Issued,
+    Outcome, Resolution, RuleId, RunId, SchemaHash, Seq, StepKey, UnknownCause, WallMs,
 };
 
 use crate::{Delivered, Gateway, GatewayError, Settlement};
@@ -19,6 +19,14 @@ pub(crate) struct History {
     calls: BTreeMap<u32, PastCall>,
     /// Outcomes not yet delivered again, in the order their events were committed.
     settled: VecDeque<(u32, Settlement)>,
+    asked: HashMap<ContentKey, Asked>,
+}
+
+/// What the run has asked the user about some content, in any of its calls.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Asked {
+    /// The earlier send of the content the user was last shown.
+    pub(crate) repeats: Option<EarlierSend>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,7 +41,8 @@ pub(crate) struct PastCall {
     pub(crate) asked: Option<(Class, SchemaHash)>,
     /// The earlier send the user was last shown; approving accepted it.
     pub(crate) repeats: Option<EarlierSend>,
-    /// The attempt fixed when the call was resolved as not done.
+    /// The attempt fixed when the call was resolved as not done, or shown as a changed or
+    /// carried over write.
     pub(crate) attempt: Option<u32>,
 }
 
@@ -68,6 +77,22 @@ impl History {
         self.settled.pop_front()
     }
 
+    /// Remembers that the user is asked about `content`.
+    pub(crate) fn ask(&mut self, content: ContentKey, reason: &ApprovalReason) {
+        let asked = self.asked.entry(content).or_default();
+        match reason {
+            ApprovalReason::Repeats(from) | ApprovalReason::CarriedOver { from, .. } => {
+                asked.repeats = Some(from.clone());
+            }
+            ApprovalReason::Policy | ApprovalReason::Changed(_) => {}
+        }
+    }
+
+    /// `None` when the run never asked about `content`.
+    pub(crate) fn asked(&self, content: &ContentKey) -> Option<&Asked> {
+        self.asked.get(content)
+    }
+
     /// The highest issue position the log holds, 0 when it holds no call.
     pub(crate) fn last_position(&self) -> u32 {
         self.calls.last_key_value().map_or(0, |(last, _)| *last)
@@ -83,28 +108,14 @@ impl Gateway {
             reason: "its log holds a call this version cannot match",
         };
         let mut calls: BTreeMap<u32, PastCall> = BTreeMap::new();
+        let mut history = History::default();
         let mut endings: BTreeMap<u32, (Seq, WallMs, CallId, Ending)> = BTreeMap::new();
         for event in events {
             let Body::Effect(effect) = &event.body else {
                 continue;
             };
             let id = position(effect.call()).ok_or_else(corrupt)?;
-            let identity = match effect {
-                EffectEvent::Intended { step, content, .. } => Some((step.clone(), *content)),
-                EffectEvent::ApprovalRequested {
-                    step, args_digest, ..
-                } => Some((
-                    step.clone(),
-                    ContentKey::derive(&self.key, step.target(), args_digest),
-                )),
-                EffectEvent::Denied { issued, .. } => issued.as_ref().map(|issued| {
-                    let target = issued.step.target();
-                    let content = ContentKey::derive(&self.key, target, &issued.args_digest);
-                    (issued.step.clone(), content)
-                }),
-                _ => None,
-            };
-            if let Some((step, content)) = identity {
+            if let Some((step, content)) = self.identity(effect) {
                 calls.entry(id).or_insert(PastCall {
                     step,
                     content,
@@ -130,8 +141,15 @@ impl Gateway {
                     call.state = PastState::AwaitingApproval(event.at);
                     call.class = Some(*class);
                     call.asked = Some((*class, *schema));
-                    if let ApprovalReason::Repeats(earlier) = reason {
-                        call.repeats = Some(earlier.clone());
+                    history.ask(call.content, reason);
+                    match reason {
+                        ApprovalReason::Policy => {}
+                        ApprovalReason::Repeats(earlier) => call.repeats = Some(earlier.clone()),
+                        ApprovalReason::Changed(changed) => call.attempt = Some(changed.attempt),
+                        ApprovalReason::CarriedOver { from, attempt } => {
+                            call.repeats = Some(from.clone());
+                            call.attempt = Some(*attempt);
+                        }
                     }
                     endings.remove(&id);
                     continue;
@@ -147,6 +165,7 @@ impl Gateway {
                 EffectEvent::Completed {
                     outcome, reason, ..
                 } => Some(Ending::Outcome(*outcome, *reason)),
+                EffectEvent::Reused { outcome, .. } => Some(Ending::Outcome(*outcome, None)),
                 EffectEvent::Unknown { cause, .. } => {
                     call.state = PastState::Unknown(event.at, *cause);
                     endings.remove(&id);
@@ -175,14 +194,34 @@ impl Gateway {
         }
         let mut ordered: Vec<_> = endings.into_iter().collect();
         ordered.sort_by_key(|(_, (seq, ..))| *seq);
-        let settled = ordered
+        history.settled = ordered
             .into_iter()
             .map(|(id, (_, at, call, ending))| {
                 let delivered = self.replayed(run, call, ending)?;
                 Ok((id, Settlement { at, delivered }))
             })
             .collect::<Result<_, GatewayError>>()?;
-        Ok(History { calls, settled })
+        history.calls = calls;
+        Ok(history)
+    }
+
+    /// Which call an event that can be the first of its call is about.
+    pub(crate) fn identity(&self, effect: &EffectEvent) -> Option<(StepKey, ContentKey)> {
+        let content = |step: &StepKey, digest| ContentKey::derive(&self.key, step.target(), digest);
+        match effect {
+            EffectEvent::Intended { step, content, .. }
+            | EffectEvent::Reused { step, content, .. } => Some((step.clone(), *content)),
+            EffectEvent::ApprovalRequested {
+                step, args_digest, ..
+            } => Some((step.clone(), content(step, args_digest))),
+            EffectEvent::Denied { issued, .. } | EffectEvent::Completed { issued, .. } => {
+                let Issued { step, args_digest } = issued.as_ref()?;
+                Some((step.clone(), content(step, args_digest)))
+            }
+            EffectEvent::ApprovalDecided { .. }
+            | EffectEvent::Unknown { .. }
+            | EffectEvent::Resolved { .. } => None,
+        }
     }
 
     fn replayed(
@@ -192,7 +231,8 @@ impl Gateway {
         ending: Ending,
     ) -> Result<Delivered, GatewayError> {
         Ok(match ending {
-            Ending::Outcome(Outcome::Ok(blob), _) | Ending::ResolvedDone(blob) => Delivered::Ok {
+            Ending::Outcome(Outcome::Ok(blob) | Outcome::DryRun(blob), _)
+            | Ending::ResolvedDone(blob) => Delivered::Ok {
                 call,
                 result: self.blob_json(run, blob)?,
             },

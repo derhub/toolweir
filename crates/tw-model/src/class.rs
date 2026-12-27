@@ -21,7 +21,7 @@ pub enum Decision {
     Deny,
 }
 
-/// Terminal result of one send.
+/// Terminal result of one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -30,6 +30,8 @@ pub enum Outcome {
     ToolError(BlobRef),
     /// The transport proved no request byte was written.
     NotSent,
+    /// A write of a dry run, which is never sent; the result stands in for the tool's.
+    DryRun(BlobRef),
 }
 
 /// Why a sent call has no known outcome.

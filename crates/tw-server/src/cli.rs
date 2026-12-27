@@ -1,7 +1,7 @@
 //! The `tw` commands. Every command but `secret set` first recovers calls a crashed
-//! process left `Intended` and settles unknown writes as far as policy allows. Shown text
-//! has control and hidden characters escaped (behaviour of the legacy
-//! `src/store/workflows.rs` `escape_control`).
+//! process left `Intended` and, unless it starts or continues a dry run, settles unknown
+//! writes as far as policy allows. Shown text has control and hidden characters escaped
+//! (behaviour of the legacy `src/store/workflows.rs` `escape_control`).
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -12,8 +12,13 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
-use tw_gateway::{CallRequest, Delivered, Gateway, GatewayError, Recovered, ServersFile, Verdict};
-use tw_model::{CallId, LineageId, RunId, SecretName, ServerName, StepLabel, Target, ToolName};
+use tw_gateway::{
+    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, Recovered, ServersFile,
+    Verdict,
+};
+use tw_model::{
+    Body, CallId, LineageId, Mode, RunId, SecretName, ServerName, StepLabel, Target, ToolName,
+};
 use tw_policy::Policy;
 use tw_sandbox::SandboxError;
 use tw_secrets::{Scrubber, SecretsFile, Vault};
@@ -101,6 +106,30 @@ enum GatewayCommand {
     Deny { run: String, call: String },
     /// Continue a script run whose process died, or whose unknown call is settled.
     Resume { run: String },
+    /// Run a script run again from a step, reusing what it did up to there. A step is a
+    /// label, or a call id from `runs show`. Every write sent after it needs a decision:
+    /// keep its result, or send it again. An unfinished run ends and the fork replaces it.
+    Fork {
+        run: String,
+        /// The last step to keep.
+        #[arg(long, value_name = "STEP")]
+        at: String,
+        /// Reuse the results of these later writes; nothing is sent for them.
+        #[arg(long, value_name = "STEP", num_args = 1..)]
+        keep: Vec<String>,
+        /// Send these later writes again when the script issues them.
+        #[arg(long, value_name = "STEP", num_args = 1..)]
+        rerun: Vec<String>,
+        /// Decide every later write that --keep and --rerun do not name.
+        #[arg(long, value_name = "DECISION")]
+        all: Option<ForkChoice>,
+        /// Run this script instead of the one the run recorded.
+        #[arg(long, value_name = "FILE")]
+        script: Option<PathBuf>,
+        /// Send no write and leave the run as it is; prints the writes a fork would send.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Serve `search` and `execute` to an agent over MCP, on stdio by default.
     Mcp {
         /// Serve Streamable HTTP at `http://<addr>/mcp` instead. Clients authenticate
@@ -130,6 +159,21 @@ enum RunsCommand {
 enum ResolveOutcome {
     Done,
     NotDone,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ForkChoice {
+    Keep,
+    Rerun,
+}
+
+impl From<ForkChoice> for Choice {
+    fn from(choice: ForkChoice) -> Self {
+        match choice {
+            ForkChoice::Keep => Self::Keep,
+            ForkChoice::Rerun => Self::Rerun,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -176,9 +220,12 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         _ => None,
     };
     let deciding = deciding.as_ref().map(|(run, call)| (run, call));
-    gateway
-        .settle_unknowns(deciding, |settled| note(&settled_line(&settled)))
-        .await?;
+    // Settling can send a write again, and a dry run sends none.
+    if !is_dry_run(&gateway, &command)? {
+        gateway
+            .settle_unknowns(deciding, |settled| note(&settled_line(&settled)))
+            .await?;
+    }
     match command {
         GatewayCommand::Call {
             target, args, step, ..
@@ -230,6 +277,31 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let report = script::resume(&gateway, &RunId::parse(&run)?).await?;
             Ok(script::print(&report))
         }
+        GatewayCommand::Fork {
+            run,
+            at,
+            keep,
+            rerun,
+            all,
+            script,
+            dry_run,
+        } => {
+            let source = match &script {
+                Some(path) => Some(read_script(&gateway, path)?),
+                None => None,
+            };
+            let request = ForkRequest {
+                parent: &RunId::parse(&run)?,
+                at: &at,
+                keep: &keep,
+                rerun: &rerun,
+                rest: all.map(Choice::from),
+                source: source.as_deref(),
+                dry_run,
+            };
+            let report = script::sandbox()?.fork(&gateway, &request).await?;
+            Ok(script::print_fork(&gateway, &report))
+        }
         GatewayCommand::Mcp {
             http,
             allow_non_loopback,
@@ -240,6 +312,28 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Whether `command` starts or continues a dry run.
+fn is_dry_run(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Result<bool> {
+    let run = match command {
+        GatewayCommand::Fork { dry_run, .. } => return Ok(*dry_run),
+        GatewayCommand::Resolve { run, .. }
+        | GatewayCommand::Approve { run, .. }
+        | GatewayCommand::Deny { run, .. }
+        | GatewayCommand::Resume { run } => RunId::parse(run)?,
+        GatewayCommand::Call { .. } | GatewayCommand::Runs { .. } | GatewayCommand::Mcp { .. } => {
+            return Ok(false);
+        }
+    };
+    let events = gateway.store().read_run(&run)?;
+    Ok(matches!(
+        events.first().map(|event| &event.body),
+        Some(Body::RunStarted {
+            mode: Mode::DryRun,
+            ..
+        })
+    ))
 }
 
 fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
@@ -412,6 +506,14 @@ async fn call(
         println!("{}", escape_keeping_layout(&format!("{result:#}")));
     }
     Ok(exit)
+}
+
+/// The edited script of a fork; like one an agent executes, it may not hold a secret.
+fn read_script(gateway: &Gateway, path: &Path) -> anyhow::Result<String> {
+    let source =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
+    refuse_plaintext_secrets(gateway, "script lines", &Value::from(source.as_str()))?;
+    Ok(source)
 }
 
 /// The result `tw resolve` settles a call with.

@@ -5,7 +5,7 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use tw_model::{
     Body, CallId, Class, EarlierSend, EffectEvent, EffectKey, Event, LineageId, MODEL_VERSION,
-    Outcome, Resolution, Resolver, RunEnd, RunId, Seq, WallMs,
+    Outcome, Resolution, Resolver, RunEnd, RunId, Seq, StepKey, WallMs,
 };
 
 use crate::lease::{self, Epoch};
@@ -76,29 +76,35 @@ impl Store {
         {
             return Ok(Appended::Repeats(earlier));
         }
-        let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run = ?1",
-            params![run.as_str()],
-            |row| row.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO events (run, seq, at, v, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                run.as_str(),
-                seq,
-                at.get(),
-                MODEL_VERSION,
-                serde_json::to_string(&body)?
-            ],
-        )?;
+        let event = insert_event(&tx, run, at, body)?;
         tx.commit()?;
-        Ok(Appended::Recorded(Event {
-            run: run.clone(),
-            seq: seq_from_column(seq)?,
-            at,
-            v: MODEL_VERSION,
-            body,
-        }))
+        Ok(Appended::Recorded(event))
+    }
+
+    /// Appends the `RunStarted` of the fork `run` and ends its unfinished `parent` as
+    /// superseded by it, in one transaction, so never both can go on or neither.
+    pub fn append_superseding(
+        &mut self,
+        run: &RunId,
+        epoch: Epoch,
+        started: Body,
+        parent: (&RunId, Epoch),
+    ) -> Result<Event, StoreError> {
+        let (parent, parent_epoch) = parent;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        lease::check_epoch(&tx, run, epoch)?;
+        lease::check_epoch(&tx, parent, parent_epoch)?;
+        let at = now();
+        project(&tx, run, at, &started)?;
+        let event = insert_event(&tx, run, at, started)?;
+        let end = RunEnd::Superseded(run.clone());
+        let finished = Body::Finished { end };
+        project(&tx, parent, at, &finished)?;
+        insert_event(&tx, parent, at, finished)?;
+        tx.commit()?;
+        Ok(event)
     }
 
     /// Every event of `run` in `seq` order.
@@ -133,7 +139,8 @@ impl Store {
 pub struct RunSummary {
     pub run: RunId,
     pub lineage: LineageId,
-    /// `running`, `suspended`, `completed`, `failed`, or `diverged`.
+    /// `running`, `suspended`, `completed`, `failed`, `diverged`, or
+    /// `superseded`.
     pub state: String,
     pub started_at: WallMs,
 }
@@ -194,6 +201,37 @@ impl Store {
     }
 }
 
+/// Gives `body` the next `seq` of `run`. Its projections are already written.
+fn insert_event(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    at: WallMs,
+    body: Body,
+) -> Result<Event, StoreError> {
+    let seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run = ?1",
+        params![run.as_str()],
+        |row| row.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO events (run, seq, at, v, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            run.as_str(),
+            seq,
+            at.get(),
+            MODEL_VERSION,
+            serde_json::to_string(&body)?
+        ],
+    )?;
+    Ok(Event {
+        run: run.clone(),
+        seq: seq_from_column(seq)?,
+        at,
+        v: MODEL_VERSION,
+        body,
+    })
+}
+
 fn seq_from_column(raw: i64) -> Result<Seq, StoreError> {
     u64::try_from(raw)
         .map(Seq::new)
@@ -247,6 +285,7 @@ fn project(
                 RunEnd::Completed(_) => "completed",
                 RunEnd::Failed(_) => "failed",
                 RunEnd::Diverged => "diverged",
+                RunEnd::Superseded(_) => "superseded",
             };
             tx.execute(
                 "UPDATE runs SET state = ?1, ended_at = ?2 WHERE run = ?3",
@@ -324,24 +363,26 @@ fn project_effect(
         }
         EffectEvent::ApprovalRequested {
             call, step, class, ..
+        } => return upsert_call(tx, (run, call), at, step, *class, "awaiting_approval"),
+        EffectEvent::Reused {
+            call,
+            step,
+            class,
+            outcome,
+            ..
         } => {
-            let asked = tx.execute(
-                "INSERT INTO calls (run, call, target, step, class, state, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'awaiting_approval', ?6)
-                 ON CONFLICT (run, call) DO UPDATE SET
-                     class = excluded.class, state = excluded.state, at = excluded.at
-                 WHERE calls.state IN ('approved','not_done','not_sent')",
-                params![
-                    run.as_str(),
-                    call.as_str(),
-                    serde_json::to_string(step.target())?,
-                    serde_json::to_string(step)?,
-                    class_column(*class),
-                    at.get()
-                ],
-            )?;
-            return moved(tx, asked, run, call, "awaiting_approval");
+            let state = match outcome {
+                Outcome::ToolError(_) => "error",
+                Outcome::Ok(_) | Outcome::NotSent | Outcome::DryRun(_) => "done",
+            };
+            return upsert_call(tx, (run, call), at, step, *class, state);
         }
+        EffectEvent::Completed {
+            call,
+            outcome: Outcome::DryRun(_),
+            issued: Some(issued),
+            ..
+        } => return upsert_call(tx, (run, call), at, &issued.step, Class::Write, "dry_run"),
         EffectEvent::ApprovalDecided { call, approved, .. } => {
             let to = if *approved { "approved" } else { "denied" };
             let decided = tx.execute(
@@ -374,6 +415,10 @@ fn project_effect(
             Outcome::Ok(_) => EffectState::Done,
             Outcome::ToolError(_) => EffectState::Error,
             Outcome::NotSent => EffectState::NotSent,
+            // Only an event that says what was not sent makes sense of this outcome.
+            Outcome::DryRun(_) => {
+                return Err(corrupt("dry-run event without its call", effect.call()));
+            }
         },
         EffectEvent::Unknown { .. } => EffectState::Unknown,
         EffectEvent::Resolved { to, .. } => match to {
@@ -418,6 +463,35 @@ fn project_effect(
         return Err(refused());
     }
     Ok(Reservation::Reserved)
+}
+
+/// Records a call in `state` without a send: a new call, or one that was approved or is
+/// known not to be applied.
+fn upsert_call(
+    tx: &Transaction<'_>,
+    (run, call): (&RunId, &CallId),
+    at: WallMs,
+    step: &StepKey,
+    class: Class,
+    state: &'static str,
+) -> Result<Reservation, StoreError> {
+    let changed = tx.execute(
+        "INSERT INTO calls (run, call, target, step, class, state, at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (run, call) DO UPDATE SET
+             class = excluded.class, state = excluded.state, at = excluded.at
+         WHERE calls.state IN ('approved','not_done','not_sent')",
+        params![
+            run.as_str(),
+            call.as_str(),
+            serde_json::to_string(step.target())?,
+            serde_json::to_string(step)?,
+            class_column(class),
+            state,
+            at.get()
+        ],
+    )?;
+    moved(tx, changed, run, call, state)
 }
 
 /// Refuses with the state the call is in when its upsert changed no row.

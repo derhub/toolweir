@@ -29,6 +29,25 @@ Each run records the hash of its guest module and the store keeps the bytes. A r
 uses its recorded module, so upgrading `tw` does not change a suspended run. A script that
 does not repeat its recorded calls ends as `Diverged` and nothing is sent.
 
+## Forks and dry runs
+
+A fork is a new run with its parent's lineage and seed. It runs on the current module, since
+it matches calls by step and arguments, not by position, so its script may be edited. A
+matched call gets the parent's result and sends nothing, unless the user chose to rerun it.
+A write that looks like an edit of an unmatched parent write waits for approval, also when
+policy allows it. Forking an unfinished run ends that run. A fork of a fork also matches the
+writes its parent was to take over and did not reach. One of them that was to be rerun waits
+for approval, because that choice was made for the parent.
+
+Once any script run has asked about a call, every later call it makes to the same target with
+the same arguments waits for approval as well or is refused, whatever the user answered and
+also after a resume. Neither a policy that allows it nor a choice to rerun it sends it. A
+result kept from the parent is still reused, because that sends nothing.
+
+A dry run sends reads and no write. A write gets the policy's `dry_run` result for its tool
+as `structuredContent`, or an empty result. It reserves nothing, so it does not notice that
+two writes of one script share a label, and it cannot be forked.
+
 ## What a script can rely on
 
 - `Date.now()` is the time of the latest delivery and does not move while the script

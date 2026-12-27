@@ -11,6 +11,7 @@
 mod approval;
 mod catalog;
 mod failpoint;
+mod fork;
 mod history;
 mod invoke;
 mod recover;
@@ -23,8 +24,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
-    BlobRef, CallId, DigestKey, EarlierSend, IdentifierError, LineageId, RuleId, RunId, Seed,
-    StepAssigner, StepLabel, Target, UnknownCause, WallMs,
+    BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode, RuleId,
+    RunId, Seed, StepAssigner, StepLabel, Target, UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
@@ -33,6 +34,7 @@ use tw_upstream::Upstream;
 
 pub use approval::PendingApproval;
 pub use catalog::{Catalog, CatalogTool};
+pub use fork::{Choice, ForkRequest, ForkedRun};
 pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
 pub use resolve::Verdict;
@@ -66,6 +68,8 @@ pub enum GatewayError {
     NotReplayable { run: RunId, reason: &'static str },
     #[error("run {0} has already ended")]
     Finished(RunId),
+    #[error("run {run} cannot be forked: {reason}")]
+    NotForkable { run: RunId, reason: String },
     /// Replay issued a call the log does not hold in that position.
     #[error("run {run} diverged from its log at call {call}")]
     Diverged { run: RunId, call: CallId },
@@ -97,6 +101,18 @@ pub struct ApprovalRequest<'a> {
     pub schema: tw_model::SchemaHash,
     /// Another run already sent exactly this call; approving sends it again.
     pub repeats: Option<&'a EarlierSend>,
+    /// `repeats` was chosen to be sent again when a run was forked; that choice alone does
+    /// not send it.
+    pub carried_over: bool,
+    /// The call looks like an edit of this write; approving sends it as well.
+    pub changed: Option<EarlierWrite<'a>>,
+}
+
+/// A write the parent of a forked run sent.
+#[derive(Debug, Clone, Copy)]
+pub struct EarlierWrite<'a> {
+    pub sent: &'a EarlierSend,
+    pub args: &'a Map<String, Value>,
 }
 
 /// One `tw.call(target, args, { step })`, `tw.read`, or `tw.prompt`.
@@ -167,6 +183,10 @@ pub struct RunHandle {
     /// A script run waits for approval by suspending, because replay can resume it. Any
     /// other run asks the [`Approver`] and waits in place.
     suspends: bool,
+    /// No write of a dry run is sent.
+    dry_run: bool,
+    /// What a forked run may take from its parent.
+    fork: Option<RefCell<fork::ForkPlan>>,
     steps: RefCell<StepAssigner>,
     /// Calls issued so far; the next one is `c-<issued + 1>`. Issue order is fixed by
     /// the script, so a call keeps its id on replay.
@@ -196,6 +216,16 @@ struct Start<'a> {
     source: &'a str,
     input: &'a Value,
     module: Option<&'a [u8]>,
+    mode: Mode,
+    fork: Option<Fork<'a>>,
+}
+
+/// What a forked run takes over from its parent when it starts.
+struct Fork<'a> {
+    origin: ForkOrigin,
+    seed: Seed,
+    /// The unfinished parent and the epoch it is held under.
+    supersedes: Option<(&'a RunId, Epoch)>,
 }
 
 impl Gateway {
@@ -243,6 +273,8 @@ impl Gateway {
             source: CALL_SCRIPT,
             input,
             module: None,
+            mode: Mode::Live,
+            fork: None,
         };
         self.start(lineage, &start)
     }
@@ -257,9 +289,14 @@ impl Gateway {
             Some(lineage) => lineage,
             None => LineageId::parse(format!("l-{}", random_hex(10)?))?,
         };
-        let mut seed = [0u8; 32];
-        fill_random(&mut seed)?;
-        let seed = Seed::from_bytes(seed);
+        let seed = match &start.fork {
+            Some(fork) => fork.seed,
+            None => {
+                let mut seed = [0u8; 32];
+                fill_random(&mut seed)?;
+                Seed::from_bytes(seed)
+            }
+        };
         let mut store = self.store.borrow_mut();
         let epoch = store.acquire(&run, &self.owner, now(), LEASE_MARGIN)?;
         let input = store.put_blob(&run, tw_model::canonical_json(start.input).as_bytes())?;
@@ -273,14 +310,18 @@ impl Gateway {
         let started = tw_model::Body::RunStarted {
             script: tw_model::ScriptHash::of(start.source.as_bytes()),
             input,
-            mode: tw_model::Mode::Live,
+            mode: start.mode,
             seed,
             policy: self.policy.hash,
             runtime,
             source,
             lineage: lineage.clone(),
+            origin: start.fork.as_ref().map(|fork| fork.origin.clone()),
         };
-        let started_at = committed_at(&run, &store.append(&run, epoch, started)?)?;
+        let started_at = match start.fork.as_ref().and_then(|fork| fork.supersedes) {
+            Some(parent) => store.append_superseding(&run, epoch, started, parent)?.at,
+            None => committed_at(&run, &store.append(&run, epoch, started)?)?,
+        };
         Ok(RunHandle {
             run,
             lineage,
@@ -288,6 +329,8 @@ impl Gateway {
             started_at,
             epoch,
             suspends: runtime.is_some(),
+            dry_run: start.mode == Mode::DryRun,
+            fork: None,
             steps: RefCell::default(),
             issued: Cell::new(0),
             history: RefCell::default(),

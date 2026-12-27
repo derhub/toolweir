@@ -1,13 +1,14 @@
 //! What a run's events say about it: `tw runs list|show` and the writes `execute`
 //! reports.
 
+use std::fmt::{self, Write as _};
 use std::process::ExitCode;
 
 use anyhow::bail;
 use serde::Serialize;
 use tw_model::{
-    ApprovalReason, Body, CallId, Class, EffectEvent, Event, Outcome, Resolution, Resolver, RunEnd,
-    RunId, StepKey, UnknownCause, Waiting,
+    ApprovalReason, Body, CallId, ChangedWrite, Class, EffectEvent, Event, Mode, Outcome,
+    Resolution, Resolver, RunEnd, RunId, StepKey, UnknownCause, Waiting,
 };
 use tw_store::Store;
 
@@ -20,6 +21,13 @@ pub(crate) struct Write {
     step: String,
     tool: String,
     state: &'static str,
+}
+
+impl fmt::Display for Write {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { step, tool, state } = self;
+        write!(f, "write state={state} tool={tool} step={step}")
+    }
 }
 
 pub(crate) fn writes(events: &[Event]) -> Vec<Write> {
@@ -62,9 +70,23 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
     let mut lineage = String::new();
     let mut state = "running";
     let mut unresolved = None;
+    let mut about = String::new();
     for Event { body, .. } in &events {
         match body {
-            Body::RunStarted { lineage: l, .. } => lineage = l.to_string(),
+            Body::RunStarted {
+                lineage: l,
+                mode,
+                origin,
+                ..
+            } => {
+                lineage = l.to_string();
+                if *mode == Mode::DryRun {
+                    about.push_str(" mode=dry_run");
+                }
+                if let Some(origin) = origin {
+                    let _ = write!(about, " forked_from={}", origin.parent);
+                }
+            }
             Body::Suspended { waiting } => {
                 state = match waiting {
                     Waiting::Approval(_) => "awaiting_approval",
@@ -83,12 +105,16 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
                     RunEnd::Completed(_) => "completed",
                     RunEnd::Failed(_) => "failed",
                     RunEnd::Diverged => "diverged",
+                    RunEnd::Superseded(by) => {
+                        let _ = write!(about, " superseded_by={by}");
+                        "superseded"
+                    }
                 }
             }
             Body::Effect(_) => {}
         }
     }
-    println!("run={run} lineage={lineage} state={state}");
+    println!("run={run} lineage={lineage} state={state}{about}");
     for (call, view) in calls(&events) {
         println!(
             "{}",
@@ -161,9 +187,21 @@ fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
             view.step = Some(step.clone());
             view.class = Some(*class);
             view.state = "awaiting_approval";
-            if let ApprovalReason::Repeats(earlier) = reason {
-                view.detail = format!(" repeats_run={} repeats_call={}", earlier.run, earlier.call);
-            }
+            view.detail = match reason {
+                ApprovalReason::Policy => String::new(),
+                ApprovalReason::Repeats(earlier) => {
+                    format!(" repeats_run={} repeats_call={}", earlier.run, earlier.call)
+                }
+                ApprovalReason::Changed(ChangedWrite { from, .. }) => {
+                    format!(" changes_run={} changes_call={}", from.run, from.call)
+                }
+                ApprovalReason::CarriedOver { from, .. } => {
+                    format!(
+                        " repeats_run={} repeats_call={} carried_over=true",
+                        from.run, from.call
+                    )
+                }
+            };
         }
         EffectEvent::ApprovalDecided { approved, .. } => {
             view.state = if *approved { "approved" } else { "declined" };
@@ -175,12 +213,27 @@ fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
             view.state = "denied";
             view.detail = format!(" rule={rule}");
         }
-        EffectEvent::Completed { outcome, .. } => {
+        EffectEvent::Completed {
+            outcome, issued, ..
+        } => {
+            if let Some(issued) = issued {
+                view.step = Some(issued.step.clone());
+                view.class = Some(Class::Write);
+            }
             view.state = match outcome {
                 Outcome::Ok(_) => "done",
                 Outcome::ToolError(_) => "error",
                 Outcome::NotSent => "not_sent",
+                Outcome::DryRun(_) => "dry_run",
             };
+        }
+        EffectEvent::Reused {
+            step, class, from, ..
+        } => {
+            view.step = Some(step.clone());
+            view.class = Some(*class);
+            view.state = "reused";
+            view.detail = format!(" from_run={} from_call={}", from.run, from.call);
         }
         EffectEvent::Unknown { cause, .. } => {
             view.state = "unknown";

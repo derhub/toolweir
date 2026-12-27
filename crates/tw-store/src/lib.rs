@@ -24,8 +24,8 @@ pub use log::{Appended, RunSummary};
 
 /// Stamped into `PRAGMA user_version`; a database stamped higher is refused. Version 1
 /// held plaintext blobs; opening one seals them (version 2). Version 3 adds the
-/// suspended and approval states to the projections.
-const SCHEMA_VERSION: i64 = 3;
+/// suspended and approval states to the projections, version 4 `superseded` and `dry_run`.
+const SCHEMA_VERSION: i64 = 4;
 /// First version whose blobs are sealed and whose digest key check precedes the log.
 const SEALED_VERSION: i64 = 2;
 /// Stamped into `PRAGMA application_id` ("TWE1"). The legacy toolweir database also
@@ -309,7 +309,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          script TEXT NOT NULL,
          policy TEXT NOT NULL,
          state TEXT NOT NULL CHECK (state IN
-             ('running','suspended','completed','failed','diverged')),
+             ('running','suspended','completed','failed','diverged','superseded')),
          started_at INTEGER NOT NULL,
          ended_at INTEGER
      );
@@ -321,7 +321,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          class TEXT CHECK (class IN ('read','write')),
          state TEXT NOT NULL CHECK (state IN
              ('awaiting_approval','approved','intended','denied','done','error','not_sent',
-              'unknown','not_done')),
+              'unknown','not_done','dry_run')),
          at INTEGER NOT NULL,
          PRIMARY KEY (run, call)
      );

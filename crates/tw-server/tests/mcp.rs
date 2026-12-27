@@ -441,3 +441,32 @@ fn http_refuses_an_open_address_without_the_flag() {
         )
     );
 }
+
+#[test]
+fn dry_run_answers_with_the_writes_it_did_not_send() {
+    let home = Home::fake("");
+    let mut mcp = home.mcp(&[], &[]).initialize();
+
+    let text = mcp
+        .call("execute", json!({ "code": r#"await tw.call("fake.write_once", { n: 1 }); return "end";"#, "dryRun": true }))
+        .unwrap();
+
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (&answer, home.call_log()),
+        (
+            &json!({
+                "run": answer["run"],
+                "status": "completed",
+                "result": "end",
+                "dryRun": true,
+                "writes": [{
+                    "state": "dry_run",
+                    "step": "fake.write_once#0",
+                    "tool": "fake.write_once",
+                }],
+            }),
+            vec![]
+        )
+    );
+}

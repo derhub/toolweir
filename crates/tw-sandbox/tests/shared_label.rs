@@ -52,6 +52,7 @@ fn die_with_c1_waiting_and_c2_done(db: &std::path::Path, run: &RunId) {
         outcome,
         reason: None,
         will_retry,
+        issued: None,
     };
     let reply = store
         .put_blob(run, json!("paid").to_string().as_bytes())

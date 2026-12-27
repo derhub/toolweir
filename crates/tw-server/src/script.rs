@@ -30,6 +30,9 @@ pub(crate) struct ExecuteResult {
     /// Every write the run touched, sent or not. Absent when the log could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     writes: Option<Vec<Write>>,
+    /// No write was sent; `writes` has those that would have been, as `dry_run`.
+    #[serde(rename = "dryRun", skip_serializing_if = "std::ops::Not::not")]
+    dry_run: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,13 +57,19 @@ pub(crate) async fn execute(
     sandbox: &Sandbox,
     gateway: &Gateway,
     code: &str,
+    dry_run: bool,
 ) -> Result<ExecuteResult> {
     // From here on the run exists: whatever fails, the answer names it, or the client
     // would execute the script again and repeat its writes.
-    let (run, end) = match sandbox.execute(gateway, code).await {
+    let executed = if dry_run {
+        sandbox.dry_run(gateway, code).await
+    } else {
+        sandbox.execute(gateway, code).await
+    };
+    let (run, end) = match executed {
         Ok(Report { run, end, .. }) => (run, end),
         Err(SandboxError::Interrupted { run, source }) => {
-            return Ok(interrupted(gateway, run, &source));
+            return Ok(interrupted(gateway, run, &source, dry_run));
         }
         Err(err) => return Err(err.into()),
     };
@@ -83,10 +92,11 @@ pub(crate) async fn execute(
         waiting_for,
         next: None,
         writes,
+        dry_run,
     })
 }
 
-fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError) -> ExecuteResult {
+fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError, dry_run: bool) -> ExecuteResult {
     let next = format!(
         "Do not execute the script again: that would repeat the writes it sent. Ask the user to run: tw resume {run}"
     );
@@ -98,6 +108,7 @@ fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError) -> ExecuteResu
         next: Some(next),
         writes: writes_so_far(gateway, &run),
         run,
+        dry_run,
     }
 }
 
@@ -121,7 +132,16 @@ const fn status(end: &End) -> &'static str {
     }
 }
 
-/// Prints how a resumed run left this process.
+/// Prints how a fork left this process and what became of each write it issued.
+pub(crate) fn print_fork(gateway: &Gateway, report: &Report) -> ExitCode {
+    let exit = print(report);
+    for write in writes_so_far(gateway, &report.run).unwrap_or_default() {
+        println!("{}", escape_control(&write.to_string()));
+    }
+    exit
+}
+
+/// Prints how a run left this process.
 pub(crate) fn print(report: &Report) -> ExitCode {
     let (run, status) = (&report.run, status(&report.end));
     match &report.end {

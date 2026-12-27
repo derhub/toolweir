@@ -6,7 +6,8 @@ use tw_model::{
 };
 use tw_store::StoreError;
 
-use crate::{ApprovalRequest, Gateway, GatewayError};
+use crate::script::is_finished;
+use crate::{ApprovalRequest, EarlierWrite, Gateway, GatewayError};
 
 /// One undecided approval request, as the log holds it.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +20,8 @@ pub struct PendingApproval {
     schema: SchemaHash,
     args_digest: ArgsDigest,
     reason: ApprovalReason,
+    /// What the parent of a forked run sent, when `reason` is `Changed`.
+    earlier_args: Map<String, Value>,
 }
 
 impl PendingApproval {
@@ -29,8 +32,20 @@ impl PendingApproval {
             class: self.class,
             schema: self.schema,
             repeats: match &self.reason {
-                ApprovalReason::Repeats(earlier) => Some(earlier),
-                ApprovalReason::Policy => None,
+                ApprovalReason::Repeats(from) | ApprovalReason::CarriedOver { from, .. } => {
+                    Some(from)
+                }
+                ApprovalReason::Policy | ApprovalReason::Changed(_) => None,
+            },
+            carried_over: matches!(self.reason, ApprovalReason::CarriedOver { .. }),
+            changed: match &self.reason {
+                ApprovalReason::Changed(changed) => Some(EarlierWrite {
+                    sent: &changed.from,
+                    args: &self.earlier_args,
+                }),
+                ApprovalReason::Policy
+                | ApprovalReason::Repeats(_)
+                | ApprovalReason::CarriedOver { .. } => None,
             },
         }
     }
@@ -46,6 +61,9 @@ impl Gateway {
         let events = self.store.borrow().read_run(run)?;
         if events.is_empty() {
             return Err(StoreError::UnknownRun(run.clone()).into());
+        }
+        if is_finished(&events) {
+            return Err(GatewayError::Finished(run.clone()));
         }
         let last = events
             .iter()
@@ -73,6 +91,12 @@ impl Gateway {
         let Value::Object(args) = self.blob_json(run, *args)? else {
             return Err(none_pending());
         };
+        let earlier_args = match reason {
+            ApprovalReason::Changed(changed) => self.blob_json(run, changed.args)?,
+            ApprovalReason::Policy
+            | ApprovalReason::Repeats(_)
+            | ApprovalReason::CarriedOver { .. } => Value::Null,
+        };
         Ok(PendingApproval {
             run: run.clone(),
             call: call.clone(),
@@ -82,6 +106,7 @@ impl Gateway {
             schema: *schema,
             args_digest: *args_digest,
             reason: reason.clone(),
+            earlier_args: earlier_args.as_object().cloned().unwrap_or_default(),
         })
     }
 

@@ -2,9 +2,10 @@
 //! (`tool_call_message`, `prompt_tty`), TTY only: without a terminal on stdin the call
 //! is declined, so nothing is approved by piping an answer in.
 
+use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tw_gateway::{ApprovalRequest, Approver};
 use tw_model::{Class, SchemaHash, WallMs};
 
@@ -58,11 +59,42 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
             utc_minute(earlier.at)
         )
     });
+    let carried_over = if request.carried_over {
+        "\nCarried over: sending this write again was chosen when a run was forked. That choice alone does not send it."
+    } else {
+        ""
+    };
+    let changed = request.changed.map_or_else(String::new, |earlier| {
+        format!(
+            "\nLooks like an edit of run {} call {}, sent at {}. Approving sends this one as well.\n{}",
+            earlier.sent.run,
+            earlier.sent.call,
+            utc_minute(earlier.sent.at),
+            escape_keeping_layout(&args_diff(earlier.args, request.args))
+        )
+    });
     format!(
-        "Approve tw upstream call {}?{repeats}\nClass: {class}\nSchema: {schema}\nArgs:\n{}",
+        "Approve tw upstream call {}?{carried_over}{repeats}{changed}\nClass: {class}\nSchema: {schema}\nArgs:\n{}",
         escape_control(&request.target.to_string()),
         escape_keeping_layout(&args)
     )
+}
+
+/// One `-` and one `+` line per argument that differs, each on a line of its own: compact
+/// JSON holds no raw newline, so a value cannot fake another line.
+fn args_diff(old: &Map<String, Value>, new: &Map<String, Value>) -> String {
+    let names: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    let line = |sign: char, name: &String, args: &Map<String, Value>| {
+        let value = args.get(name)?;
+        Some(format!("{sign} {}: {value}", Value::from(name.as_str())))
+    };
+    let lines: Vec<String> = names
+        .into_iter()
+        .filter(|name| old.get(*name) != new.get(*name))
+        .flat_map(|name| [line('-', name, old), line('+', name, new)])
+        .flatten()
+        .collect();
+    lines.join("\n")
 }
 
 /// `YYYY-MM-DD HH:MM UTC`.
@@ -109,6 +141,7 @@ fn prompt_tty(message: &str, flag: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use serde_json::json;
+    use tw_gateway::EarlierWrite;
     use tw_model::{CallId, EarlierSend, RunId, ServerName, Target, ToolName};
 
     use super::*;
@@ -126,6 +159,8 @@ mod tests {
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
             repeats: None,
+            carried_over: false,
+            changed: None,
         };
 
         assert_eq!(
@@ -154,6 +189,8 @@ mod tests {
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
             repeats: Some(&earlier),
+            carried_over: false,
+            changed: None,
         };
 
         assert_eq!(
@@ -162,6 +199,78 @@ mod tests {
              Already sent: run r-1 call c-2 at 2024-02-29 23:59 UTC, with the same arguments. \
              Approving sends it again.\nClass: write\n\
              Schema: unlisted (the server could not be listed)\nArgs:\n{}"
+        );
+    }
+
+    #[test]
+    fn tool_call_message_says_a_write_is_carried_over_from_an_earlier_fork() {
+        let target = Target::Tool {
+            server: ServerName::parse("stripe").unwrap(),
+            tool: ToolName::parse("pay").unwrap(),
+        };
+        let earlier = EarlierSend {
+            run: RunId::parse("r-1").unwrap(),
+            call: CallId::parse("c-2").unwrap(),
+            at: WallMs::new(1_709_251_199_000),
+        };
+        let request = ApprovalRequest {
+            target: &target,
+            args: &serde_json::Map::new(),
+            class: Class::Write,
+            schema: SchemaHash::UNLISTED,
+            repeats: Some(&earlier),
+            carried_over: true,
+            changed: None,
+        };
+
+        assert_eq!(
+            tool_call_message(&request),
+            "Approve tw upstream call stripe.pay?\n\
+             Carried over: sending this write again was chosen when a run was forked. \
+             That choice alone does not send it.\n\
+             Already sent: run r-1 call c-2 at 2024-02-29 23:59 UTC, with the same arguments. \
+             Approving sends it again.\nClass: write\n\
+             Schema: unlisted (the server could not be listed)\nArgs:\n{}"
+        );
+    }
+
+    #[test]
+    fn tool_call_message_shows_what_a_forked_run_changed() {
+        let target = Target::Tool {
+            server: ServerName::parse("stripe").unwrap(),
+            tool: ToolName::parse("pay").unwrap(),
+        };
+        let sent = EarlierSend {
+            run: RunId::parse("r-1").unwrap(),
+            call: CallId::parse("c-2").unwrap(),
+            at: WallMs::new(1_709_251_199_000),
+        };
+        let old = json!({ "to": "a", "sum": 1, "memo": "x" });
+        let new = json!({ "to": "a", "sum": 2, "note\n+": "y\u{202e}\n" });
+        let request = ApprovalRequest {
+            target: &target,
+            args: new.as_object().unwrap(),
+            class: Class::Write,
+            schema: SchemaHash::UNLISTED,
+            repeats: None,
+            carried_over: false,
+            changed: Some(EarlierWrite {
+                sent: &sent,
+                args: old.as_object().unwrap(),
+            }),
+        };
+
+        let message = tool_call_message(&request);
+
+        assert_eq!(
+            message.split_once("\nClass").unwrap().0,
+            "Approve tw upstream call stripe.pay?\n\
+             Looks like an edit of run r-1 call c-2, sent at 2024-02-29 23:59 UTC. \
+             Approving sends this one as well.\n\
+             - \"memo\": \"x\"\n\
+             + \"note\\n+\": \"y\\u{202e}\\n\"\n\
+             - \"sum\": 1\n\
+             + \"sum\": 2"
         );
     }
 

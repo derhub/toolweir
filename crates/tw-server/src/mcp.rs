@@ -47,7 +47,9 @@ other I/O and no timer. Failed calls throw: ToolError (.result holds the reply),
 NotSent, DuplicateBlocked. The answer has the run id and a status. For awaiting_approval ask the \
 user to run `tw approve <run> <call>`, for needs_resolution `tw resolve <run> <call> done|not-done`; \
 the script then continues where it stopped, so do not execute it again. For interrupted ask the \
-user to run the `tw resume <run>` it names; executing again would repeat the writes.";
+user to run the `tw resume <run>` it names; executing again would repeat the writes. \
+With dryRun: true reads are sent and writes are not: `writes` lists each write that would have been \
+sent, and the script gets a stand-in result for it.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +68,8 @@ const fn default_limit() -> u32 {
 #[serde(deny_unknown_fields)]
 struct ExecuteArgs {
     code: String,
+    #[serde(default, rename = "dryRun")]
+    dry_run: bool,
 }
 
 /// The search index of one catalog, valid while the configuration it was built from is.
@@ -172,7 +176,7 @@ impl Server {
         on_own_thread(Some(permit), RUN_LOST, move || async move {
             let gateway = open_gateway(&paths, false)?;
             refuse_plaintext_secrets(&gateway, "script lines", &Value::from(args.code.as_str()))?;
-            script::execute(&sandbox, &gateway, &args.code).await
+            script::execute(&sandbox, &gateway, &args.code, args.dry_run).await
         })
         .await
     }
@@ -236,7 +240,10 @@ impl ServerHandler for Server {
                 EXECUTE,
                 object(json!({
                     "type": "object",
-                    "properties": { "code": { "type": "string" } },
+                    "properties": {
+                        "code": { "type": "string" },
+                        "dryRun": { "type": "boolean", "default": false },
+                    },
                     "required": ["code"],
                     "additionalProperties": false,
                 })),

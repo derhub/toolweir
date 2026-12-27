@@ -8,7 +8,7 @@ use std::process::Command;
 use common::{Fixture, approve, call, events, sandbox};
 use serde_json::{Map, json};
 use tw_gateway::{CallRequest, Delivered, Issue, Verdict};
-use tw_model::{RunId, ServerName, Target, ToolName, Waiting};
+use tw_model::{Mode, RunId, ServerName, Target, ToolName, Waiting};
 use tw_sandbox::{End, GUEST_MODULE, Sandbox};
 
 const CRASH_DIR: &str = "TW_TEST_CRASH_DIR";
@@ -220,7 +220,11 @@ async fn resume_divergence_stops() {
     // The log of a run whose script calls write_once holds a read_thing call instead.
     let run: RunId = {
         let handle = gateway
-            .start_script(r#"return await tw.call("fake.write_once");"#, GUEST_MODULE)
+            .start_script(
+                r#"return await tw.call("fake.write_once");"#,
+                GUEST_MODULE,
+                Mode::Live,
+            )
             .unwrap();
         let request = CallRequest {
             target: Target::Tool {

@@ -107,6 +107,7 @@ fn ledger_not_sent_write_may_be_reserved_again() {
     let not_sent = Body::Effect(EffectEvent::Completed {
         reason: None,
         will_retry: false,
+        issued: None,
         call: call_id("c1"),
         outcome: Outcome::NotSent,
     });
@@ -180,6 +181,7 @@ fn not_sent_after_unknown_is_refused_and_blocks_resend() {
     let not_sent = Body::Effect(EffectEvent::Completed {
         reason: None,
         will_retry: false,
+        issued: None,
         call: call_id("c1"),
         outcome: Outcome::NotSent,
     });

@@ -10,7 +10,7 @@ use tw_gateway::{
     ApprovalRequest, Approver, CallRequest, Delivered, Gateway, Recovered, ServersFile, Verdict,
 };
 use tw_model::{
-    Body, CallId, DigestKey, EffectEvent, EffectKey, MasterKey, Resolution, Resolver, RunId,
+    Body, CallId, DigestKey, EffectEvent, EffectKey, MasterKey, Mode, Resolution, Resolver, RunId,
     SchemaHash, SecretName, ServerName, Target, ToolName, UnknownCause, Waiting,
 };
 use tw_policy::Policy;
@@ -466,7 +466,7 @@ async fn approved_script_write_is_retried_and_its_result_replayed() {
         label: None,
     };
     let gw = fx.gateway(&policy);
-    let run = gw.start_script("s", b"guest").unwrap();
+    let run = gw.start_script("s", b"guest", Mode::Live).unwrap();
     let _ = gw.invoke(&run, request()).await.unwrap();
     gw.suspend(&run, Waiting::Approval(c1())).unwrap();
     gw.decide(&gw.pending_approval(&run.run, &c1()).unwrap(), true)
@@ -501,7 +501,7 @@ async fn not_done_call_is_sent_as_the_recorded_attempt_on_resume() {
         label: None,
     };
     let gw = fx.gateway(&policy);
-    let run = gw.start_script("s", b"guest").unwrap();
+    let run = gw.start_script("s", b"guest", Mode::Live).unwrap();
     let _ = gw.invoke(&run, request()).await.unwrap();
     gw.suspend(&run, Waiting::Resolution(c1())).unwrap();
     gw.resolve(&run.run, &c1(), Verdict::NotDone).unwrap();

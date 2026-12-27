@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
-use tw_gateway::{Gateway, GatewayError};
-use tw_model::{ModuleHash, RunId, Waiting};
+use tw_gateway::{ForkRequest, ForkedRun, Gateway, GatewayError, RunHandle};
+use tw_model::{Mode, ModuleHash, RunId, Waiting};
 use wasmtime::{Engine, Module};
 
 pub use determinism::{FUEL_BUDGET, SCRIPT_MEMORY};
@@ -105,9 +105,46 @@ impl Sandbox {
     /// Runs `source` as a new run until it ends or suspends. Every error after the run
     /// has started is [`SandboxError::Interrupted`], which names it.
     pub async fn execute(&self, gateway: &Gateway, source: &str) -> Result<Report, SandboxError> {
+        self.start(gateway, source, Mode::Live).await
+    }
+
+    /// [`Self::execute`] that sends reads but no write: each write is recorded with a
+    /// stand-in result.
+    pub async fn dry_run(&self, gateway: &Gateway, source: &str) -> Result<Report, SandboxError> {
+        self.start(gateway, source, Mode::DryRun).await
+    }
+
+    async fn start(
+        &self,
+        gateway: &Gateway,
+        source: &str,
+        mode: Mode,
+    ) -> Result<Report, SandboxError> {
         let module = self.compile(&self.current)?;
-        let run = gateway.start_script(source, &self.current)?;
-        runtime::drive(self, gateway, &run, source, module)
+        let run = gateway.start_script(source, &self.current, mode)?;
+        self.drive_new(gateway, &run, source, module).await
+    }
+
+    /// Forks a run, whichever module it recorded, and runs the fork on the module new runs
+    /// use. Errors are as in [`Self::execute`].
+    pub async fn fork(
+        &self,
+        gateway: &Gateway,
+        request: &ForkRequest<'_>,
+    ) -> Result<Report, SandboxError> {
+        let module = self.compile(&self.current)?;
+        let ForkedRun { handle, source } = gateway.fork_script(request, &self.current).await?;
+        self.drive_new(gateway, &handle, &source, module).await
+    }
+
+    async fn drive_new(
+        &self,
+        gateway: &Gateway,
+        run: &RunHandle,
+        source: &str,
+        module: Module,
+    ) -> Result<Report, SandboxError> {
+        runtime::drive(self, gateway, run, source, module)
             .await
             .map_err(|err| SandboxError::Interrupted {
                 run: run.run.clone(),

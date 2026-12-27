@@ -61,6 +61,7 @@ pub fn run_started(lineage: &LineageId) -> Body {
         seed: Seed::from_bytes([0; 32]),
         policy: PolicyHash::of(b""),
         lineage: lineage.clone(),
+        origin: None,
     }
 }
 
@@ -117,6 +118,7 @@ pub fn completed_ok(call: &str) -> Body {
     Body::Effect(EffectEvent::Completed {
         reason: None,
         will_retry: false,
+        issued: None,
         call: call_id(call),
         outcome: tw_model::Outcome::Ok(BlobRef::new(0)),
     })
@@ -126,6 +128,7 @@ pub fn completed_not_sent(call: &str) -> Body {
     Body::Effect(EffectEvent::Completed {
         reason: None,
         will_retry: false,
+        issued: None,
         call: call_id(call),
         outcome: tw_model::Outcome::NotSent,
     })

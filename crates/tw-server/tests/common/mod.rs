@@ -164,6 +164,18 @@ impl Home {
         std::fs::write(&path, policy + slot).unwrap();
     }
 
+    /// Adds `fake.<tool>` to `policy.toml` as a read that needs approval.
+    pub fn ask_before_read(&self, tool: &str) {
+        let path = self.dir.path().join("policy.toml");
+        let schema =
+            tw_model::SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}));
+        let entry = format!(
+            "[server.fake.tool.{tool}]\nclass = \"read\"\ndecision = \"approve\"\nschema = \"{schema}\"\n"
+        );
+        let policy = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, policy + &entry).unwrap();
+    }
+
     /// `tw mcp <args>` with piped stdio.
     pub fn mcp(&self, args: &[&str], env: &[(&str, &str)]) -> Mcp {
         self.mcp_writing_to(Stdio::piped(), args, env)

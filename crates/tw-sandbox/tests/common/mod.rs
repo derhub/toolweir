@@ -143,6 +143,7 @@ fn describe(body: &Body) -> String {
         EffectEvent::ApprovalDecided { .. } => "approval_decided",
         EffectEvent::Intended { .. } => "intended",
         EffectEvent::Completed { .. } => "completed",
+        EffectEvent::Reused { .. } => "reused",
         EffectEvent::Unknown { .. } => "unknown",
         EffectEvent::Resolved { .. } => "resolved",
     };
