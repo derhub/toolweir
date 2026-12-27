@@ -1,7 +1,9 @@
 //! The `tw` commands. Every command but `secret set` first recovers calls a crashed
-//! process left `Intended` and, unless it starts or continues a dry run, settles unknown
-//! writes as far as policy allows. Shown text has control and hidden characters escaped
-//! (behaviour of the legacy `src/store/workflows.rs` `escape_control`).
+//! process left `Intended`. Those that neither send a call the user asked for, carry out
+//! the user's decision about a write, nor belong to a dry run then settle unknown writes as
+//! far as policy allows. Shown
+//! text has control and hidden characters escaped (behaviour of the legacy
+//! `src/store/workflows.rs` `escape_control`).
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -13,8 +15,8 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tw_gateway::{
-    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, Recovered, ServersFile,
-    Verdict,
+    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, Recovered, RollbackRequest,
+    ServersFile, Verdict,
 };
 use tw_model::{
     Body, CallId, LineageId, Mode, RunId, SecretName, ServerName, StepLabel, Target, ToolName,
@@ -130,6 +132,24 @@ enum GatewayCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Reverse the writes a run sent, last completed first, with the compensators policy
+    /// declares. Halts at the first one that does not succeed. Nothing is sent before every
+    /// write has a compensator or a decision; an unfinished run ends.
+    Rollback {
+        run: String,
+        /// Call the compensator of these writes again after a try that did not succeed.
+        #[arg(long, value_name = "CALL", num_args = 1..)]
+        retry: Vec<String>,
+        /// Leave these writes as they are.
+        #[arg(long, value_name = "CALL", num_args = 1..)]
+        skip: Vec<String>,
+        /// These writes were reversed by other means.
+        #[arg(long, value_name = "CALL", num_args = 1..)]
+        compensated: Vec<String>,
+        /// Approve every compensator without a prompt. A policy deny still holds.
+        #[arg(long)]
+        approve: bool,
+    },
     /// Serve `search` and `execute` to an agent over MCP, on stdio by default.
     Mcp {
         /// Serve Streamable HTTP at `http://<addr>/mcp` instead. Clients authenticate
@@ -207,7 +227,10 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         } => return secret_set(&open_vault(&paths)?, &SecretName::parse(&name)?),
         Command::Gateway(command) => command,
     };
-    let preapproved = matches!(command, GatewayCommand::Call { approve: true, .. });
+    let preapproved = matches!(
+        command,
+        GatewayCommand::Call { approve: true, .. } | GatewayCommand::Rollback { approve: true, .. }
+    );
     let gateway = open_gateway(&paths, preapproved)?;
     for recovered in gateway.recover().await? {
         note(&format!("recovered {}", recovered_line(&recovered)));
@@ -220,8 +243,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         _ => None,
     };
     let deciding = deciding.as_ref().map(|(run, call)| (run, call));
-    // Settling can send a write again, and a dry run sends none.
-    if !is_dry_run(&gateway, &command)? {
+    if settles_unknowns(&gateway, &command)? {
         gateway
             .settle_unknowns(deciding, |settled| note(&settled_line(&settled)))
             .await?;
@@ -302,6 +324,21 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let report = script::sandbox()?.fork(&gateway, &request).await?;
             Ok(script::print_fork(&gateway, &report))
         }
+        GatewayCommand::Rollback {
+            run,
+            retry,
+            skip,
+            compensated,
+            ..
+        } => {
+            let request = RollbackRequest {
+                run: &RunId::parse(&run)?,
+                retry: &call_ids(&retry)?,
+                skip: &call_ids(&skip)?,
+                compensated: &call_ids(&compensated)?,
+            };
+            rollback(&gateway, &request).await
+        }
         GatewayCommand::Mcp {
             http,
             allow_non_loopback,
@@ -314,26 +351,32 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// Whether `command` starts or continues a dry run.
-fn is_dry_run(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Result<bool> {
+/// Whether `command` first settles unknown writes, which can send one again. Not when the
+/// user is deciding about a sent write: the decision is made on what they were shown, and a
+/// resend could apply, or reverse, the write a second time. `resolve` names its write, so
+/// only that one is left alone. Not before `call` either: it may be the same write as a lost
+/// one, which its approval prompt then names. A dry run sends no write.
+fn settles_unknowns(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Result<bool> {
     let run = match command {
-        GatewayCommand::Fork { dry_run, .. } => return Ok(*dry_run),
-        GatewayCommand::Resolve { run, .. }
-        | GatewayCommand::Approve { run, .. }
-        | GatewayCommand::Deny { run, .. }
-        | GatewayCommand::Resume { run } => RunId::parse(run)?,
-        GatewayCommand::Call { .. } | GatewayCommand::Runs { .. } | GatewayCommand::Mcp { .. } => {
-            return Ok(false);
+        GatewayCommand::Approve { .. }
+        | GatewayCommand::Call { .. }
+        | GatewayCommand::Deny { .. }
+        | GatewayCommand::Fork { .. }
+        | GatewayCommand::Rollback { .. } => return Ok(false),
+        GatewayCommand::Runs { .. } | GatewayCommand::Mcp { .. } => {
+            return Ok(true);
         }
+        GatewayCommand::Resolve { run, .. } | GatewayCommand::Resume { run } => RunId::parse(run)?,
     };
     let events = gateway.store().read_run(&run)?;
-    Ok(matches!(
+    let is_dry_run = matches!(
         events.first().map(|event| &event.body),
         Some(Body::RunStarted {
             mode: Mode::DryRun,
             ..
         })
-    ))
+    );
+    Ok(!is_dry_run)
 }
 
 fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
@@ -508,6 +551,49 @@ async fn call(
     Ok(exit)
 }
 
+async fn rollback(gateway: &Gateway, request: &RollbackRequest<'_>) -> anyhow::Result<ExitCode> {
+    let run = request.run;
+    let done = gateway.rollback(request).await?;
+    for left in &done.left {
+        note(&format!("not reversed: call={} {}", left.call, left.reason));
+    }
+    let by = done
+        .run
+        .map_or_else(String::new, |by| format!(" rollback={by}"));
+    for call in &done.compensated {
+        println!("compensated run={run} call={call}");
+    }
+    let Some(stuck) = done.stuck else {
+        println!("rolled_back run={run}{by}");
+        return Ok(ExitCode::SUCCESS);
+    };
+    let call = &stuck.call;
+    let outcome = outcome_text(&stuck.outcome);
+    println!("compensation_stuck run={run} call={call}{by} outcome={outcome}");
+    if let Delivered::Unknown { call: sent_as, .. } = &stuck.outcome {
+        note(&format!(
+            "The upstream may have applied the compensator. Check it, run: tw resolve{} {sent_as} done|not-done, then roll back again.",
+            by.replace(" rollback=", " ")
+        ));
+        return Ok(ExitCode::from(EXIT_UNKNOWN));
+    }
+    match &stuck.outcome {
+        Delivered::ToolError { result, .. } => {
+            println!("{}", escape_keeping_layout(&format!("{result:#}")));
+        }
+        Delivered::NotSent { reason, .. } => note(&escape_control(reason)),
+        _ => {}
+    }
+    note(&format!(
+        "Nothing was sent for the writes before it. To go on, run: tw rollback {run} --retry {call}, or --skip or --compensated instead of --retry."
+    ));
+    Ok(ExitCode::FAILURE)
+}
+
+fn call_ids(raw: &[String]) -> anyhow::Result<Vec<CallId>> {
+    Ok(raw.iter().map(CallId::parse).collect::<Result<_, _>>()?)
+}
+
 /// The edited script of a fork; like one an agent executes, it may not hold a secret.
 fn read_script(gateway: &Gateway, path: &Path) -> anyhow::Result<String> {
     let source =
@@ -639,7 +725,15 @@ fn settled_line(settled: &Recovered) -> String {
 }
 
 fn recovered_line(recovered: &Recovered) -> String {
-    let outcome = match &recovered.outcome {
+    let outcome = outcome_text(&recovered.outcome);
+    escape_control(&format!(
+        "run={} call={} {outcome}",
+        recovered.run, recovered.call
+    ))
+}
+
+fn outcome_text(outcome: &Delivered) -> String {
+    match outcome {
         Delivered::Unknown { cause, .. } => format!("unknown cause={}", cause_name(*cause)),
         Delivered::Ok { .. } => "ok".to_owned(),
         Delivered::ToolError { .. } => "tool_error".to_owned(),
@@ -648,11 +742,7 @@ fn recovered_line(recovered: &Recovered) -> String {
         Delivered::AwaitingApproval { .. } => "awaiting_approval".to_owned(),
         Delivered::DuplicateBlocked { .. } => "duplicate_blocked".to_owned(),
         Delivered::LabelArgsChanged { .. } => "label_args_changed".to_owned(),
-    };
-    escape_control(&format!(
-        "run={} call={} {outcome}",
-        recovered.run, recovered.call
-    ))
+    }
 }
 
 /// Prints a line for whoever reads stderr. That reader may be gone, for a server when its

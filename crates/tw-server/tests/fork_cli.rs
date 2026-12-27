@@ -139,7 +139,41 @@ fn edited_script_shows_the_change_it_asks_about() {
     assert_eq!(change[1..], [r#"- "n": 1"#, r#"+ "n": 2"#]);
 }
 
-/// Any other command would resend the unknown `keyed_write` under its key first.
+#[test]
+fn fork_does_not_resend_the_unknown_write_it_decides_about() {
+    for decision in ["--rerun", "--keep"] {
+        let home = Home::fake_env(r#"UNDO = "{dir}/undo""#, "");
+        home.decide(&[("write_once", "allow"), ("undo_thing", "allow")]);
+        home.resend_by_key("undo_thing");
+        home.undo_fails("thing-1 die");
+        let run = executed(
+            &home,
+            r#"
+                await tw.call("fake.write_once", {});
+                await tw.call("fake.undo_thing", { id: "thing-1" });
+            "#,
+        );
+        let sent = home.call_log();
+        home.undo_fails("");
+
+        let forked = home.tw(&["fork", &run, "--at", "c-1", decision, "c-2"]);
+
+        assert_eq!(
+            (forked.status.code(), stderr(&forked), home.call_log()),
+            (
+                Some(1),
+                format!(
+                    "tw: run {run} cannot be forked: the outcome of c-2 (fake.undo_thing) is \
+                     unknown; settle it first with tw resolve {run} <call> done|not-done\n"
+                ),
+                sent,
+            ),
+            "{decision}"
+        );
+    }
+}
+
+/// `runs list` at the end would have resent the unknown `keyed_write` under its key.
 #[test]
 fn dry_runs_do_not_resend_unknown_writes() {
     let home = Home::fake_env(r#"APPLIED = "{dir}/applied""#, "");

@@ -335,12 +335,20 @@ pub enum StepKey {
         args: ArgsDigest,
         nth: u32,
     },
+    /// The compensator of the write `of`. Its effect key does not depend on `target`, so
+    /// every try to reverse one write is an attempt of the same step.
+    Compensation {
+        target: Target,
+        of: EffectKey,
+    },
 }
 
 impl StepKey {
     pub fn target(&self) -> &Target {
         match self {
-            Self::Labeled { target, .. } | Self::Derived { target, .. } => target,
+            Self::Labeled { target, .. }
+            | Self::Derived { target, .. }
+            | Self::Compensation { target, .. } => target,
         }
     }
 
@@ -357,6 +365,10 @@ impl StepKey {
                 inner.insert("nth".to_owned(), Value::from(*nth));
                 inner.insert("target".to_owned(), target_json(target));
                 "derived"
+            }
+            Self::Compensation { of, .. } => {
+                inner.insert("of".to_owned(), Value::String(of.to_string()));
+                "compensation"
             }
         };
         let mut outer = Map::new();

@@ -1,4 +1,4 @@
-//! Terminal approval for `tw call` and `tw approve`. Adapted from the legacy `src/promotion/approval.rs`
+//! Terminal approval for `tw call`, `tw rollback`, and `tw approve`. Adapted from the legacy `src/promotion/approval.rs`
 //! (`tool_call_message`, `prompt_tty`), TTY only: without a terminal on stdin the call
 //! is declined, so nothing is approved by piping an answer in.
 
@@ -12,7 +12,7 @@ use tw_model::{Class, SchemaHash, WallMs};
 use crate::cli::{escape_control, escape_keeping_layout};
 
 pub(crate) struct TerminalApprover {
-    /// `tw call --approve`: the user approved the arguments on the command line.
+    /// `--approve` of `tw call` or `tw rollback`: the user approved on the command line.
     pub(crate) preapproved: bool,
 }
 

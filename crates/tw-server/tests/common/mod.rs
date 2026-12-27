@@ -158,10 +158,23 @@ impl Home {
     /// `policy.toml` that sends `keyed_write` without asking and resends it by its key.
     pub fn allow_keyed_write(&self) {
         self.decide(&[("keyed_write", "allow")]);
+        self.resend_by_key("keyed_write");
+    }
+
+    /// Declares an upstream key for `fake.<tool>`, which [`Self::decide`] has put in
+    /// `policy.toml`.
+    pub fn resend_by_key(&self, tool: &str) {
         let path = self.dir.path().join("policy.toml");
         let policy = std::fs::read_to_string(&path).unwrap();
-        let slot = "upstream_key = { arg = \"/key\", window_hours = 24 }\n";
-        std::fs::write(&path, policy + slot).unwrap();
+        let entry = format!("[server.fake.tool.{tool}]\n");
+        assert!(policy.contains(&entry), "{policy}");
+        let keyed = format!("{entry}upstream_key = {{ arg = \"/key\", window_hours = 24 }}\n");
+        std::fs::write(&path, policy.replace(&entry, &keyed)).unwrap();
+    }
+
+    /// Which `undo_thing` calls fail, as lines of the fixture's UNDO file.
+    pub fn undo_fails(&self, how: &str) {
+        std::fs::write(self.dir.path().join("undo"), how).unwrap();
     }
 
     /// Adds `fake.<tool>` to `policy.toml` as a read that needs approval.

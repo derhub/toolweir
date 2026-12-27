@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use tw_model::{Class, Decision, PolicyHash, SchemaHash, SecretName, ServerName, Target, ToolName};
 
-use crate::template::misplaced_reference;
+use crate::template::{misplaced_reference, secret_reference};
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
@@ -81,7 +81,7 @@ pub struct UpstreamKeySlot {
 }
 
 /// A call whose `args` values may be `$args/...` or `$result/...` JSON Pointers. A reference
-/// is a whole value; one inside other text is refused.
+/// is a whole value; one inside other text, or one that would name a secret, is refused.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallTemplate {
@@ -193,12 +193,17 @@ fn slot_pointer<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error>
 
 fn template_args<'de, D: Deserializer<'de>>(input: D) -> Result<toml::Table, D::Error> {
     let args = toml::Table::deserialize(input)?;
-    match misplaced_reference(&args) {
-        None => Ok(args),
-        Some(text) => Err(D::Error::custom(format!(
+    if let Some(text) = misplaced_reference(&args) {
+        return Err(D::Error::custom(format!(
             "args text {text:?} would be sent as written; a reference such as \"$args/title\" must be a whole value"
-        ))),
+        )));
     }
+    if let Some(text) = secret_reference(&args) {
+        return Err(D::Error::custom(format!(
+            "args text {text:?} would name a secret; write the name of the secret itself"
+        )));
+    }
+    Ok(args)
 }
 
 fn result_pointer<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {

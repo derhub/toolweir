@@ -176,6 +176,13 @@ pub enum EffectEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_attempt: Option<u32>,
     },
+    /// What a rollback does about one write another run sent. The write counts as stuck from
+    /// here until its compensator is done.
+    CompensationFor {
+        call: CallId,
+        compensates: (RunId, CallId),
+        by: Compensation,
+    },
 }
 
 impl EffectEvent {
@@ -188,7 +195,8 @@ impl EffectEvent {
             | Self::Completed { call, .. }
             | Self::Reused { call, .. }
             | Self::Unknown { call, .. }
-            | Self::Resolved { call, .. } => call,
+            | Self::Resolved { call, .. }
+            | Self::CompensationFor { call, .. } => call,
         }
     }
 }
@@ -250,6 +258,18 @@ pub struct EarlierSend {
     pub call: CallId,
     /// When that write last changed state.
     pub at: WallMs,
+}
+
+/// How a write is dealt with by a rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compensation {
+    /// The compensator policy declares is called; its own `Intended` follows.
+    Call,
+    /// The user reversed the write by other means.
+    User,
+    /// The user leaves the write as it is.
+    Skipped,
 }
 
 /// How an `Unknown` call was settled.

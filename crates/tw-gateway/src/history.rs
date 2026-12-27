@@ -166,6 +166,8 @@ impl Gateway {
                     outcome, reason, ..
                 } => Some(Ending::Outcome(*outcome, *reason)),
                 EffectEvent::Reused { outcome, .. } => Some(Ending::Outcome(*outcome, None)),
+                // Only a rollback logs it, and a rollback is never replayed.
+                EffectEvent::CompensationFor { .. } => return Err(corrupt()),
                 EffectEvent::Unknown { cause, .. } => {
                     call.state = PastState::Unknown(event.at, *cause);
                     endings.remove(&id);
@@ -220,7 +222,8 @@ impl Gateway {
             }
             EffectEvent::ApprovalDecided { .. }
             | EffectEvent::Unknown { .. }
-            | EffectEvent::Resolved { .. } => None,
+            | EffectEvent::Resolved { .. }
+            | EffectEvent::CompensationFor { .. } => None,
         }
     }
 

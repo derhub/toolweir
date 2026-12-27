@@ -21,7 +21,7 @@ pub struct Fixture {
 }
 
 /// A script run suspends for approval; asking the terminal instead is a bug.
-struct NeverAsked;
+pub struct NeverAsked;
 
 impl Approver for NeverAsked {
     fn approve(&self, _: &ApprovalRequest<'_>) -> bool {
@@ -50,23 +50,24 @@ impl Fixture {
         allowed: &[&str],
         more_servers: &str,
     ) -> Gateway {
+        self.gateway_of(servers, &allow(allowed), more_servers, NeverAsked)
+    }
+
+    /// A gateway with the given `policy.toml` and `approver`.
+    pub fn gateway_of(
+        &self,
+        servers: &[(&str, f32)],
+        policy: &str,
+        more_servers: &str,
+        approver: impl Approver + 'static,
+    ) -> Gateway {
         let servers: String = servers
             .iter()
             .map(|(name, slow)| {
                 format!(
-                    "[servers.{name}]\ntransport = \"stdio\"\ncommand = \"python3\"\nargs = [{FAKE_MCP:?}]\nenv = {{ CALL_LOG = {:?}, SLOW_SECONDS = \"{slow}\" }}\n",
-                    self.call_log.to_str().unwrap()
-                )
-            })
-            .collect();
-        let policy: String = allowed
-            .iter()
-            .map(|target| {
-                let (server, tool) = target.split_once('.').unwrap();
-                let schema =
-                    SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}));
-                format!(
-                    "[server.{server}.tool.{tool}]\nclass = \"write\"\ndecision = \"allow\"\nschema = \"{schema}\"\n"
+                    "[servers.{name}]\ntransport = \"stdio\"\ncommand = \"python3\"\nargs = [{FAKE_MCP:?}]\nenv = {{ CALL_LOG = {:?}, SLOW_SECONDS = \"{slow}\", UNDO = {:?} }}\n",
+                    self.call_log.to_str().unwrap(),
+                    self.dir.join("undo").to_str().unwrap(),
                 )
             })
             .collect();
@@ -76,19 +77,23 @@ impl Fixture {
             self.dir.join("keys.lock"),
             SecretsFile::default(),
         );
-        let digest = || DigestKey::from_bytes([9; 32]);
         Gateway::new(
-            Store::open(
-                &self.dir.join("tw.db"),
-                &MasterKey::from_bytes([8; 32]),
-                &digest(),
-            )
-            .unwrap(),
+            self.store(),
             ServersFile::parse(&(servers + more_servers)).unwrap(),
-            Policy::parse(&policy).unwrap(),
-            digest(),
+            Policy::parse(policy).unwrap(),
+            DigestKey::from_bytes([9; 32]),
             vault,
-            Box::new(NeverAsked),
+            Box::new(approver),
+        )
+        .unwrap()
+    }
+
+    /// Another connection to the store every gateway of this fixture uses.
+    pub fn store(&self) -> Store {
+        Store::open(
+            &self.dir.join("tw.db"),
+            &MasterKey::from_bytes([8; 32]),
+            &DigestKey::from_bytes([9; 32]),
         )
         .unwrap()
     }
@@ -101,6 +106,21 @@ impl Fixture {
             .map(ToOwned::to_owned)
             .collect()
     }
+}
+
+/// `policy.toml` that sends the writes `allowed` without approval.
+fn allow(allowed: &[&str]) -> String {
+    allowed
+            .iter()
+            .map(|target| {
+                let (server, tool) = target.split_once('.').unwrap();
+                let schema =
+                    SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}));
+                format!(
+                    "[server.{server}.tool.{tool}]\nclass = \"write\"\ndecision = \"allow\"\nschema = \"{schema}\"\n"
+                )
+            })
+            .collect()
 }
 
 pub fn sandbox() -> Sandbox {
@@ -146,6 +166,7 @@ fn describe(body: &Body) -> String {
         EffectEvent::Reused { .. } => "reused",
         EffectEvent::Unknown { .. } => "unknown",
         EffectEvent::Resolved { .. } => "resolved",
+        EffectEvent::CompensationFor { .. } => "compensation_for",
     };
     format!("{kind} {}", effect.call())
 }

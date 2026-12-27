@@ -58,6 +58,7 @@ impl Gateway {
             module: Some(module),
             mode,
             fork: None,
+            supersedes: None,
         };
         self.start(None, &start)
     }
@@ -83,13 +84,18 @@ impl Gateway {
         // Read again: only the holder of the epoch may append, so this is final.
         let events = self.store.borrow().read_run(run)?;
         let recorded = self.unfinished_start(run, &events)?;
+        self.check_kept(run, &events)?;
         let module = self.store.borrow().module(&recorded.runtime)?;
         let module = module.ok_or_else(|| GatewayError::NotReplayable {
             run: run.clone(),
             reason: "its guest module is not in the store",
         })?;
         let fork = match &recorded.origin {
-            Some(origin) => Some(RefCell::new(self.fork_plan(origin)?)),
+            Some(origin) => {
+                let plan = self.fork_plan(origin)?;
+                self.check_plan(&plan)?;
+                Some(RefCell::new(plan))
+            }
             None => None,
         };
         let history = self.history(run, &events)?;

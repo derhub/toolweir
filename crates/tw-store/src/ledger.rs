@@ -176,6 +176,37 @@ pub(crate) fn set_state(
     Ok(changed == 1)
 }
 
+/// Moves the applied write `(run, call)` to what a rollback did about it; false when it has
+/// no write that was applied and is not compensated.
+pub(crate) fn set_compensation(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    call: &CallId,
+    to: EffectState,
+    at: WallMs,
+) -> Result<bool, StoreError> {
+    let changed = tx.execute(
+        "UPDATE effects SET state = ?1, at = ?2
+         WHERE run = ?3 AND call = ?4 AND state IN ('done','comp_stuck')",
+        params![to.as_str(), at.get(), run.as_str(), call.as_str()],
+    )?;
+    Ok(changed == 1)
+}
+
+/// The compensator of the write `of` was applied, whatever the user said of the write since.
+pub(crate) fn compensated(
+    tx: &Transaction<'_>,
+    of: &EffectKey,
+    at: WallMs,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE effects SET state = 'compensated', at = ?1
+         WHERE effect_key = ?2 AND state IN ('done','comp_stuck')",
+        params![at.get(), of.as_bytes()],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// The send [`Store::append_send`] would hold a write of `run` back for.
     pub fn earlier_send(
@@ -185,6 +216,30 @@ impl Store {
         check: RepeatCheck<'_>,
     ) -> Result<Option<EarlierSend>, StoreError> {
         earlier_send(&self.conn, content, run, check)
+    }
+
+    /// The ledger row of the write `(run, call)` that was, or may have been, applied.
+    pub fn applied_effect(
+        &self,
+        run: &RunId,
+        call: &CallId,
+    ) -> Result<Option<EffectRow>, StoreError> {
+        let effect: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT effect_key FROM effects
+                 WHERE run = ?1 AND call = ?2 AND state NOT IN ('not_sent','not_done')",
+                params![run.as_str(), call.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(effect) = effect else {
+            return Ok(None);
+        };
+        let effect: [u8; 32] = effect
+            .try_into()
+            .map_err(|bytes: Vec<u8>| corrupt("effect key", format!("{bytes:?}")))?;
+        self.effect(&EffectKey::from_bytes(effect))
     }
 
     pub fn effect(&self, effect: &EffectKey) -> Result<Option<EffectRow>, StoreError> {

@@ -4,8 +4,8 @@
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use tw_model::{
-    Body, CallId, Class, EarlierSend, EffectEvent, EffectKey, Event, LineageId, MODEL_VERSION,
-    Outcome, Resolution, Resolver, RunEnd, RunId, Seq, StepKey, WallMs,
+    Body, CallId, Class, Compensation, EarlierSend, EffectEvent, EffectKey, Event, LineageId,
+    MODEL_VERSION, Outcome, Resolution, Resolver, RunEnd, RunId, Seq, StepKey, WallMs,
 };
 
 use crate::lease::{self, Epoch};
@@ -35,20 +35,35 @@ impl Store {
         epoch: Epoch,
         body: Body,
     ) -> Result<Appended, StoreError> {
-        self.append_checked(run, epoch, body, None)
+        self.append_checked(run, epoch, body, None, None)
+    }
+
+    /// Appends what `run`, a rollback, does about a write of the run it `reverses`, while
+    /// that run is still held under the given epoch.
+    pub fn append_compensation(
+        &mut self,
+        run: &RunId,
+        epoch: Epoch,
+        body: Body,
+        reverses: (&RunId, Epoch),
+    ) -> Result<Appended, StoreError> {
+        self.append_checked(run, epoch, body, None, Some(reverses))
     }
 
     /// Appends the `Intended` of a new send. A write whose content another run sent is
     /// held back per `check`, in the transaction that reserves it, so of two runs racing
-    /// to send the same content one sees the other.
+    /// to send the same content one sees the other. A compensator names the run it `reverses`
+    /// a write of and is refused, in the same transaction, once that run is no longer held
+    /// under the given epoch: whoever holds it now may have decided otherwise.
     pub fn append_send(
         &mut self,
         run: &RunId,
         epoch: Epoch,
         body: Body,
         check: RepeatCheck<'_>,
+        reverses: Option<(&RunId, Epoch)>,
     ) -> Result<Appended, StoreError> {
-        self.append_checked(run, epoch, body, Some(check))
+        self.append_checked(run, epoch, body, Some(check), reverses)
     }
 
     fn append_checked(
@@ -57,11 +72,15 @@ impl Store {
         epoch: Epoch,
         body: Body,
         check: Option<RepeatCheck<'_>>,
+        reverses: Option<(&RunId, Epoch)>,
     ) -> Result<Appended, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         lease::check_epoch(&tx, run, epoch)?;
+        if let Some((target, held_under)) = reverses {
+            lease::check_epoch(&tx, target, held_under)?;
+        }
         let at = now();
         if let Reservation::DuplicateBlocked = project(&tx, run, at, &body)? {
             return Ok(Appended::DuplicateBlocked);
@@ -81,8 +100,8 @@ impl Store {
         Ok(Appended::Recorded(event))
     }
 
-    /// Appends the `RunStarted` of the fork `run` and ends its unfinished `parent` as
-    /// superseded by it, in one transaction, so never both can go on or neither.
+    /// Appends the `RunStarted` of `run`, a fork or a rollback of the unfinished `parent`,
+    /// and ends `parent` as superseded by it, in one transaction, so never both can go on or neither.
     pub fn append_superseding(
         &mut self,
         run: &RunId,
@@ -183,6 +202,22 @@ impl Store {
              WHERE calls.state = 'unknown' AND class = 'write' AND ended_at IS NULL
              ORDER BY run, call",
         )
+    }
+
+    /// Whether a rollback ever set out to call the compensator of the write `(run, call)`,
+    /// whatever was decided about that write since.
+    pub fn compensation_tried(&self, run: &RunId, call: &CallId) -> Result<bool, StoreError> {
+        // A rollback runs in the lineage of the run it reverses.
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM events JOIN runs USING (run)
+                 WHERE lineage = (SELECT lineage FROM runs WHERE run = ?1)
+                   AND json_extract(body, '$.effect.compensation_for.by') = 'call'
+                   AND json_extract(body, '$.effect.compensation_for.compensates[0]') = ?1
+                   AND json_extract(body, '$.effect.compensation_for.compensates[1]') = ?2)",
+            params![run.as_str(), call.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
     fn calls_where(&self, sql: &str) -> Result<Vec<(RunId, CallId)>, StoreError> {
@@ -411,6 +446,29 @@ fn project_effect(
             )?;
             return moved(tx, denied, run, call, "denied");
         }
+        EffectEvent::CompensationFor {
+            compensates: (of_run, of_call),
+            by,
+            ..
+        } => {
+            // Set before the compensator is sent and lifted only by its success, so whatever
+            // else becomes of it leaves the write stuck.
+            let to = match by {
+                Compensation::Call => EffectState::CompStuck,
+                Compensation::User => EffectState::Compensated,
+                // That it was tried stays in the log: `Store::compensation_tried`.
+                Compensation::Skipped => EffectState::Done,
+            };
+            if ledger::set_compensation(tx, of_run, of_call, to, at)? {
+                return Ok(Reservation::Reserved);
+            }
+            return Err(StoreError::InvalidTransition {
+                run: of_run.clone(),
+                call: of_call.clone(),
+                from: EffectState::Done.as_str(),
+                to: to.as_str(),
+            });
+        }
         EffectEvent::Completed { outcome, .. } => match outcome {
             Outcome::Ok(_) => EffectState::Done,
             Outcome::ToolError(_) => EffectState::Error,
@@ -443,14 +501,14 @@ fn project_effect(
         from: from.as_str(),
         to: state.as_str(),
     };
-    let class: Option<Option<String>> = tx
+    let found: Option<(Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT class FROM calls WHERE run = ?1 AND call = ?2 AND state = ?3",
+            "SELECT class, step FROM calls WHERE run = ?1 AND call = ?2 AND state = ?3",
             params![run.as_str(), call.as_str(), from.as_str()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(class) = class else {
+    let Some((class, step)) = found else {
         return Err(refused());
     };
     tx.execute(
@@ -461,6 +519,12 @@ fn project_effect(
         && !ledger::set_state(tx, run, call, from, state, at)?
     {
         return Err(refused());
+    }
+    if state == EffectState::Done
+        && let Some(step) = step
+        && let StepKey::Compensation { of, .. } = serde_json::from_str(&step)?
+    {
+        ledger::compensated(tx, &of, at)?;
     }
     Ok(Reservation::Reserved)
 }

@@ -1,0 +1,229 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::*;
+
+/// A home whose run made two things, each reversible by `undo_thing`.
+fn two_things() -> (Home, String) {
+    let home = Home::fake_env(r#"UNDO = "{dir}/undo""#, "");
+    home.decide(&[("undo_thing", "allow"), ("make_thing", "allow")]);
+    let path = home.path().join("policy.toml");
+    let policy = std::fs::read_to_string(&path).unwrap();
+    let undo = "compensate = { tool = \"undo_thing\", args = { id = \"$result/id\" } }\n";
+    std::fs::write(&path, policy + undo).unwrap();
+    let report = home.mcp(&[], &[]).initialize().execute(
+        r#"for (const n of [1, 2]) await tw.call("fake.make_thing", { n }, { step: `t${n}` });"#,
+    );
+    let run = report["run"].as_str().unwrap().to_owned();
+    (home, run)
+}
+
+#[test]
+fn rollback_reports_the_stuck_write_and_goes_on_when_told() {
+    let (home, run) = two_things();
+    home.undo_fails("thing-2 error");
+
+    let stuck = home.tw(&["rollback", &run]);
+    let shown = home.calls(&run);
+    home.undo_fails("");
+    let declined = home.tw(&["rollback", &run, "--retry", "c-2"]);
+    let retried = home.tw(&["rollback", &run, "--retry", "c-2", "--approve"]);
+    let by = |out| field_of_last_line(out, "rollback");
+
+    let made =
+        |state: &str| format!("target=fake.make_thing class=write state=done compensation={state}");
+    assert_eq!(
+        (stuck.status.code(), stdout(&stuck), stderr(&stuck), shown),
+        (
+            Some(1),
+            format!(
+                "compensation_stuck run={run} call=c-2 rollback={} outcome=tool_error\n\
+                 {{\n  \"content\": [],\n  \"isError\": true\n}}\n",
+                field(&stuck, "rollback")
+            ),
+            format!(
+                "Nothing was sent for the writes before it. To go on, run: tw rollback {run} \
+                 --retry c-2, or --skip or --compensated instead of --retry.\n"
+            ),
+            vec![
+                "target=fake.make_thing class=write state=done".to_owned(),
+                made("stuck"),
+            ],
+        )
+    );
+    assert_eq!(
+        (
+            declined.status.code(),
+            stdout(&retried),
+            home.calls(&run),
+            home.calls(&by(&retried)),
+            home.call_log().split_off(2),
+        ),
+        (
+            Some(1),
+            format!(
+                "compensated run={run} call=c-2\ncompensated run={run} call=c-1\n\
+                 rolled_back run={run} rollback={}\n",
+                by(&retried)
+            ),
+            vec![made("done"), made("done")],
+            ["c-2", "c-1"]
+                .map(|call| format!(
+                    "target=fake.undo_thing class=write state=done reverses_run={run} \
+                     reverses_call={call}"
+                ))
+                .to_vec(),
+            [2, 2, 1]
+                .map(|n| format!(r#"undo_thing {{"id": "thing-{n}"}}"#))
+                .to_vec(),
+        )
+    );
+}
+
+#[test]
+fn rollback_with_an_unknown_compensator_waits_for_resolve() {
+    let (home, run) = two_things();
+    home.undo_fails("thing-2 die");
+
+    let halted = home.tw(&["rollback", &run]);
+    let by = field(&halted, "rollback");
+    let resolved = home.tw(&["resolve", &by, "c-1", "done"]);
+    let rest = home.tw(&["rollback", &run]);
+
+    assert_eq!(
+        (
+            halted.status.code(),
+            stdout(&halted),
+            stderr(&halted),
+            resolved.status.code(),
+            stdout(&rest).lines().next().map(ToOwned::to_owned),
+        ),
+        (
+            Some(3),
+            format!(
+                "compensation_stuck run={run} call=c-2 rollback={by} outcome=unknown \
+                 cause=transport_lost\n"
+            ),
+            format!(
+                "The upstream may have applied the compensator. Check it, run: tw resolve {by} \
+                 c-1 done|not-done, then roll back again.\n"
+            ),
+            Some(0),
+            Some(format!("compensated run={run} call=c-1")),
+        )
+    );
+}
+
+/// Rolls back with `decision` while the outcome of the keyed compensator of c-2 is unknown,
+/// and again once the user said it was not applied. Other commands may resend it under its
+/// key; the user is deciding about it here, so a resend could reverse the write twice.
+fn assert_waits_for_resolve(decision: &[&str], sent_when_settled: usize) {
+    let (home, run) = two_things();
+    home.resend_by_key("undo_thing");
+    home.undo_fails("thing-2 die");
+    let halted = home.tw(&["rollback", &run]);
+    let by = field(&halted, "rollback");
+    home.undo_fails("");
+    let again = [&["rollback", &run], decision].concat();
+    let undone = |thing: &str| {
+        let of = format!("\"id\": \"{thing}\"");
+        let log = home.call_log();
+        log.iter()
+            .filter(|line| line.starts_with("undo_thing") && line.contains(&of))
+            .count()
+    };
+
+    let refused = home.tw(&again);
+    let sent_when_refused = (undone("thing-2"), undone("thing-1"));
+    let settled = home.tw(&["resolve", &by, "c-1", "not-done"]);
+    let _ = home.tw(&again);
+
+    assert_eq!(
+        (
+            refused.status.code(),
+            stdout(&refused),
+            stderr(&refused),
+            sent_when_refused,
+            settled.status.code(),
+            undone("thing-2") - 1,
+        ),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "tw: run {run} cannot be rolled back: whether c-2 (fake.make_thing, step \"t2\") \
+                 was compensated is unknown; settle it first with tw resolve {by} c-1 \
+                 done|not-done\n"
+            ),
+            (1, 0),
+            Some(0),
+            sent_when_settled,
+        ),
+        "{decision:?}"
+    );
+}
+
+#[test]
+fn compensated_does_not_resend_an_unknown_compensator() {
+    assert_waits_for_resolve(&["--compensated", "c-2"], 0);
+}
+
+#[test]
+fn skip_does_not_resend_an_unknown_compensator() {
+    assert_waits_for_resolve(&["--skip", "c-2"], 0);
+}
+
+#[test]
+fn retry_sends_once_and_only_after_an_unknown_compensator_is_settled() {
+    assert_waits_for_resolve(&["--retry", "c-2"], 1);
+}
+
+#[test]
+fn plain_rollback_does_not_resend_an_unknown_compensator() {
+    assert_waits_for_resolve(&[], 0);
+}
+
+/// The value of `key=` in the last stdout line.
+fn field_of_last_line(out: &std::process::Output, key: &str) -> String {
+    let text = stdout(out);
+    let last = text.lines().last().unwrap_or_default();
+    let prefix = format!("{key}=");
+    let value = last
+        .split(' ')
+        .find_map(|token| token.strip_prefix(&prefix));
+    value
+        .unwrap_or_else(|| panic!("no {key} in {text}"))
+        .to_owned()
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn compensator_lost_in_a_crash_is_not_sent_again() {
+    for failpoint in [
+        "after_intent_commit",
+        "after_send",
+        "after_response_before_commit",
+    ] {
+        let (home, run) = two_things();
+        let crashed = home.tw_failing_at(failpoint, &["rollback", &run]);
+        assert!(!crashed.status.success(), "{failpoint}");
+        let sent = home.call_log();
+
+        let again = home.tw(&["rollback", &run, "--retry", "c-2", "--approve"]);
+
+        assert_eq!(
+            (again.status.code(), home.call_log(), home.calls(&run)),
+            (
+                Some(1),
+                sent,
+                vec![
+                    "target=fake.make_thing class=write state=done".to_owned(),
+                    "target=fake.make_thing class=write state=done compensation=stuck".to_owned(),
+                ]
+            ),
+            "{failpoint}: {}",
+            stderr(&again)
+        );
+    }
+}

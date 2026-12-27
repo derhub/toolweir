@@ -6,7 +6,9 @@ Tools: write_once and read_thing answer at once; slow answers after SLOW_SECONDS
 arguments plus each string argument base64- and URL-encoded. keyed_write appends its
 "key" to the APPLIED file and exits without answering; a repeat of a key is not applied
 again and is answered, or per its "on_repeat" argument is an "error" or "die"s. find_key
-says whether APPLIED holds its "key".
+says whether APPLIED holds its "key". make_thing answers with the structured id
+"thing-<n>"; undo_thing answers unless a line "<its id> error" or "<its id> die" of the UNDO
+file makes it report an error or exit without answering.
 STDERR_NOISE is written to stderr at start. Each start appends a line to SPAWNS and then
 sleeps the seconds the DELAY file holds, if it exists. With CHANGE_MARKER set, the first
 spawn creates the marker and exits after answering tools/list; later spawns list every tool with a changed description,
@@ -15,7 +17,7 @@ or with RESPAWN_FAILS set exit before the handshake.
 import base64, json, os, sys, time, urllib.parse
 
 TOOLS = ("write_once", "read_thing", "slow", "die_after_read", "echo_encoded",
-         "keyed_write", "find_key")
+         "keyed_write", "find_key", "make_thing", "undo_thing")
 
 
 def append(env_key, line):
@@ -107,6 +109,17 @@ for raw in sys.stdin:
             found = {"id": "pay-1"} if args.get("key") in applied() else None
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "content": [], "structuredContent": {"payment": found}}})
+            continue
+        if name == "make_thing":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [], "structuredContent": {"id": "thing-" + str(args.get("n"))}}})
+            continue
+        if name == "undo_thing":
+            undo = content_of("UNDO").splitlines()
+            if str(args.get("id")) + " die" in undo:
+                sys.exit(1)
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [], "isError": str(args.get("id")) + " error" in undo}})
             continue
         text = json.dumps({"tool": name, "args": args})
         if name == "echo_encoded":

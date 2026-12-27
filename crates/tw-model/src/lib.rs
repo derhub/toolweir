@@ -10,8 +10,8 @@ pub mod secret;
 
 pub use class::{Class, Decision, Outcome, UnknownCause};
 pub use event::{
-    ApprovalReason, Body, ChangedWrite, EarlierSend, EffectEvent, Event, Issued, MODEL_VERSION,
-    Mode, Resolution, Resolver, RunEnd, SentKey, Waiting,
+    ApprovalReason, Body, ChangedWrite, Compensation, EarlierSend, EffectEvent, Event, Issued,
+    MODEL_VERSION, Mode, Resolution, Resolver, RunEnd, SentKey, Waiting,
 };
 pub use fork::{Disposition, ForkOrigin};
 pub use ids::{

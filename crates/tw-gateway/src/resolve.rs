@@ -17,6 +17,7 @@ use tw_upstream::{SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
 use crate::invoke::{Binding, Intent, MAX_BACKOFF, UNLISTED_RULE, breaker_config, listed};
+use crate::saga::reversed_run;
 use crate::{CallRequest, Delivered, Gateway, GatewayError, Recovered, Start, lease_ttl, now};
 
 /// The script every probe run records.
@@ -24,7 +25,7 @@ const PROBE_SCRIPT: &str = "tw.call(probe, args)";
 /// A write is not probed again sooner, so a burst of commands does not hammer its server.
 const PROBE_INTERVAL_MS: i64 = 5 * 60 * 1000;
 const HOUR_MS: i64 = 60 * 60 * 1000;
-/// For a server whose own breaker is off: settling runs at the start of every command, and
+/// For a server whose own breaker is off: settling runs at the start of most commands, and
 /// a server that hangs would delay each of them by its call timeout.
 const SETTLE_BREAKER: CircuitBreakerConfig = CircuitBreakerConfig {
     circuit_breaker_threshold: 1,
@@ -51,6 +52,8 @@ struct Unsettled<'a> {
     intent: &'a Intent,
     config: &'a ServerConfig,
     cause: UnknownCause,
+    /// Of a compensator: the run it reverses a write of, also held.
+    reverses: Option<(&'a RunId, Epoch)>,
 }
 
 /// What came of trying to resend an unknown write.
@@ -262,8 +265,9 @@ impl Gateway {
                 intent,
                 config,
                 cause,
+                reverses: None,
             };
-            match self.resend(&unknown, slot, silent).await? {
+            match self.resend_held(unknown, slot, silent).await? {
                 Resend::Done(result) => return Ok(Some(Delivered::Ok { call, result })),
                 Resend::Unknown(cause) => {
                     left = Some(Delivered::Unknown {
@@ -350,6 +354,28 @@ impl Gateway {
         Ok(())
     }
 
+    /// [`Self::resend`], for a compensator only while the run it reverses a write of is held
+    /// as well.
+    async fn resend_held(
+        &self,
+        unknown: Unsettled<'_>,
+        slot: &UpstreamKeySlot,
+        silent: &mut Silent,
+    ) -> Result<Resend, GatewayError> {
+        let Some(target) = reversed_run(unknown.events, &unknown.intent.call) else {
+            return self.resend(&unknown, slot, silent).await;
+        };
+        let Some(epoch) = self.claim(target)? else {
+            return Ok(Resend::NotResent);
+        };
+        let unknown = Unsettled {
+            reverses: Some((target, epoch)),
+            ..unknown
+        };
+        let resent = self.resend(&unknown, slot, silent).await;
+        self.give_up(target, epoch, resent)
+    }
+
     /// Sends the write once more with the key its first send carried, to the server and
     /// with the arguments that send had, when policy would still send it. Only a success
     /// settles it: an error reply or a failed send tells nothing about the first one, so
@@ -367,6 +393,7 @@ impl Gateway {
             intent,
             config,
             cause,
+            reverses,
         } = *unknown;
         let server = intent.target.server();
         let Target::Tool { tool, .. } = &intent.target else {
@@ -400,10 +427,10 @@ impl Gateway {
             return Ok(Resend::NotResent);
         };
 
-        let logged = self
-            .store
-            .borrow_mut()
-            .append_send(run, epoch, intent.event(sent), check)?;
+        let logged =
+            self.store
+                .borrow_mut()
+                .append_send(run, epoch, intent.event(sent), check, reverses)?;
         match logged {
             Appended::Recorded(_) => {}
             Appended::DuplicateBlocked | Appended::Repeats(_) => return Ok(Resend::NotResent),
@@ -452,7 +479,8 @@ impl Gateway {
                 && entry.schema.is_some()
         });
         let key = intent.upstream_key.as_ref().map(|sent| sent.key.as_str());
-        let Some(args) = expand(&probe.args, &intent.args, key).filter(|_| allowed_read) else {
+        let args = expand(&probe.args, &intent.args, key, None);
+        let Some(args) = args.filter(|_| allowed_read) else {
             return Ok(None);
         };
         let lineage = LineageId::parse(format!("probe-{run}-{}", intent.call))?;
@@ -491,6 +519,7 @@ impl Gateway {
             module: None,
             mode: Mode::Live,
             fork: None,
+            supersedes: None,
         };
         let mut handle = self.start(Some(call.lineage), &start)?;
         handle.suspends = true;

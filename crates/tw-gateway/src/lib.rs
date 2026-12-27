@@ -16,6 +16,7 @@ mod history;
 mod invoke;
 mod recover;
 mod resolve;
+mod saga;
 mod script;
 
 use std::cell::{Cell, Ref, RefCell};
@@ -38,6 +39,7 @@ pub use fork::{Choice, ForkRequest, ForkedRun};
 pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
 pub use resolve::Verdict;
+pub use saga::{Left, Rollback, RollbackRequest, Stuck};
 pub use script::ResumedRun;
 pub use tw_upstream::{ConfigError, ServerConfig, ServersFile};
 
@@ -70,6 +72,11 @@ pub enum GatewayError {
     Finished(RunId),
     #[error("run {run} cannot be forked: {reason}")]
     NotForkable { run: RunId, reason: String },
+    #[error("run {run} cannot be rolled back: {reason}")]
+    NotReversible { run: RunId, reason: String },
+    /// A forked run took over the result of a write that no longer stands.
+    #[error("run {run} call {call} was rolled back, so no fork can go on with its result")]
+    RolledBack { run: RunId, call: CallId },
     /// Replay issued a call the log does not hold in that position.
     #[error("run {run} diverged from its log at call {call}")]
     Diverged { run: RunId, call: CallId },
@@ -79,7 +86,7 @@ pub enum GatewayError {
     ApprovalChanged { run: RunId, call: CallId },
     #[error("run {0}: the store refused to log an event")]
     NotLogged(RunId),
-    /// Settling a call of `run` on the user's behalf failed.
+    /// Settling a call on the user's behalf failed in `run`.
     #[error("run {run}: {source}")]
     Settling {
         run: RunId,
@@ -217,15 +224,15 @@ struct Start<'a> {
     input: &'a Value,
     module: Option<&'a [u8]>,
     mode: Mode,
-    fork: Option<Fork<'a>>,
+    fork: Option<Fork>,
+    /// The unfinished run this one takes the place of, and the epoch it is held under.
+    supersedes: Option<(&'a RunId, Epoch)>,
 }
 
 /// What a forked run takes over from its parent when it starts.
-struct Fork<'a> {
+struct Fork {
     origin: ForkOrigin,
     seed: Seed,
-    /// The unfinished parent and the epoch it is held under.
-    supersedes: Option<(&'a RunId, Epoch)>,
 }
 
 impl Gateway {
@@ -275,6 +282,7 @@ impl Gateway {
             module: None,
             mode: Mode::Live,
             fork: None,
+            supersedes: None,
         };
         self.start(lineage, &start)
     }
@@ -318,7 +326,7 @@ impl Gateway {
             lineage: lineage.clone(),
             origin: start.fork.as_ref().map(|fork| fork.origin.clone()),
         };
-        let started_at = match start.fork.as_ref().and_then(|fork| fork.supersedes) {
+        let started_at = match start.supersedes {
             Some(parent) => store.append_superseding(&run, epoch, started, parent)?.at,
             None => committed_at(&run, &store.append(&run, epoch, started)?)?,
         };

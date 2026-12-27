@@ -222,6 +222,7 @@ impl Gateway {
             content: *content,
             upstream_key: upstream_key.clone(),
             repeats: None,
+            reverses: None,
             annotations: Annotations::default(),
         }))
     }

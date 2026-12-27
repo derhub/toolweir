@@ -331,6 +331,29 @@ fn reference_inside_other_text_is_refused() {
     }
 }
 
+#[test]
+fn reference_that_would_name_a_secret_is_refused() {
+    let parse = |args: &str| {
+        Policy::parse(&format!(
+            "[server.github.tool.create_issue]\ncompensate = {{ tool = \"t\", args = {args} }}\n"
+        ))
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    };
+
+    for (args, refused) in [
+        (r#"{ t = { "$secret" = "$result/id" } }"#, "$result/id"),
+        (r#"{ t = [{ "$secret" = "$args/id" }] }"#, "$args/id"),
+        (r#"{ "$secret" = "$upstream_key" }"#, "$upstream_key"),
+        (r#"{ t = { "$secret" = ["$args/id"] } }"#, "$args/id"),
+    ] {
+        let err = parse(args).unwrap_err();
+        let expected = format!("args text {refused:?} would name a secret");
+        assert!(err.contains(&expected), "{args}: {err}");
+    }
+    assert_eq!(parse(r#"{ t = { "$secret" = "github" } }"#), Ok(()));
+}
+
 const KEY_SLOT: &str = r#"upstream_key = { arg = "/key", window_hours = 24 }"#;
 
 #[test]

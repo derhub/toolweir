@@ -3,7 +3,9 @@
 mod common;
 
 use common::*;
-use tw_model::{Body, EarlierSend, EffectEvent, Outcome, SentKey, UpstreamKey, WallMs};
+use tw_model::{
+    Body, Compensation, EarlierSend, EffectEvent, Outcome, SentKey, StepKey, UpstreamKey, WallMs,
+};
 use tw_store::{Appended, EffectRow, EffectState, RepeatCheck};
 
 #[test]
@@ -313,7 +315,9 @@ fn send_of_content_another_run_sent_is_held_back_until_accepted() {
             accepted,
         };
         let body = intended_write("c1", effect_key(&lin2, 0));
-        store.append_send(&second, epoch, body, check).unwrap()
+        store
+            .append_send(&second, epoch, body, check, None)
+            .unwrap()
     };
 
     let held = send(sent.at.get(), None);
@@ -321,4 +325,127 @@ fn send_of_content_another_run_sent_is_held_back_until_accepted() {
 
     assert_eq!(held, Appended::Repeats(earlier));
     assert!(matches!(accepted, Appended::Recorded(_)), "{accepted:?}");
+}
+
+#[test]
+fn compensation_moves_only_an_applied_write_and_its_success_is_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let lin = lineage("lin1");
+    let run = run_id("run1");
+    let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lin);
+    let write = effect_key(&lin, 0);
+    let about = |call: &str, by: Compensation| {
+        Body::Effect(EffectEvent::CompensationFor {
+            call: call_id(call),
+            compensates: (run.clone(), call_id("c1")),
+            by,
+        })
+    };
+    let done = |call: &str| {
+        Body::Effect(EffectEvent::Completed {
+            call: call_id(call),
+            outcome: Outcome::Ok(tw_model::BlobRef::new(0)),
+            reason: None,
+            will_retry: false,
+            issued: None,
+        })
+    };
+    let step = StepKey::Compensation {
+        target: target(),
+        of: write,
+    };
+    let mut undo = intended_write("c2", tw_model::EffectKey::derive(&key(), &lin, &step, 0));
+    if let Body::Effect(EffectEvent::Intended { step: of, .. }) = &mut undo {
+        *of = step;
+    }
+
+    recorded(
+        store
+            .append(&run, epoch, intended_write("c1", write))
+            .unwrap(),
+    );
+    let too_early = store.append(&run, epoch, about("c2", Compensation::Call));
+    let mut states = Vec::new();
+    for body in [
+        done("c1"),
+        about("c2", Compensation::Call),
+        undo,
+        about("c3", Compensation::Skipped),
+        done("c2"),
+    ] {
+        recorded(store.append(&run, epoch, body).unwrap());
+        states.push(store.effect(&write).unwrap().unwrap().state);
+    }
+
+    assert_eq!(
+        too_early.unwrap_err().to_string(),
+        "run run1 call c1: no done record to move to comp_stuck"
+    );
+    assert_eq!(
+        states,
+        [
+            EffectState::Done,
+            EffectState::CompStuck,
+            EffectState::CompStuck,
+            EffectState::Done,
+            EffectState::Compensated,
+        ]
+    );
+}
+
+#[test]
+fn rollback_logs_nothing_once_another_owner_holds_the_run_it_reverses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let lin = lineage("lin1");
+    let (target_run, rollback) = (run_id("r1"), run_id("r2"));
+    let (mut store, held) = start_run(&path, &target_run, "owner", &lin);
+    recorded(
+        store
+            .append(&target_run, held, intended_write("c1", effect_key(&lin, 0)))
+            .unwrap(),
+    );
+    recorded(store.append(&target_run, held, completed_ok("c1")).unwrap());
+    drop(store);
+    let (mut store, epoch) = start_run(&path, &rollback, "owner", &lin);
+    let about = |call: &str| {
+        Body::Effect(EffectEvent::CompensationFor {
+            call: call_id(call),
+            compensates: (target_run.clone(), call_id("c1")),
+            by: Compensation::Call,
+        })
+    };
+    let check = RepeatCheck {
+        since: WallMs::new(0),
+        accepted: None,
+    };
+    let reverses = (&target_run, held);
+
+    recorded(
+        store
+            .append_compensation(&rollback, epoch, about("c1"), reverses)
+            .unwrap(),
+    );
+    let ttl = std::time::Duration::from_secs(60);
+    store
+        .take_over(&target_run, "other", "owner", WallMs::new(0), ttl)
+        .unwrap();
+    let logged = store.read_run(&rollback).unwrap();
+    let refused = [
+        store.append_compensation(&rollback, epoch, about("c2"), reverses),
+        store.append_send(
+            &rollback,
+            epoch,
+            intended_write("c1", effect_key(&lin, 1)),
+            check,
+            Some(reverses),
+        ),
+    ]
+    .map(|result| result.unwrap_err().to_string());
+
+    assert_eq!(
+        refused,
+        [(); 2].map(|()| "run r1: epoch 1 is not the current lease epoch".to_owned())
+    );
+    assert_eq!(store.read_run(&rollback).unwrap(), logged);
 }

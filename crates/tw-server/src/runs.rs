@@ -7,10 +7,10 @@ use std::process::ExitCode;
 use anyhow::bail;
 use serde::Serialize;
 use tw_model::{
-    ApprovalReason, Body, CallId, ChangedWrite, Class, EffectEvent, Event, Mode, Outcome,
-    Resolution, Resolver, RunEnd, RunId, StepKey, UnknownCause, Waiting,
+    ApprovalReason, Body, CallId, ChangedWrite, Class, Compensation, EffectEvent, Event, Mode,
+    Outcome, Resolution, Resolver, RunEnd, RunId, StepKey, UnknownCause, Waiting,
 };
-use tw_store::Store;
+use tw_store::{EffectState, Store};
 
 use crate::cli::escape_control;
 
@@ -41,6 +41,7 @@ pub(crate) fn writes(events: &[Event]) -> Vec<Write> {
                 step: match &step {
                     StepKey::Labeled { label, .. } => label.to_string(),
                     StepKey::Derived { target, nth, .. } => format!("{target}#{nth}"),
+                    StepKey::Compensation { target, .. } => target.to_string(),
                 },
                 state: view.state,
             })
@@ -116,9 +117,14 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
     }
     println!("run={run} lineage={lineage} state={state}{about}");
     for (call, view) in calls(&events) {
+        let rolled_back = match store.applied_effect(run, &call)?.map(|row| row.state) {
+            Some(EffectState::Compensated) => " compensation=done",
+            Some(EffectState::CompStuck) => " compensation=stuck",
+            _ => "",
+        };
         println!(
             "{}",
-            escape_control(&format!("call={call} {}", view.render()))
+            escape_control(&format!("call={call} {}{rolled_back}", view.render()))
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -130,6 +136,8 @@ struct CallView {
     class: Option<Class>,
     state: &'static str,
     detail: String,
+    /// Of a call of a rollback: the write it is about.
+    reverses: String,
 }
 
 impl CallView {
@@ -144,8 +152,8 @@ impl CallView {
             None => "-",
         };
         format!(
-            "target={target} class={class} state={}{}",
-            self.state, self.detail
+            "target={target} class={class} state={}{}{}",
+            self.state, self.detail, self.reverses
         )
     }
 }
@@ -250,6 +258,18 @@ fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
                 Resolver::UpstreamKeyRetry => "upstream_key_retry",
             };
             view.detail = format!(" resolved_by={by}");
+        }
+        EffectEvent::CompensationFor {
+            compensates: (run, call),
+            by,
+            ..
+        } => {
+            view.state = match by {
+                Compensation::Call => "not_sent",
+                Compensation::User => "marked_compensated",
+                Compensation::Skipped => "skipped",
+            };
+            view.reverses = format!(" reverses_run={run} reverses_call={call}");
         }
     }
 }

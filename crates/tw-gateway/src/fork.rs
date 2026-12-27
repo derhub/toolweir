@@ -7,17 +7,18 @@
 //! and one that was to be sent again is asked about, because that choice was for the parent.
 //!
 //! No choice is made for the user: a write that ended after the cut needs an explicit
-//! disposition, and a parent with an unknown write is not forked.
+//! disposition, and a parent with an unknown write is not forked. The result of a write that
+//! was rolled back is never taken over; it can only be sent again.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::Value;
 use tw_model::{
     BlobRef, Body, CallId, Class, ContentKey, Disposition, EarlierSend, EffectEvent, Event,
     ForkOrigin, LineageId, Mode, Outcome, Resolution, RunId, Seq, StepKey, Target,
 };
-use tw_store::Epoch;
+use tw_store::{EffectState, Epoch};
 
 use crate::history::position;
 use crate::invoke::IssuedCall;
@@ -57,17 +58,17 @@ pub struct ForkedRun {
 /// A call of the parent that reached its server and has a result.
 #[derive(Debug, Clone)]
 pub(crate) struct Applied {
-    class: Class,
-    ended: Seq,
+    pub(crate) class: Class,
+    pub(crate) ended: Seq,
     pub(crate) from: EarlierSend,
-    outcome: Outcome,
+    pub(crate) outcome: Outcome,
     args: BlobRef,
     /// The run whose blobs `outcome` and `args` are.
     held_by: RunId,
 }
 
 #[derive(Debug)]
-enum Fate {
+pub(crate) enum Fate {
     /// Refused, never sent, resolved as not done, or still waiting to be sent.
     NotApplied,
     Unknown,
@@ -75,15 +76,15 @@ enum Fate {
 }
 
 #[derive(Debug)]
-struct ParentCall {
-    id: CallId,
-    step: StepKey,
+pub(crate) struct ParentCall {
+    pub(crate) id: CallId,
+    pub(crate) step: StepKey,
     content: ContentKey,
-    class: Option<Class>,
+    pub(crate) class: Option<Class>,
     args: Option<BlobRef>,
     /// When the call was last settled; `None` while it is open.
     ended: Option<Seq>,
-    fate: Fate,
+    pub(crate) fate: Fate,
 }
 
 /// Every earlier call that can be matched, and what the child's issued calls took. The
@@ -320,6 +321,7 @@ impl Gateway {
         let calls = self.parent_calls(parent, &events)?;
         let origin = self.origin(request, &recorded.lineage, &calls)?;
         let plan = self.plan(&origin, &events, calls)?;
+        self.check_plan(&plan)?;
         let source = request.source.map_or(recorded.source, ToOwned::to_owned);
         let supersedes = !request.dry_run && !is_finished(&events);
         let start = Start {
@@ -334,8 +336,8 @@ impl Gateway {
             fork: Some(Fork {
                 origin,
                 seed: recorded.seed,
-                supersedes: supersedes.then_some((parent, epoch)),
             }),
+            supersedes: supersedes.then_some((parent, epoch)),
         };
         let mut handle = self.start(Some(recorded.lineage), &start)?;
         handle.fork = Some(RefCell::new(plan));
@@ -389,6 +391,27 @@ impl Gateway {
             );
             return Err(refused(parent, reason));
         }
+        let mut rolled_back: BTreeSet<&CallId> = BTreeSet::new();
+        for call in calls {
+            let Fate::Applied(applied) = &call.fate else {
+                continue;
+            };
+            match self.rolled_back(applied)? {
+                Some(EffectState::Compensated) => rolled_back.insert(&call.id),
+                Some(_) => {
+                    let reason = format!(
+                        "the compensation of {} is stuck; settle it first with tw rollback {}",
+                        name(call),
+                        applied.from.run
+                    );
+                    return Err(refused(parent, reason));
+                }
+                None => continue,
+            };
+        }
+        let needs_no_choice = |call: &ParentCall, at| {
+            needs_no_choice(call, at).filter(|_| !rolled_back.contains(&call.id))
+        };
         let at_call = named(parent, calls, request.at)?;
         let Some(at) = at_call.ended else {
             let reason = format!("{} has not ended", name(at_call));
@@ -414,6 +437,15 @@ impl Gateway {
             .filter(|call| needs_no_choice(call, at).is_none())
             .map(|call| (call, chosen.get(&call.id).copied().or(request.rest)))
             .collect();
+        let kept = open.iter().filter(|(call, choice)| {
+            rolled_back.contains(&call.id) && *choice != Some(Choice::Rerun)
+        });
+        if let Some(names) = names(kept.map(|(call, _)| *call)) {
+            let reason = format!(
+                "{names} was rolled back, so its result cannot be kept; send it again with --rerun"
+            );
+            return Err(refused(parent, reason));
+        }
         let missing = open.iter().filter(|(_, choice)| choice.is_none());
         if let Some(names) = names(missing.map(|(call, _)| *call)) {
             let reason = format!(
@@ -442,7 +474,7 @@ impl Gateway {
 
     /// Folds the parent's log into its calls, in issue order. A call an older version
     /// refused without saying what it was is left out: nothing can match it.
-    fn parent_calls(
+    pub(crate) fn parent_calls(
         &self,
         parent: &RunId,
         events: &[Event],
@@ -474,6 +506,50 @@ impl Gateway {
         Ok(calls.into_values().collect())
     }
 
+    /// What a rollback did to the write behind `applied`; `None` when it stands as sent.
+    fn rolled_back(&self, applied: &Applied) -> Result<Option<EffectState>, GatewayError> {
+        if applied.class == Class::Read {
+            return Ok(None);
+        }
+        let from = &applied.from;
+        let row = self.store.borrow().applied_effect(&from.run, &from.call)?;
+        Ok(row
+            .map(|row| row.state)
+            .filter(|state| matches!(state, EffectState::Compensated | EffectState::CompStuck)))
+    }
+
+    /// Refuses to go on with the result of a write that was rolled back since.
+    fn check_stands(&self, applied: &Applied) -> Result<(), GatewayError> {
+        if self.rolled_back(applied)?.is_none() {
+            return Ok(());
+        }
+        Err(GatewayError::RolledBack {
+            run: applied.from.run.clone(),
+            call: applied.from.call.clone(),
+        })
+    }
+
+    /// [`Self::check_stands`] for every result `plan` may give the fork, however far up it is
+    /// from. Found only when the call is reached, it would stop the fork for good after
+    /// what that has sent until then.
+    pub(crate) fn check_plan(&self, plan: &ForkPlan) -> Result<(), GatewayError> {
+        let reused = plan.calls.iter().filter(|call| call.take == Take::Reuse);
+        for call in reused {
+            self.check_stands(&call.applied)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::check_stands`] for everything the unfinished run `events` are of took over.
+    pub(crate) fn check_kept(&self, run: &RunId, events: &[Event]) -> Result<(), GatewayError> {
+        for call in self.parent_calls(run, events)? {
+            if let Fate::Applied(applied) = &call.fate {
+                self.check_stands(applied)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Gives the script the parent's outcome of the same call; nothing is sent.
     pub(crate) fn reuse(
         &self,
@@ -484,6 +560,7 @@ impl Gateway {
         let (Outcome::Ok(blob) | Outcome::ToolError(blob)) = kept.outcome else {
             return Err(refused(&kept.held_by, "a kept call has no result"));
         };
+        self.check_stands(kept)?;
         let result = self.blob_json(&kept.held_by, blob)?;
         let copy = self.put_json(&run.run, &result)?;
         let is_error = matches!(kept.outcome, Outcome::ToolError(_));
@@ -550,6 +627,7 @@ impl ParentCall {
             }
             | EffectEvent::Denied { .. } => return self.end(event.seq, Fate::NotApplied),
             EffectEvent::Unknown { .. } => return self.end(event.seq, Fate::Unknown),
+            EffectEvent::CompensationFor { .. } => return,
             EffectEvent::Completed { outcome, .. } => (sent_here(), *outcome),
             EffectEvent::Resolved {
                 to: Resolution::Done(blob),
@@ -616,7 +694,7 @@ fn named<'a>(
 ) -> Result<&'a ParentCall, GatewayError> {
     let labeled = |call: &ParentCall| match &call.step {
         StepKey::Labeled { label, .. } => label.as_str() == step,
-        StepKey::Derived { .. } => false,
+        StepKey::Derived { .. } | StepKey::Compensation { .. } => false,
     };
     let mut found = calls
         .iter()
@@ -635,16 +713,16 @@ fn named<'a>(
 }
 
 /// `c-3 (fake.pay, step "charge")`.
-fn name(call: &ParentCall) -> String {
+pub(crate) fn name(call: &ParentCall) -> String {
     let (id, target) = (&call.id, call.step.target());
     match &call.step {
         StepKey::Labeled { label, .. } => format!("{id} ({target}, step {:?})", label.as_str()),
-        StepKey::Derived { .. } => format!("{id} ({target})"),
+        StepKey::Derived { .. } | StepKey::Compensation { .. } => format!("{id} ({target})"),
     }
 }
 
 /// The names of `calls`, or `None` when there are none.
-fn names<'a>(calls: impl Iterator<Item = &'a ParentCall>) -> Option<String> {
+pub(crate) fn names<'a>(calls: impl Iterator<Item = &'a ParentCall>) -> Option<String> {
     let names: Vec<String> = calls.map(name).collect();
     (!names.is_empty()).then(|| names.join(", "))
 }

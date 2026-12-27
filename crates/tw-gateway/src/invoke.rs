@@ -47,6 +47,33 @@ pub(crate) struct Intent {
     pub(crate) upstream_key: Option<SentKey>,
     /// The earlier send of the same content the user accepted.
     pub(crate) repeats: Option<EarlierSend>,
+    /// Of a compensator: the run it reverses a write of. No send is logged once that run is
+    /// no longer held.
+    pub(crate) reverses: Option<HeldRun>,
+}
+
+/// A run and the epoch this process holds it under.
+pub(crate) type HeldRun = (RunId, Epoch);
+
+/// What a rollback fixed for a compensator before it is settled.
+#[derive(Debug)]
+pub(crate) struct Reversal {
+    /// The write it reverses.
+    pub(crate) of: EffectKey,
+    pub(crate) attempt: u32,
+    /// The run being rolled back.
+    pub(crate) run: HeldRun,
+}
+
+/// A call that nothing known before asking anyone refuses, and what it is sent with.
+pub(crate) struct Admitted<'a> {
+    config: ServerConfig,
+    conn: Option<Connection>,
+    schema: SchemaHash,
+    annotations: Annotations,
+    class: Class,
+    decision: Decision,
+    slot: Option<&'a UpstreamKeySlot>,
 }
 
 /// What came of handing an intent to the send loop.
@@ -66,6 +93,7 @@ pub struct IssuedCall {
     pub(crate) args: Map<String, Value>,
     pub(crate) step: StepKey,
     pub(crate) digest: ArgsDigest,
+    reversal: Option<Reversal>,
     past: Option<PastCall>,
     /// What a call of a forked run has to do with its parent.
     fork: Option<ForkMatch>,
@@ -193,9 +221,33 @@ impl Gateway {
             args,
             step,
             digest,
+            reversal: None,
             past,
             fork,
         }))
+    }
+
+    /// A compensator as the call `id` of a rollback, for [`Self::settle`].
+    pub(crate) fn issue_compensation(
+        &self,
+        id: CallId,
+        request: CallRequest,
+        reversal: Reversal,
+    ) -> IssuedCall {
+        let CallRequest { target, args, .. } = request;
+        IssuedCall {
+            call: id,
+            digest: ArgsDigest::compute(&self.key, &Value::Object(args.clone())),
+            step: StepKey::Compensation {
+                target: target.clone(),
+                of: reversal.of,
+            },
+            target,
+            args,
+            reversal: Some(reversal),
+            past: None,
+            fork: None,
+        }
     }
 
     /// Runs one issued call: classify, decide (deny, or a secret handle the policy does
@@ -230,52 +282,18 @@ impl Gateway {
         if let Some(ForkMatch::Reuse(kept)) = &issued.fork {
             return self.reuse(run, &issued, kept);
         }
-        self.seed_scrubber()?;
-        let server = issued.target.server().clone();
-        let Some(config) = self.upstream.server(&server).cloned() else {
-            return self.deny(run, &issued, "upstream:unknown_server");
+        let Admitted {
+            config,
+            mut conn,
+            schema,
+            annotations,
+            class,
+            decision,
+            slot,
+        } = match self.admit(&issued.target, &issued.args).await? {
+            Ok(admitted) => admitted,
+            Err(rule) => return self.deny(run, &issued, rule),
         };
-        let Some((mut conn, schema, annotations)) = self.listing(&issued.target).await else {
-            return self.deny(run, &issued, "upstream:unknown_tool");
-        };
-        let Classification { class, decision } =
-            classify(&self.policy, &issued.target, &schema, &annotations);
-        if decision == Decision::Deny {
-            return self.deny(run, &issued, "policy:deny");
-        }
-        // Checked before `Intended`: a refusal after the commit would leave a reserved
-        // row and an intent recovery marks `Unknown` for a call never sent.
-        let Ok(secrets) = secret_handles(&Value::Object(issued.args.clone())) else {
-            return self.deny(run, &issued, "secret:invalid_handle");
-        };
-        if disallowed_secret(&self.policy, &issued.target, &schema, &secrets).is_some() {
-            return self.deny(run, &issued, "secret:not_allowed");
-        }
-        // A send needs a fresh listing equal to the one decided on, so a tool that could
-        // not be listed can never be sent; refuse it before anyone is asked.
-        let is_tool = matches!(issued.target, Target::Tool { .. });
-        if is_tool && schema == SchemaHash::UNLISTED {
-            return self.deny(run, &issued, UNLISTED_RULE);
-        }
-        let slot = self
-            .policy
-            .reviewed(&issued.target, &schema)
-            .and_then(|entry| entry.upstream_key.as_ref())
-            .filter(|_| class == Class::Write);
-        // A key the caller chose would not be the one a retry repeats.
-        if slot.is_some_and(|slot| !slot.fill(&mut issued.args.clone(), "")) {
-            return self.deny(run, &issued, "upstream_key:slot_unusable");
-        }
-        // Breaker and the first rate slot come before approval, so a refused call never
-        // asks the user. A call that suspends takes its slot when it is resumed.
-        let breaker = breaker_config(&config);
-        if !self
-            .store
-            .borrow()
-            .breaker_allows(&server, breaker, now())?
-        {
-            return self.deny(run, &issued, "limit:breaker");
-        }
         // Policy may have changed the class since the log last held this call. The new
         // class is then asked about even when policy would allow it: nobody agreed to it.
         let past = issued.past.as_ref();
@@ -312,7 +330,11 @@ impl Gateway {
                 return self.blocked(run, &issued, &effect, &content);
             }
         }
-        let attempt = match (past.and_then(|past| past.attempt), &issued.fork) {
+        let reversal = issued.reversal.as_ref();
+        let fixed = reversal
+            .map(|reversal| reversal.attempt)
+            .or(past.and_then(|past| past.attempt));
+        let attempt = match (fixed, &issued.fork) {
             (Some(attempt), _) => Some(attempt),
             (None, Some(ForkMatch::Rerun { attempt, .. })) => Some(*attempt),
             // The ledger may hold the effect key of its step, sent by an earlier run.
@@ -367,6 +389,8 @@ impl Gateway {
             let reason = repeats.map_or(ApprovalReason::Policy, ApprovalReason::Repeats);
             return self.ask(run, &issued, class, schema, reason);
         }
+        // Taken before approval, so a refused call never asks the user. A call that suspends
+        // takes its slot when it is resumed.
         if !self.take_rate_slot(&issued.target, &config)? {
             return self.deny(run, &issued, "limit:rate");
         }
@@ -395,6 +419,7 @@ impl Gateway {
                 digest: None,
             }),
             repeats: repeats.clone().or(accepted),
+            reverses: reversal.map(|reversal| reversal.run.clone()),
             class,
             schema,
             call,
@@ -427,6 +452,63 @@ impl Gateway {
             }
             intent.repeats = Some(earlier);
         }
+    }
+
+    /// Every check that refuses a call without asking anyone and takes nothing, so it can
+    /// also be made ahead of the call; the refusal is the rule to deny it by.
+    pub(crate) async fn admit(
+        &self,
+        target: &Target,
+        args: &Map<String, Value>,
+    ) -> Result<Result<Admitted<'_>, &'static str>, GatewayError> {
+        self.seed_scrubber()?;
+        let server = target.server();
+        let Some(config) = self.upstream.server(server).cloned() else {
+            return Ok(Err("upstream:unknown_server"));
+        };
+        let Some((conn, schema, annotations)) = self.listing(target).await else {
+            return Ok(Err("upstream:unknown_tool"));
+        };
+        let Classification { class, decision } =
+            classify(&self.policy, target, &schema, &annotations);
+        if decision == Decision::Deny {
+            return Ok(Err("policy:deny"));
+        }
+        // Checked before `Intended`: a refusal after the commit would leave a reserved
+        // row and an intent recovery marks `Unknown` for a call never sent.
+        let Ok(secrets) = secret_handles(&Value::Object(args.clone())) else {
+            return Ok(Err("secret:invalid_handle"));
+        };
+        if disallowed_secret(&self.policy, target, &schema, &secrets).is_some() {
+            return Ok(Err("secret:not_allowed"));
+        }
+        // A send needs a fresh listing equal to the one decided on, so a tool that could
+        // not be listed can never be sent; refuse it before anyone is asked.
+        if matches!(target, Target::Tool { .. }) && schema == SchemaHash::UNLISTED {
+            return Ok(Err(UNLISTED_RULE));
+        }
+        let slot = self
+            .policy
+            .reviewed(target, &schema)
+            .and_then(|entry| entry.upstream_key.as_ref())
+            .filter(|_| class == Class::Write);
+        // A key the caller chose would not be the one a retry repeats.
+        if slot.is_some_and(|slot| !slot.fill(&mut args.clone(), "")) {
+            return Ok(Err("upstream_key:slot_unusable"));
+        }
+        let breaker = breaker_config(&config);
+        if !self.store.borrow().breaker_allows(server, breaker, now())? {
+            return Ok(Err("limit:breaker"));
+        }
+        Ok(Ok(Admitted {
+            config,
+            conn,
+            schema,
+            annotations,
+            class,
+            decision,
+            slot,
+        }))
     }
 
     /// The send of another run the user must accept before this write is sent. `None` when
@@ -641,19 +723,25 @@ impl Gateway {
                 tokio::time::sleep(backoff(config, attempt)).await;
             }
             let ttl = lease_ttl(config);
-            self.store
-                .borrow_mut()
-                .heartbeat(run, &self.owner, epoch, now(), ttl)?;
+            let reverses = intent.reverses.as_ref().map(|(run, epoch)| (run, *epoch));
+            for (run, epoch) in reverses.into_iter().chain([(run, epoch)]) {
+                self.store
+                    .borrow_mut()
+                    .heartbeat(run, &self.owner, epoch, now(), ttl)?;
+            }
             let binding = self.bind(intent, config);
             let digest = match &binding {
                 Binding::Bound { digest, .. } => *digest,
                 Binding::Failed(_) => None,
             };
             let check = repeat_check(intent.repeats.as_ref());
-            let appended =
-                self.store
-                    .borrow_mut()
-                    .append_send(run, epoch, intent.event(digest), check)?;
+            let appended = self.store.borrow_mut().append_send(
+                run,
+                epoch,
+                intent.event(digest),
+                check,
+                reverses,
+            )?;
             match appended {
                 Appended::Recorded(_) => {}
                 Appended::DuplicateBlocked => return Ok(Sent::Blocked),

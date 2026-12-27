@@ -112,6 +112,90 @@ fn failed_resend_is_reported_once() {
     );
 }
 
+/// A new `tw call` of the same write asks about the lost send and leaves it unsettled, so
+/// only the call the user made can be sent. The next command settles it, unless that call
+/// sent the same content since.
+#[test]
+fn call_does_not_resend_a_lost_write_before_its_own() {
+    let unsettled = "state=unknown cause=transport_lost";
+    let settled = "state=done resolved_by=upstream_key_retry";
+    let cases = [
+        (
+            &["--approve"][..],
+            3,
+            "Approved by --approve.",
+            2,
+            unsettled,
+        ),
+        (&[], 1, "Declined: stdin is not a terminal.", 1, settled),
+    ];
+    for (flags, code, answer, sends, later) in cases {
+        let home = Home::fake_env(r#"APPLIED = "{dir}/applied""#, "");
+        home.allow_keyed_write();
+        let lost = home.tw(&["call", "fake.keyed_write", "{}"]);
+        let run = field(&lost, "run");
+
+        let again = home.tw(&[&["call", "fake.keyed_write", "{}"], flags].concat());
+
+        let told = stderr(&again);
+        let sent = home.call_log().len();
+        // `tw runs show`, which settles first.
+        let shown = home.calls(&run);
+        assert_eq!(
+            (
+                again.status.code(),
+                told.contains(&format!("Already sent: run {run} call c-1 at ")),
+                told.contains(answer),
+                told.contains("settled run="),
+                sent,
+                shown,
+            ),
+            (
+                Some(code),
+                true,
+                true,
+                false,
+                sends,
+                vec![format!("target=fake.keyed_write class=write {later}")]
+            ),
+            "{flags:?}: {told}"
+        );
+    }
+}
+
+/// The second run waits because the first may have sent the same write already.
+#[test]
+fn deciding_about_a_repeat_does_not_resend_the_first_send() {
+    let decided = [
+        (&["approve", "--yes"][..], "completed", 2),
+        (&["deny"], "failed", 1),
+    ];
+    for (command, state, sends) in decided {
+        let home = Home::fake_env(r#"UNDO = "{dir}/undo""#, "");
+        home.decide(&[("undo_thing", "allow")]);
+        home.resend_by_key("undo_thing");
+        home.undo_fails("thing-1 die");
+        let mut mcp = home.mcp(&[], &[]).initialize();
+        let code = r#"await tw.call("fake.undo_thing", { id: "thing-1" });"#;
+        mcp.execute(code);
+        let waiting = mcp.execute(code)["run"].as_str().unwrap().to_owned();
+        drop(mcp);
+        home.undo_fails("");
+
+        let out = home.tw(&[command, &[&waiting, "c-1"]].concat());
+
+        assert_eq!(
+            (
+                stdout(&out).lines().next().map(ToOwned::to_owned),
+                home.call_log().len(),
+            ),
+            (Some(format!("{state} run={waiting}")), sends),
+            "{command:?}: {}",
+            stderr(&out)
+        );
+    }
+}
+
 /// Sends of `keyed_write` after a `tw` start that `change` sets apart from the one that
 /// lost the write.
 fn sends_after(change: impl FnOnce(&Home, &mut Command)) -> usize {
