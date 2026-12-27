@@ -4,12 +4,12 @@
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use tw_model::{
-    Body, CallId, Class, EffectEvent, EffectKey, Event, LineageId, MODEL_VERSION, Outcome,
-    Resolution, RunEnd, RunId, Seq, WallMs,
+    Body, CallId, Class, EarlierSend, EffectEvent, EffectKey, Event, LineageId, MODEL_VERSION,
+    Outcome, Resolution, Resolver, RunEnd, RunId, Seq, WallMs,
 };
 
 use crate::lease::{self, Epoch};
-use crate::ledger::{self, EffectRow, EffectState, Reservation};
+use crate::ledger::{self, EffectRow, EffectState, RepeatCheck, Reservation};
 use crate::{Store, StoreError, corrupt, now};
 
 /// Result of an append that passed the epoch check.
@@ -24,6 +24,8 @@ pub enum Appended {
     /// A class Write `Intended` whose effect key the ledger already holds; nothing
     /// was written.
     DuplicateBlocked,
+    /// [`Store::append_send`] only: another run sent the same content; nothing was written.
+    Repeats(EarlierSend),
 }
 
 impl Store {
@@ -33,6 +35,29 @@ impl Store {
         epoch: Epoch,
         body: Body,
     ) -> Result<Appended, StoreError> {
+        self.append_checked(run, epoch, body, None)
+    }
+
+    /// Appends the `Intended` of a new send. A write whose content another run sent is
+    /// held back per `check`, in the transaction that reserves it, so of two runs racing
+    /// to send the same content one sees the other.
+    pub fn append_send(
+        &mut self,
+        run: &RunId,
+        epoch: Epoch,
+        body: Body,
+        check: RepeatCheck<'_>,
+    ) -> Result<Appended, StoreError> {
+        self.append_checked(run, epoch, body, Some(check))
+    }
+
+    fn append_checked(
+        &mut self,
+        run: &RunId,
+        epoch: Epoch,
+        body: Body,
+        check: Option<RepeatCheck<'_>>,
+    ) -> Result<Appended, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -40,6 +65,16 @@ impl Store {
         let at = now();
         if let Reservation::DuplicateBlocked = project(&tx, run, at, &body)? {
             return Ok(Appended::DuplicateBlocked);
+        }
+        if let Some(check) = check
+            && let Body::Effect(EffectEvent::Intended {
+                class: Class::Write,
+                content,
+                ..
+            }) = &body
+            && let Some(earlier) = ledger::earlier_send(&tx, content, run, check)?
+        {
+            return Ok(Appended::Repeats(earlier));
         }
         let seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run = ?1",
@@ -131,9 +166,20 @@ impl Store {
 
     /// Calls whose latest event is `Intended`: in flight, or orphaned by a crash.
     pub fn open_intents(&self) -> Result<Vec<(RunId, CallId)>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT run, call FROM calls WHERE state = 'intended' ORDER BY run, call")?;
+        self.calls_where("SELECT run, call FROM calls WHERE state = 'intended' ORDER BY run, call")
+    }
+
+    /// Writes of unfinished runs whose outcome is unknown.
+    pub fn unknown_writes(&self) -> Result<Vec<(RunId, CallId)>, StoreError> {
+        self.calls_where(
+            "SELECT run, call FROM calls JOIN runs USING (run)
+             WHERE calls.state = 'unknown' AND class = 'write' AND ended_at IS NULL
+             ORDER BY run, call",
+        )
+    }
+
+    fn calls_where(&self, sql: &str) -> Result<Vec<(RunId, CallId)>, StoreError> {
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -238,9 +284,11 @@ fn project_effect(
             class,
             effect,
             content,
+            upstream_key,
             ..
         } => {
-            check_reintent(tx, run, call, *class, effect)?;
+            let has_upstream_key = upstream_key.is_some();
+            check_reintent(tx, run, call, *class, effect, has_upstream_key)?;
             if *class == Class::Write {
                 let row = EffectRow {
                     effect: *effect,
@@ -252,7 +300,8 @@ fn project_effect(
                     state: EffectState::Intended,
                     at,
                 };
-                if let Reservation::DuplicateBlocked = ledger::reserve(tx, &row)? {
+                if let Reservation::DuplicateBlocked = ledger::reserve(tx, &row, has_upstream_key)?
+                {
                     return Ok(Reservation::DuplicateBlocked);
                 }
             }
@@ -332,8 +381,13 @@ fn project_effect(
             Resolution::NotDone => EffectState::NotDone,
         },
     };
-    // Terminal events leave only `intended`; a resolution leaves only `unknown`.
+    // Terminal events leave only `intended`; a resolution leaves only `unknown`, unless
+    // it is the answer to a resend, which has its own `Intended`.
     let from = match effect {
+        EffectEvent::Resolved {
+            by: Resolver::UpstreamKeyRetry,
+            ..
+        } => EffectState::Intended,
         EffectEvent::Resolved { .. } => EffectState::Unknown,
         _ => EffectState::Intended,
     };
@@ -391,7 +445,8 @@ fn moved(
 }
 
 /// A call id is intended again only to retry it: after `NotSent`, or for a Read after
-/// `Unknown`, with the same class, and for a Write with the same effect key. It is also
+/// `Unknown`, with the same class, and for a Write with the same effect key. A Write is
+/// intended again after `Unknown` only under an upstream key, which its upstream dedups. It is also
 /// intended after an approval, and after `NotDone`, where a Write needs a new effect
 /// key because the old one stays with the attempt the user resolved. Any other reuse
 /// would detach the call from its ledger row. While a Write waits to be retried, another
@@ -402,6 +457,7 @@ fn check_reintent(
     call: &CallId,
     class: Class,
     effect: &EffectKey,
+    has_upstream_key: bool,
 ) -> Result<(), StoreError> {
     let existing: Option<(String, Option<String>)> = tx
         .query_row(
@@ -428,6 +484,7 @@ fn check_reintent(
         ("approved", _) => same_class,
         ("not_done", _) => !same_effect,
         ("not_sent", Class::Write) => same_class && (same_effect || row_taken_over),
+        ("unknown", Class::Write) => same_class && same_effect && has_upstream_key,
         ("not_sent" | "unknown", Class::Read) => same_class,
         _ => false,
     };

@@ -18,7 +18,7 @@ use tw_model::{CallId, DigestKey, MasterKey, RunId, WallMs};
 
 pub use blobs::Blob;
 pub use lease::Epoch;
-pub use ledger::{EffectRow, EffectState};
+pub use ledger::{EffectRow, EffectState, RepeatCheck};
 pub use limits::CircuitBreakerConfig;
 pub use log::{Appended, RunSummary};
 

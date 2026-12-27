@@ -4,14 +4,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use tw_model::{Class, Decision, PolicyHash, SchemaHash, SecretName, ServerName, Target, ToolName};
+
+use crate::template::misplaced_reference;
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
     #[error("invalid policy file: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error(
+        "invalid policy file: probe of {server}.{tool} {needs}: only the key tells this write from an equal one"
+    )]
+    Probe {
+        server: ServerName,
+        tool: ToolName,
+        needs: &'static str,
+    },
 }
 
 /// A parsed policy file and the hash of its bytes, recorded in `RunStarted`.
@@ -55,31 +66,44 @@ pub struct ToolPolicy {
     pub dry_run: Option<DryRunStub>,
 }
 
-/// Where the derived upstream key is sent, and how long the upstream dedups it.
+/// Where the derived upstream key is sent, and how long the upstream dedups it. A write
+/// whose outcome is unknown is resent once under its key, and only from the environment,
+/// working directory and server config it was first sent with. Files the server reads,
+/// such as a credentials file or a profile, are not compared: switching account in one
+/// inside the window can send the write to an account that never saw the key.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamKeySlot {
-    /// JSON Pointer into the call's arguments.
+    /// JSON Pointer to a member the call's arguments do not have, in an object they do.
+    #[serde(deserialize_with = "slot_pointer")]
     pub arg: String,
     pub window_hours: u32,
 }
 
-/// A call whose `args` values may be `$args/...` or `$result/...` JSON Pointers.
+/// A call whose `args` values may be `$args/...` or `$result/...` JSON Pointers. A reference
+/// is a whole value; one inside other text is refused.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallTemplate {
     pub tool: ToolName,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "template_args")]
     pub args: toml::Table,
 }
 
+/// A read that shows whether a write whose outcome is unknown was done. It is sent only
+/// while the policy has `tool` pinned as an allowed read. Its `args` must hold
+/// `"$upstream_key"`, which needs an `upstream_key` in the same entry.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Probe {
+    /// A tool of the same server.
     pub tool: ToolName,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "template_args")]
     pub args: toml::Table,
-    /// JSON Pointer into the probe result; present means the write was done.
+    /// `$result/...` pointer into the probe's structured result. A value there means the
+    /// write was done, unless it is empty: null, false, zero, `""`, `[]` or `{}`. An empty
+    /// or missing value proves nothing.
+    #[serde(deserialize_with = "result_pointer")]
     pub done_if: String,
 }
 
@@ -89,9 +113,31 @@ pub struct DryRunStub {
     pub result: toml::Value,
 }
 
+impl ToolPolicy {
+    /// What the entry's probe lacks to find this write and no equal one.
+    fn probe_needs(&self) -> Option<&'static str> {
+        let probe = self.probe.as_ref()?;
+        if self.upstream_key.is_none() {
+            return Some("needs an upstream_key entry");
+        }
+        (!probe.asks_for_upstream_key()).then_some("must pass \"$upstream_key\" in its args")
+    }
+}
+
 impl Policy {
     pub fn parse(text: &str) -> Result<Self, PolicyError> {
         let file: PolicyFile = toml::from_str(text)?;
+        for (server, policy) in &file.server {
+            for (tool, entry) in &policy.tool {
+                if let Some(needs) = entry.probe_needs() {
+                    return Err(PolicyError::Probe {
+                        server: server.clone(),
+                        tool: tool.clone(),
+                        needs,
+                    });
+                }
+            }
+        }
         Ok(Self {
             hash: PolicyHash::of(text.as_bytes()),
             servers: file.server,
@@ -118,6 +164,13 @@ impl Policy {
             .unwrap_or(Decision::Allow)
     }
 
+    /// The entry of a tool whose current `schema` is the one the entry pins.
+    pub fn reviewed(&self, target: &Target, schema: &SchemaHash) -> Option<&ToolPolicy> {
+        self.entry(target).filter(|entry| {
+            *schema != SchemaHash::UNLISTED && entry.schema.as_ref() == Some(schema)
+        })
+    }
+
     /// Every secret name any entry allows.
     pub fn secret_names(&self) -> BTreeSet<SecretName> {
         self.servers
@@ -126,4 +179,34 @@ impl Policy {
             .flat_map(|entry| entry.secrets.iter().cloned())
             .collect()
     }
+}
+
+fn slot_pointer<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(input)?;
+    if raw.starts_with('/') {
+        return Ok(raw);
+    }
+    Err(D::Error::custom(format!(
+        "upstream_key arg {raw:?} must be a JSON Pointer such as \"/idempotency_key\""
+    )))
+}
+
+fn template_args<'de, D: Deserializer<'de>>(input: D) -> Result<toml::Table, D::Error> {
+    let args = toml::Table::deserialize(input)?;
+    match misplaced_reference(&args) {
+        None => Ok(args),
+        Some(text) => Err(D::Error::custom(format!(
+            "args text {text:?} would be sent as written; a reference such as \"$args/title\" must be a whole value"
+        ))),
+    }
+}
+
+fn result_pointer<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(input)?;
+    if raw.starts_with("$result/") {
+        return Ok(raw);
+    }
+    Err(D::Error::custom(format!(
+        "probe done_if {raw:?} must start with \"$result/\""
+    )))
 }

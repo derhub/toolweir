@@ -1,5 +1,6 @@
-//! The `tw` commands. Every command but `secret set` first recovers calls a crashed process left `Intended`. Shown text has
-//! control and hidden characters escaped (behaviour of the legacy
+//! The `tw` commands. Every command but `secret set` first recovers calls a crashed
+//! process left `Intended` and settles unknown writes as far as policy allows. Shown text
+//! has control and hidden characters escaped (behaviour of the legacy
 //! `src/store/workflows.rs` `escape_control`).
 
 use std::fs;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
-use tw_gateway::{CallRequest, Delivered, Gateway, GatewayError, Recovered, ServersFile};
+use tw_gateway::{CallRequest, Delivered, Gateway, GatewayError, Recovered, ServersFile, Verdict};
 use tw_model::{CallId, LineageId, RunId, SecretName, ServerName, StepLabel, Target, ToolName};
 use tw_policy::Policy;
 use tw_sandbox::SandboxError;
@@ -81,6 +82,10 @@ enum GatewayCommand {
         run: String,
         call: String,
         outcome: ResolveOutcome,
+        /// With `done`: the tool's result as JSON, which the script receives; null when
+        /// not given.
+        #[arg(long, value_name = "JSON")]
+        result: Option<String>,
     },
     /// Show the call a suspended script waits for, approve it, and resume the script.
     /// Answering no leaves it waiting; `deny` refuses it.
@@ -94,7 +99,7 @@ enum GatewayCommand {
     /// Refuse the call a suspended script waits for and resume the script, which gets a
     /// `ToolDenied` error.
     Deny { run: String, call: String },
-    /// Continue a script run whose process died.
+    /// Continue a script run whose process died, or whose unknown call is settled.
     Resume { run: String },
     /// Serve `search` and `execute` to an agent over MCP, on stdio by default.
     Mcp {
@@ -163,6 +168,17 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     for recovered in gateway.recover().await? {
         note(&format!("recovered {}", recovered_line(&recovered)));
     }
+    // Parsed first: the call the user is about to settle is theirs to decide.
+    let deciding = match &command {
+        GatewayCommand::Resolve { run, call, .. } => {
+            Some((RunId::parse(run)?, CallId::parse(call)?))
+        }
+        _ => None,
+    };
+    let deciding = deciding.as_ref().map(|(run, call)| (run, call));
+    gateway
+        .settle_unknowns(deciding, |settled| note(&settled_line(&settled)))
+        .await?;
     match command {
         GatewayCommand::Call {
             target, args, step, ..
@@ -173,9 +189,19 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         GatewayCommand::Runs {
             command: RunsCommand::Show { run },
         } => runs::show(&gateway.store(), &RunId::parse(&run)?),
-        GatewayCommand::Resolve { run, call, outcome } => {
+        GatewayCommand::Resolve {
+            run,
+            call,
+            outcome,
+            result,
+        } => {
             let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
-            gateway.resolve(&run, &call, matches!(outcome, ResolveOutcome::Done))?;
+            let result = given_result(&gateway, outcome, result.as_deref())?;
+            let verdict = match outcome {
+                ResolveOutcome::Done => Verdict::Done(&result),
+                ResolveOutcome::NotDone => Verdict::NotDone,
+            };
+            gateway.resolve(&run, &call, verdict)?;
             println!("resolved run={run} call={call}");
             match script::resume(&gateway, &run).await {
                 // A `tw call` run has no script to continue.
@@ -388,6 +414,24 @@ async fn call(
     Ok(exit)
 }
 
+/// The result `tw resolve` settles a call with.
+fn given_result(
+    gateway: &Gateway,
+    outcome: ResolveOutcome,
+    result: Option<&str>,
+) -> anyhow::Result<Value> {
+    let Some(result) = result else {
+        return Ok(Value::Null);
+    };
+    if matches!(outcome, ResolveOutcome::NotDone) {
+        bail!("--result goes with done; a call that was not done has no result");
+    }
+    let result = serde_json::from_str(result)
+        .map_err(|err| anyhow::anyhow!("--result is not valid JSON: {err}"))?;
+    refuse_plaintext_secrets(gateway, "contents of --result", &result)?;
+    Ok(result)
+}
+
 /// Refuses input that holds the value of any secret the policy or `secrets.toml` names,
 /// in any scrubbed form: a secret is passed as `{"$secret": name}`, so its value never
 /// reaches the log or a tool the policy did not allow it for.
@@ -477,6 +521,18 @@ impl Drop for EchoOff {
         unsafe {
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
         }
+    }
+}
+
+/// A write that comes back unknown from settling was sent a second time, which the user
+/// has to know to check it.
+fn settled_line(settled: &Recovered) -> String {
+    let (run, call, line) = (&settled.run, &settled.call, recovered_line(settled));
+    match settled.outcome {
+        Delivered::Unknown { .. } => format!(
+            "resent {line}\nThe call was sent once more under its upstream key and is still unknown; it will not be sent again. Check it, then run: tw resolve {run} {call} done|not-done"
+        ),
+        _ => format!("settled {line}"),
     }
 }
 

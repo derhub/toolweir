@@ -5,6 +5,9 @@
 //! a request once after a session-expired 404; the server answered that 404 without
 //! running the call, so it is not a second send of an applied write.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+
 use thiserror::Error;
 use tokio::process::Command;
 use tw_model::{HTTP_TOKEN_ENVS, UnknownCause};
@@ -12,6 +15,8 @@ use tw_model::{HTTP_TOKEN_ENVS, UnknownCause};
 use crate::config::ServerConfig;
 
 const REDACTED: &str = "[REDACTED]";
+/// Every shell sets these anew; they do not tell one account from another.
+const SHELL_BOOKKEEPING: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
 /// Shorter values would redact ordinary words.
 const MIN_SECRET_LEN: usize = 4;
 
@@ -41,6 +46,22 @@ pub(crate) fn child_command(config: &ServerConfig) -> Command {
         cmd.env(key, value);
     }
     cmd
+}
+
+/// The environment [`child_command`] gives the server, without inherited shell
+/// bookkeeping. Holds credentials.
+pub(crate) fn child_env(config: &ServerConfig) -> BTreeMap<OsString, OsString> {
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for name in HTTP_TOKEN_ENVS.into_iter().chain(SHELL_BOOKKEEPING) {
+        env.remove(std::ffi::OsStr::new(name));
+    }
+    env.extend(
+        config
+            .env
+            .iter()
+            .map(|(name, value)| (name.into(), value.into())),
+    );
+    env
 }
 
 /// Replaces every configured sensitive value in `text`, longest first so a value that

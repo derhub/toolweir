@@ -1,7 +1,7 @@
 //! The single effect path of the event-sourced core. Every upstream call goes through
-//! [`Gateway::invoke`]: classify, decide, limits, approval, one write-ahead `Intended`
-//! transaction, binding of secret handles, one send, and a terminal event committed
-//! before the outcome is returned. Results and error text are scrubbed of every bound
+//! [`Gateway::invoke`]: classify, decide, limits, approval, binding of secret handles, one
+//! write-ahead `Intended` transaction, one send, and a terminal event committed before
+//! the outcome is returned. Results and error text are scrubbed of every bound
 //! secret before they are persisted or returned. No other workspace crate depends on
 //! `tw-upstream`.
 //!
@@ -14,6 +14,7 @@ mod failpoint;
 mod history;
 mod invoke;
 mod recover;
+mod resolve;
 mod script;
 
 use std::cell::{Cell, Ref, RefCell};
@@ -22,8 +23,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
-    BlobRef, CallId, DigestKey, IdentifierError, LineageId, RuleId, RunId, Seed, StepAssigner,
-    StepLabel, Target, UnknownCause, WallMs,
+    BlobRef, CallId, DigestKey, EarlierSend, IdentifierError, LineageId, RuleId, RunId, Seed,
+    StepAssigner, StepLabel, Target, UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
@@ -34,6 +35,7 @@ pub use approval::PendingApproval;
 pub use catalog::{Catalog, CatalogTool};
 pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
+pub use resolve::Verdict;
 pub use script::ResumedRun;
 pub use tw_upstream::{ConfigError, ServerConfig, ServersFile};
 
@@ -71,6 +73,14 @@ pub enum GatewayError {
     NoApprovalPending { run: RunId, call: CallId },
     #[error("run {run} call {call} changed since it was shown; look at it again")]
     ApprovalChanged { run: RunId, call: CallId },
+    #[error("run {0}: the store refused to log an event")]
+    NotLogged(RunId),
+    /// Settling a call of `run` on the user's behalf failed.
+    #[error("run {run}: {source}")]
+    Settling {
+        run: RunId,
+        source: Box<GatewayError>,
+    },
 }
 
 /// Asks the user whether one call may be sent.
@@ -85,6 +95,8 @@ pub struct ApprovalRequest<'a> {
     pub args: &'a Map<String, Value>,
     pub class: tw_model::Class,
     pub schema: tw_model::SchemaHash,
+    /// Another run already sent exactly this call; approving sends it again.
+    pub repeats: Option<&'a EarlierSend>,
 }
 
 /// One `tw.call(target, args, { step })`, `tw.read`, or `tw.prompt`.
@@ -268,7 +280,7 @@ impl Gateway {
             source,
             lineage: lineage.clone(),
         };
-        let started_at = committed_at(&store.append(&run, epoch, started)?);
+        let started_at = committed_at(&run, &store.append(&run, epoch, started)?)?;
         Ok(RunHandle {
             run,
             lineage,
@@ -317,7 +329,8 @@ impl Gateway {
         Ok(store.heartbeat(&run.run, &self.owner, run.epoch, now(), LEASE_MARGIN)?)
     }
 
-    /// Appends one event that is no `Intended`, so the ledger cannot block it.
+    /// Appends one event that must be logged. An `Intended` may be refused as a duplicate,
+    /// so whoever sends it matches on [`Appended`] instead.
     fn append(
         &self,
         run: &RunId,
@@ -325,7 +338,7 @@ impl Gateway {
         body: tw_model::Body,
     ) -> Result<WallMs, GatewayError> {
         let appended = self.store.borrow_mut().append(run, epoch, body)?;
-        Ok(committed_at(&appended))
+        committed_at(run, &appended)
     }
 
     fn put_json(&self, run: &RunId, value: &Value) -> Result<BlobRef, GatewayError> {
@@ -374,12 +387,13 @@ impl Gateway {
 /// The script every `tw call` run records.
 const CALL_SCRIPT: &str = "tw.call(t, a)";
 
-/// The commit time of an appended event. A blocked duplicate commits nothing; it is
-/// only possible for `Intended`, whose caller handles it first.
-fn committed_at(appended: &Appended) -> WallMs {
+/// The commit time of an appended event; an error when the store wrote nothing.
+fn committed_at(run: &RunId, appended: &Appended) -> Result<WallMs, GatewayError> {
     match appended {
-        Appended::Recorded(event) => event.at,
-        Appended::DuplicateBlocked => now(),
+        Appended::Recorded(event) => Ok(event.at),
+        Appended::DuplicateBlocked | Appended::Repeats(_) => {
+            Err(GatewayError::NotLogged(run.clone()))
+        }
     }
 }
 

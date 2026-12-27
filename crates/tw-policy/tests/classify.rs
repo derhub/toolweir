@@ -297,3 +297,69 @@ fn retrieval_is_read_and_allowed_unless_the_server_says_otherwise() {
         ]
     );
 }
+
+#[test]
+fn reference_inside_other_text_is_refused() {
+    let parse = |table: &str| {
+        Policy::parse(&format!("[server.github.tool.create_issue]\n{table}\n"))
+            .map_err(|err| err.to_string())
+    };
+    let probe = |args: &str| {
+        format!("{KEY_SLOT}\nprobe = {{ tool = \"t\", args = {args}, done_if = \"$result/x\" }}")
+    };
+
+    for (args, refused) in [
+        (r#"{ q = "title:$args/title" }"#, "title:$args/title"),
+        (r#"{ q = "$args/a $args/b" }"#, "$args/a $args/b"),
+        (r#"{ q = "key=$upstream_key" }"#, "key=$upstream_key"),
+        (r#"{ q = [{ r = "n $result/n" }] }"#, "n $result/n"),
+        (r#"{ q = "$args" }"#, "$args"),
+        (r#"{ "$args/title" = 1 }"#, "$args/title"),
+    ] {
+        let compensate = format!("compensate = {{ tool = \"t\", args = {args} }}");
+        for table in [probe(args), compensate] {
+            let err = parse(&table).unwrap_err();
+            let expected = format!("args text {refused:?} would be sent as written");
+            assert!(err.contains(&expected), "{table}: {err}");
+        }
+    }
+    for args in [
+        r#"{ q = "$args/first name", k = ["$upstream_key"], n = "$result/n" }"#,
+        r#"{ q = "costs $5, $argsort", k = "$upstream_key" }"#,
+    ] {
+        assert!(parse(&probe(args)).is_ok(), "{args}");
+    }
+}
+
+const KEY_SLOT: &str = r#"upstream_key = { arg = "/key", window_hours = 24 }"#;
+
+#[test]
+fn probe_that_cannot_ask_for_the_upstream_key_is_refused() {
+    let parse = |slot: &str, args: &str| {
+        let probe = format!("probe = {{ tool = \"t\", args = {args}, done_if = \"$result/x\" }}");
+        Policy::parse(&format!(
+            "[server.github.tool.create_issue]\n{slot}\n{probe}\n"
+        ))
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    };
+    let no_slot = "invalid policy file: probe of github.create_issue needs an upstream_key entry: \
+                   only the key tells this write from an equal one";
+    let not_asked = "invalid policy file: probe of github.create_issue must pass \"$upstream_key\" \
+                     in its args: only the key tells this write from an equal one";
+
+    assert_eq!(
+        [
+            parse("", r#"{ q = "$upstream_key" }"#),
+            parse(KEY_SLOT, r#"{ q = "$args/title" }"#),
+            parse(KEY_SLOT, "{}"),
+            parse(KEY_SLOT, r#"{ q = [{ is = "$upstream_key" }] }"#),
+        ],
+        [
+            Err(no_slot.to_owned()),
+            Err(not_asked.to_owned()),
+            Err(not_asked.to_owned()),
+            Ok(()),
+        ]
+    );
+}

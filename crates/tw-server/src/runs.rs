@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use anyhow::bail;
 use serde::Serialize;
 use tw_model::{
-    Body, CallId, Class, EffectEvent, Event, Outcome, Resolution, RunEnd, RunId, StepKey,
-    UnknownCause, Waiting,
+    ApprovalReason, Body, CallId, Class, EffectEvent, Event, Outcome, Resolution, Resolver, RunEnd,
+    RunId, StepKey, UnknownCause, Waiting,
 };
 use tw_store::Store;
 
@@ -61,14 +61,21 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
     }
     let mut lineage = String::new();
     let mut state = "running";
+    let mut unresolved = None;
     for Event { body, .. } in &events {
         match body {
             Body::RunStarted { lineage: l, .. } => lineage = l.to_string(),
             Body::Suspended { waiting } => {
                 state = match waiting {
                     Waiting::Approval(_) => "awaiting_approval",
-                    Waiting::Resolution(_) => "needs_resolution",
+                    Waiting::Resolution(call) => {
+                        unresolved = Some(call);
+                        "needs_resolution"
+                    }
                 }
+            }
+            Body::Effect(EffectEvent::Resolved { call, .. }) if unresolved == Some(call) => {
+                state = "resumable";
             }
             Body::Resumed => state = "running",
             Body::Finished { end } => {
@@ -145,10 +152,18 @@ fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
             view.class = Some(*class);
             view.state = "intended";
         }
-        EffectEvent::ApprovalRequested { step, class, .. } => {
+        EffectEvent::ApprovalRequested {
+            step,
+            class,
+            reason,
+            ..
+        } => {
             view.step = Some(step.clone());
             view.class = Some(*class);
             view.state = "awaiting_approval";
+            if let ApprovalReason::Repeats(earlier) = reason {
+                view.detail = format!(" repeats_run={} repeats_call={}", earlier.run, earlier.call);
+            }
         }
         EffectEvent::ApprovalDecided { approved, .. } => {
             view.state = if *approved { "approved" } else { "declined" };
@@ -171,12 +186,17 @@ fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
             view.state = "unknown";
             view.detail = format!(" cause={}", cause_name(*cause));
         }
-        EffectEvent::Resolved { to, .. } => {
+        EffectEvent::Resolved { to, by, .. } => {
             view.state = match to {
                 Resolution::Done(_) => "done",
                 Resolution::NotDone => "not_done",
             };
-            view.detail = " resolved_by=user".to_owned();
+            let by = match by {
+                Resolver::User => "user",
+                Resolver::Probe => "probe",
+                Resolver::UpstreamKeyRetry => "upstream_key_retry",
+            };
+            view.detail = format!(" resolved_by={by}");
         }
     }
 }

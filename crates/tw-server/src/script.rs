@@ -148,7 +148,7 @@ pub(crate) fn print(report: &Report) -> ExitCode {
         End::Suspended(Waiting::Resolution(call)) => {
             println!("{status} run={run} call={call}");
             eprintln!(
-                "The upstream may have applied this call. Check it, then run: tw resolve {run} {call} done|not-done"
+                "The upstream may have applied this call. Check it, then run: tw resolve {run} {call} done|not-done\nWith done, --result <json> gives the script the result it had."
             );
             ExitCode::from(EXIT_UNKNOWN)
         }

@@ -164,6 +164,7 @@ fn intended_read(call: &str) -> Body {
         args,
         effect,
         content,
+        upstream_key: None,
     })
 }
 

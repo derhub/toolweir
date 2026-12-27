@@ -208,6 +208,9 @@ impl SecretsFile {
 pub struct Bound {
     pub args: Map<String, Value>,
     pub values: Vec<SecretValue>,
+    /// Whether a proxy replaces part of `args` on the wire, so they are not all that is
+    /// sent.
+    pub has_placeholder: bool,
 }
 
 pub struct Vault {
@@ -404,6 +407,7 @@ impl Vault {
     /// `args` with each `{"$secret": name}` replaced by its value.
     pub fn bind(&self, args: &Map<String, Value>) -> Result<Bound, VaultError> {
         let mut values = Vec::new();
+        let mut has_placeholder = false;
         let bound = map_handles(&Value::Object(args.clone()), &mut |name| {
             Ok::<_, VaultError>(match self.resolve(name)? {
                 Resolved::Value(value) => {
@@ -411,13 +415,20 @@ impl Vault {
                     values.push(value);
                     text
                 }
-                Resolved::Placeholder(placeholder) => Value::from(placeholder),
+                Resolved::Placeholder(placeholder) => {
+                    has_placeholder = true;
+                    Value::from(placeholder)
+                }
             })
         })?;
         let Value::Object(args) = bound else {
             return Err(VaultError::Handle(HandleError::Malformed));
         };
-        Ok(Bound { args, values })
+        Ok(Bound {
+            args,
+            values,
+            has_placeholder,
+        })
     }
 }
 

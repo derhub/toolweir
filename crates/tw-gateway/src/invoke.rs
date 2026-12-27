@@ -1,17 +1,18 @@
 //! `Gateway::invoke`: the ordered steps of one guarded call, and the send loop shared
 //! with recovery. Arguments are logged and digested with secret handles in place; each
-//! attempt binds the values after its `Intended` commits and only for its send.
+//! attempt binds the values anew, only for its send. A write with an upstream key also logs
+//! a keyed digest of the bound arguments and the server, which a resend must match.
 
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tw_model::{
-    ApprovalReason, ArgsDigest, BlobRef, Body, CallId, Class, ContentKey, Decision, EffectEvent,
-    EffectKey, Issued, LineageId, Outcome, RuleId, RunId, SchemaHash, StepKey, Target, ToolName,
-    WallMs, secret_handles,
+    ApprovalReason, ArgsDigest, BlobRef, Body, CallId, Class, ContentKey, Decision, EarlierSend,
+    EffectEvent, EffectKey, Issued, LineageId, Outcome, RuleId, RunId, SchemaHash, SendDigest,
+    SentKey, StepKey, Target, ToolName, UpstreamKey, WallMs, secret_handles,
 };
-use tw_policy::{Annotations, Classification, classify, disallowed_secret};
-use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch};
+use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
+use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
 use tw_upstream::{CallReply, Connection, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
@@ -22,7 +23,11 @@ use crate::{
 };
 
 /// Longest wait between two send attempts.
-const MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Refuses a tool whose server could not be reached or listed.
+pub(crate) const UNLISTED_RULE: &str = "upstream:unlisted";
+/// How long a write of another run with the same content needs approval to be sent again.
+const REPEAT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// One write-ahead intent and what each of its sends needs.
 pub(crate) struct Intent {
@@ -37,6 +42,19 @@ pub(crate) struct Intent {
     pub(crate) content: ContentKey,
     /// The listed hints the decision used; a fresh connection must list the same.
     pub(crate) annotations: Annotations,
+    /// Added to the arguments of every send; not part of `args` or `content`.
+    pub(crate) upstream_key: Option<SentKey>,
+    /// The earlier send of the same content the user accepted.
+    pub(crate) repeats: Option<EarlierSend>,
+}
+
+/// What came of handing an intent to the send loop.
+pub(crate) enum Sent {
+    Settled(Settlement),
+    /// The ledger, or the rate limit, refused the first attempt; nothing was sent.
+    Blocked,
+    /// Another run sent the same content; the user must accept that first.
+    Repeats(EarlierSend),
 }
 
 /// A call with its identity fixed: position, step, and content.
@@ -70,9 +88,15 @@ pub enum Issue {
     Pending(IssuedCall),
 }
 
-/// Per attempt: the arguments with secrets bound, or why binding sent nothing.
-enum Binding {
-    Bound(Map<String, Value>),
+/// Per attempt: the arguments with secrets and upstream key bound, or why binding sent
+/// nothing.
+pub(crate) enum Binding {
+    Bound {
+        args: Map<String, Value>,
+        /// Of a write with an upstream key, unless a proxy changes the arguments later or
+        /// the server it goes to cannot be identified.
+        digest: Option<SendDigest>,
+    },
     Failed(String),
 }
 
@@ -93,7 +117,8 @@ impl From<SendError> for Failure {
 }
 
 impl Intent {
-    fn event(&self) -> Body {
+    /// The `Intended` of one send, with the `digest` its binding gave.
+    pub(crate) fn event(&self, digest: Option<SendDigest>) -> Body {
         Body::Effect(EffectEvent::Intended {
             call: self.call.clone(),
             step: self.step.clone(),
@@ -103,6 +128,10 @@ impl Intent {
             args: self.args_blob,
             effect: self.effect,
             content: self.content,
+            upstream_key: self
+                .upstream_key
+                .clone()
+                .map(|sent| SentKey { digest, ..sent }),
         })
     }
 }
@@ -161,9 +190,9 @@ impl Gateway {
     }
 
     /// Runs one issued call: classify, decide (deny, or a secret handle the policy does
-    /// not allow for this tool, refuses), approval, breaker and rate slot, then per
-    /// attempt one transaction (epoch check, ledger reserve for a Write, `Intended`),
-    /// secret binding, and one send. The terminal event is committed before this
+    /// not allow for this tool, refuses), breaker, approval (also for a write another run
+    /// sent within the last 7 days), rate slot, then per attempt secret binding, one
+    /// transaction (epoch check, ledger reserve for a Write, `Intended`), and one send. The terminal event is committed before this
     /// returns. Only `NotSent`, and a Read's `Unknown`, are sent again, per the server's
     /// retry policy and with the same effect key.
     ///
@@ -211,7 +240,16 @@ impl Gateway {
         // not be listed can never be sent; refuse it before anyone is asked.
         let is_tool = matches!(issued.target, Target::Tool { .. });
         if is_tool && schema == SchemaHash::UNLISTED {
-            return self.deny(run, &issued, "upstream:unlisted");
+            return self.deny(run, &issued, UNLISTED_RULE);
+        }
+        let slot = self
+            .policy
+            .reviewed(&issued.target, &schema)
+            .and_then(|entry| entry.upstream_key.as_ref())
+            .filter(|_| class == Class::Write);
+        // A key the caller chose would not be the one a retry repeats.
+        if slot.is_some_and(|slot| !slot.fill(&mut issued.args.clone(), "")) {
+            return self.deny(run, &issued, "upstream_key:slot_unusable");
         }
         // Breaker and the first rate slot come before approval, so a refused call never
         // asks the user. A call that suspends takes its slot when it is resumed.
@@ -230,9 +268,20 @@ impl Gateway {
         let reclassified = past
             .and_then(|past| past.class)
             .is_some_and(|past| past != class);
+        let effect = match past.and_then(|past| past.attempt) {
+            Some(attempt) => EffectKey::derive(&self.key, &run.lineage, &issued.step, attempt),
+            None => self.next_attempt_key(&run.lineage, &issued.step)?,
+        };
+        let content = ContentKey::derive(&self.key, &issued.target, &issued.digest);
+        let accepted = past.and_then(|past| past.repeats.clone());
+        // Asked about here so one prompt covers policy and repeat; the append checks again.
+        let repeats = match class {
+            Class::Write => self.repeated(&run.run, &effect, &content, accepted.as_ref())?,
+            Class::Read => None,
+        };
         let must_ask = decision == Decision::Approve || reclassified;
-        if must_ask && run.suspends && !approved {
-            return self.ask(run, &issued, class, schema);
+        if run.suspends && (repeats.is_some() || must_ask && !approved) {
+            return self.ask(run, &issued, class, schema, repeats);
         }
         if !self.take_rate_slot(&issued.target, &config)? {
             return self.deny(run, &issued, "limit:rate");
@@ -242,16 +291,24 @@ impl Gateway {
             args: &issued.args,
             class,
             schema,
+            repeats: repeats.as_ref(),
         };
-        if decision == Decision::Approve && !run.suspends && !self.approver.approve(&request) {
+        let must_ask = decision == Decision::Approve || repeats.is_some();
+        if must_ask && !run.suspends && !self.approver.approve(&request) {
             return self.deny(run, &issued, DECLINED);
         }
 
-        let intent = Intent {
-            effect: self.next_attempt_key(&run.lineage, &issued.step)?,
+        let mut intent = Intent {
+            effect,
             args_blob: self.put_json(&run.run, &Value::Object(issued.args.clone()))?,
-            content: ContentKey::derive(&self.key, &issued.target, &issued.digest),
+            content,
             annotations,
+            upstream_key: slot.map(|slot| SentKey {
+                key: UpstreamKey::derive(&effect),
+                arg: slot.arg.clone(),
+                digest: None,
+            }),
+            repeats: repeats.clone().or(accepted),
             class,
             schema,
             call,
@@ -259,13 +316,47 @@ impl Gateway {
             target: issued.target.clone(),
             args: issued.args.clone(),
         };
-        let settled = self
-            .send_attempts(&run.run, run.epoch, &intent, &config, &mut conn, true)
-            .await?;
-        match settled {
-            Some(settled) => Ok(settled),
-            None => self.blocked(run, &issued, &intent),
+        loop {
+            let sent = self
+                .send_attempts(&run.run, run.epoch, &intent, &config, &mut conn, true)
+                .await?;
+            let earlier = match sent {
+                Sent::Settled(settled) => return Ok(settled),
+                Sent::Blocked => return self.blocked(run, &issued, &intent),
+                Sent::Repeats(earlier) => earlier,
+            };
+            // Another run sent the same content since the check above.
+            if run.suspends {
+                return self.ask(run, &issued, class, schema, Some(earlier));
+            }
+            let request = ApprovalRequest {
+                repeats: Some(&earlier),
+                ..request
+            };
+            if !self.approver.approve(&request) {
+                return self.deny(run, &issued, DECLINED);
+            }
+            intent.repeats = Some(earlier);
         }
+    }
+
+    /// The send of another run the user must accept before this write is sent. `None` when
+    /// the ledger holds the write's own effect key: it is then refused without asking.
+    fn repeated(
+        &self,
+        run: &RunId,
+        effect: &EffectKey,
+        content: &ContentKey,
+        accepted: Option<&EarlierSend>,
+    ) -> Result<Option<EarlierSend>, GatewayError> {
+        let store = self.store.borrow();
+        let held = store
+            .effect(effect)?
+            .is_some_and(|row| row.state != EffectState::NotSent);
+        if held {
+            return Ok(None);
+        }
+        Ok(store.earlier_send(content, run, repeat_check(accepted))?)
     }
 
     /// Lists the server to classify a tool. A server that cannot be reached or listed
@@ -315,6 +406,7 @@ impl Gateway {
         issued: &IssuedCall,
         class: Class,
         schema: SchemaHash,
+        repeats: Option<EarlierSend>,
     ) -> Result<Settlement, GatewayError> {
         let call = issued.call.clone();
         let requested = Body::Effect(EffectEvent::ApprovalRequested {
@@ -324,7 +416,7 @@ impl Gateway {
             schema,
             args: self.put_json(&run.run, &Value::Object(issued.args.clone()))?,
             args_digest: issued.digest,
-            reason: ApprovalReason::Policy,
+            reason: repeats.map_or(ApprovalReason::Policy, ApprovalReason::Repeats),
         });
         let at = self.append(&run.run, run.epoch, requested)?;
         let delivered = Delivered::AwaitingApproval { call };
@@ -378,7 +470,11 @@ impl Gateway {
         }
     }
 
-    fn take_rate_slot(&self, target: &Target, config: &ServerConfig) -> Result<bool, GatewayError> {
+    pub(crate) fn take_rate_slot(
+        &self,
+        target: &Target,
+        config: &ServerConfig,
+    ) -> Result<bool, GatewayError> {
         let mut store = self.store.borrow_mut();
         Ok(store.take_rate_slot(target.server(), config.max_calls_per_minute, now())?)
     }
@@ -388,8 +484,7 @@ impl Gateway {
     /// event. A Write stops at its first `Unknown`; `NotSent` and a Read's `Unknown`
     /// retry when a rate slot is free. The slot is taken before the wait, so the event
     /// that ends the call is always the last one and replay delivers it in its live
-    /// place. `None` when nothing was sent because the ledger or the rate limit refused
-    /// the first attempt.
+    /// place.
     pub(crate) async fn send_attempts(
         &self,
         run: &RunId,
@@ -398,9 +493,9 @@ impl Gateway {
         config: &ServerConfig,
         conn: &mut Option<Connection>,
         first_slot_taken: bool,
-    ) -> Result<Option<Settlement>, GatewayError> {
+    ) -> Result<Sent, GatewayError> {
         if !first_slot_taken && !self.take_rate_slot(&intent.target, config)? {
-            return Ok(None);
+            return Ok(Sent::Blocked);
         }
         let mut last = None;
         for attempt in 0..=config.max_retries {
@@ -411,23 +506,36 @@ impl Gateway {
             self.store
                 .borrow_mut()
                 .heartbeat(run, &self.owner, epoch, now(), ttl)?;
-            let appended = self.store.borrow_mut().append(run, epoch, intent.event())?;
-            if let Appended::DuplicateBlocked = appended {
-                return Ok(None);
+            let binding = self.bind(intent, config);
+            let digest = match &binding {
+                Binding::Bound { digest, .. } => *digest,
+                Binding::Failed(_) => None,
+            };
+            let check = repeat_check(intent.repeats.as_ref());
+            let appended =
+                self.store
+                    .borrow_mut()
+                    .append_send(run, epoch, intent.event(digest), check)?;
+            match appended {
+                Appended::Recorded(_) => {}
+                Appended::DuplicateBlocked => return Ok(Sent::Blocked),
+                Appended::Repeats(earlier) => return Ok(Sent::Repeats(earlier)),
             }
             failpoint::hit(Failpoint::IntentCommitted);
-            let args = match self.bind(&intent.args) {
-                Binding::Bound(args) => args,
+            let args = match binding {
+                Binding::Bound { args, .. } => args,
                 // Nothing reached the upstream: not a breaker failure, and the vault
                 // will not answer differently on a retry milliseconds later.
                 Binding::Failed(reason) => {
-                    return self.not_sent(run, epoch, intent, reason, false).map(Some);
+                    return self
+                        .not_sent(run, epoch, intent, reason, false)
+                        .map(Sent::Settled);
                 }
             };
             let sent = self.send_once(intent, &args, conn).await;
             failpoint::hit(Failpoint::SendReturned);
             match sent {
-                Ok(reply) => return self.complete(run, epoch, intent, reply).map(Some),
+                Ok(reply) => return self.complete(run, epoch, intent, reply).map(Sent::Settled),
                 Err(Failure::Changed(reason)) => {
                     // Never retried: a resend needs a new classification.
                     *conn = None;
@@ -465,7 +573,7 @@ impl Gateway {
                 now(),
             )?;
         }
-        Ok(last)
+        Ok(last.map_or(Sent::Blocked, Sent::Settled))
     }
 
     /// Whether another attempt follows `attempt`; if so its rate slot is taken.
@@ -502,14 +610,33 @@ impl Gateway {
     }
 
     /// Resolves every handle in `args`. The values join the scrubber before anything
-    /// can come back carrying them.
-    fn bind(&self, args: &Map<String, Value>) -> Binding {
-        match self.vault.bind(args) {
-            Ok(bound) => {
+    /// can come back carrying them. The upstream key goes in last, so it is never logged as
+    /// an argument.
+    pub(crate) fn bind(&self, intent: &Intent, config: &ServerConfig) -> Binding {
+        match self.vault.bind(&intent.args) {
+            Ok(mut bound) => {
                 for value in &bound.values {
                     self.scrubber.borrow_mut().add(value.expose());
                 }
-                Binding::Bound(bound.args)
+                if let Some(SentKey { key, arg, .. }) = &intent.upstream_key {
+                    let slot = UpstreamKeySlot {
+                        arg: arg.clone(),
+                        window_hours: 0,
+                    };
+                    if !slot.fill(&mut bound.args, key.as_str()) {
+                        return Binding::Failed(format!(
+                            "the arguments have no free slot {arg} for the upstream key, nothing was sent"
+                        ));
+                    }
+                }
+                let digest = (intent.upstream_key.is_some() && !bound.has_placeholder)
+                    .then(|| config.identity())
+                    .flatten()
+                    .map(|server| SendDigest::compute(&self.key, &server, &bound.args));
+                Binding::Bound {
+                    args: bound.args,
+                    digest,
+                }
             }
             Err(err) => Binding::Failed(format!("secret binding failed, nothing was sent: {err}")),
         }
@@ -584,6 +711,13 @@ impl Gateway {
             Delivered::Ok { call, result }
         };
         Ok(Settlement { at, delivered })
+    }
+}
+
+fn repeat_check(accepted: Option<&EarlierSend>) -> RepeatCheck<'_> {
+    RepeatCheck {
+        since: WallMs::new(now().get().saturating_sub(REPEAT_WINDOW_MS)),
+        accepted,
     }
 }
 

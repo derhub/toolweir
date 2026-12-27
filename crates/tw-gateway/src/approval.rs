@@ -1,7 +1,9 @@
 //! The user's decision on a call a suspended run waits for.
 
 use serde_json::{Map, Value};
-use tw_model::{ArgsDigest, Body, CallId, Class, EffectEvent, Event, RunId, SchemaHash, Target};
+use tw_model::{
+    ApprovalReason, ArgsDigest, Body, CallId, Class, EffectEvent, Event, RunId, SchemaHash, Target,
+};
 use tw_store::StoreError;
 
 use crate::{ApprovalRequest, Gateway, GatewayError};
@@ -16,6 +18,7 @@ pub struct PendingApproval {
     class: Class,
     schema: SchemaHash,
     args_digest: ArgsDigest,
+    reason: ApprovalReason,
 }
 
 impl PendingApproval {
@@ -25,6 +28,10 @@ impl PendingApproval {
             args: &self.args,
             class: self.class,
             schema: self.schema,
+            repeats: match &self.reason {
+                ApprovalReason::Repeats(earlier) => Some(earlier),
+                ApprovalReason::Policy => None,
+            },
         }
     }
 }
@@ -57,6 +64,7 @@ impl Gateway {
             schema,
             args,
             args_digest,
+            reason,
             ..
         }) = last
         else {
@@ -73,6 +81,7 @@ impl Gateway {
             class: *class,
             schema: *schema,
             args_digest: *args_digest,
+            reason: reason.clone(),
         })
     }
 

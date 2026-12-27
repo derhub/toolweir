@@ -1,8 +1,8 @@
 //! Cross-run effect ledger: one payload-free row per class Write effect, keyed by
 //! `effect_key`. The primary key is the duplicate guard; no lock is taken.
 
-use rusqlite::{OptionalExtension, Transaction, params};
-use tw_model::{CallId, ContentKey, EffectKey, LineageId, RunId, WallMs};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use tw_model::{CallId, ContentKey, EarlierSend, EffectKey, LineageId, RunId, WallMs};
 
 use crate::{Store, StoreError, corrupt};
 
@@ -66,16 +66,76 @@ pub(crate) enum Reservation {
     DuplicateBlocked,
 }
 
+/// Which earlier sends of the same content a write is held back for.
+#[derive(Debug, Clone, Copy)]
+pub struct RepeatCheck<'a> {
+    /// Older sends do not count.
+    pub since: WallMs,
+    /// The send the user was shown when they approved this one; it and every older one
+    /// no longer count.
+    pub accepted: Option<&'a EarlierSend>,
+}
+
+/// The latest write of a run other than `run` with the same content that was, or may have
+/// been, applied and still stands.
+pub(crate) fn earlier_send(
+    conn: &Connection,
+    content: &ContentKey,
+    run: &RunId,
+    check: RepeatCheck<'_>,
+) -> Result<Option<EarlierSend>, StoreError> {
+    let accepted = check.accepted;
+    let found = conn
+        .query_row(
+            "SELECT run, call, at FROM effects
+             WHERE content_key = ?1 AND at >= ?2 AND run != ?3
+               AND state NOT IN ('not_sent','not_done','compensated')
+               AND (?4 IS NULL OR (at > ?4 AND NOT (run = ?5 AND call = ?6)))
+             ORDER BY at DESC LIMIT 1",
+            params![
+                content.as_bytes(),
+                check.since.get(),
+                run.as_str(),
+                accepted.map(|send| send.at.get()),
+                accepted.map(|send| send.run.as_str()),
+                accepted.map(|send| send.call.as_str()),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((run, call, at)) = found else {
+        return Ok(None);
+    };
+    Ok(Some(EarlierSend {
+        run: RunId::parse(&run).map_err(|_| corrupt("run id", run))?,
+        call: CallId::parse(&call).map_err(|_| corrupt("call id", call))?,
+        at: WallMs::new(at),
+    }))
+}
+
 /// Inserts the ledger row for a write, or takes over a row whose send proved
-/// `NotSent`. Any other existing row blocks the write.
-pub(crate) fn reserve(tx: &Transaction<'_>, row: &EffectRow) -> Result<Reservation, StoreError> {
+/// `NotSent`. A write with an upstream key also takes back its own `Unknown` row, to be
+/// resent under that key. Any other existing row blocks the write.
+pub(crate) fn reserve(
+    tx: &Transaction<'_>,
+    row: &EffectRow,
+    has_upstream_key: bool,
+) -> Result<Reservation, StoreError> {
     let changed = tx.execute(
         "INSERT INTO effects (effect_key, content_key, lineage, run, call, state, at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'intended', ?6)
          ON CONFLICT (effect_key) DO UPDATE SET
              content_key = excluded.content_key, run = excluded.run, call = excluded.call,
              state = 'intended', at = excluded.at
-         WHERE effects.state = 'not_sent'",
+         WHERE effects.state = 'not_sent'
+             OR (?7 AND effects.state = 'unknown'
+                 AND effects.run = excluded.run AND effects.call = excluded.call)",
         params![
             row.effect.as_bytes(),
             row.content.as_bytes(),
@@ -83,6 +143,7 @@ pub(crate) fn reserve(tx: &Transaction<'_>, row: &EffectRow) -> Result<Reservati
             row.run.as_str(),
             row.call.as_str(),
             row.at.get(),
+            has_upstream_key,
         ],
     )?;
     Ok(if changed == 1 {
@@ -116,6 +177,16 @@ pub(crate) fn set_state(
 }
 
 impl Store {
+    /// The send [`Store::append_send`] would hold a write of `run` back for.
+    pub fn earlier_send(
+        &self,
+        content: &ContentKey,
+        run: &RunId,
+        check: RepeatCheck<'_>,
+    ) -> Result<Option<EarlierSend>, StoreError> {
+        earlier_send(&self.conn, content, run, check)
+    }
+
     pub fn effect(&self, effect: &EffectKey) -> Result<Option<EffectRow>, StoreError> {
         let raw = self
             .conn

@@ -1,0 +1,584 @@
+//! Settling writes whose outcome is unknown: by the user's word, by one resend under the
+//! upstream key the write was first sent with, or by a probe that shows its effect.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tw_model::{
+    Body, CallId, Class, Decision, EffectEvent, EffectKey, Event, LineageId, Resolution, Resolver,
+    RunId, ServerName, Target, UnknownCause,
+};
+use tw_policy::{
+    Annotations, Probe, ToolPolicy, UpstreamKeySlot, classify, disallowed_secret, expand,
+};
+use tw_store::{Appended, CircuitBreakerConfig, Epoch, RepeatCheck, StoreError};
+use tw_upstream::{SendError, ServerConfig};
+
+use crate::failpoint::{self, Failpoint};
+use crate::invoke::{Binding, Intent, MAX_BACKOFF, UNLISTED_RULE, breaker_config, listed};
+use crate::{CallRequest, Delivered, Gateway, GatewayError, Recovered, Start, lease_ttl, now};
+
+/// The script every probe run records.
+const PROBE_SCRIPT: &str = "tw.call(probe, args)";
+/// A write is not probed again sooner, so a burst of commands does not hammer its server.
+const PROBE_INTERVAL_MS: i64 = 5 * 60 * 1000;
+const HOUR_MS: i64 = 60 * 60 * 1000;
+/// For a server whose own breaker is off: settling runs at the start of every command, and
+/// a server that hangs would delay each of them by its call timeout.
+const SETTLE_BREAKER: CircuitBreakerConfig = CircuitBreakerConfig {
+    circuit_breaker_threshold: 1,
+    circuit_breaker_cooldown_ms: 5 * 60 * 1000,
+};
+
+/// What the user says became of a call whose outcome is unknown.
+#[derive(Debug, Clone, Copy)]
+pub enum Verdict<'a> {
+    /// It was applied; the script receives this result.
+    Done(&'a Value),
+    /// It was not applied; resuming the run sends it as a new attempt.
+    NotDone,
+}
+
+/// Servers that did not answer while the unknown writes were being settled.
+type Silent = BTreeSet<ServerName>;
+
+/// An unknown write whose run this process holds.
+struct Unsettled<'a> {
+    run: &'a RunId,
+    epoch: Epoch,
+    events: &'a [Event],
+    intent: &'a Intent,
+    config: &'a ServerConfig,
+    cause: UnknownCause,
+}
+
+/// What came of trying to resend an unknown write.
+enum Resend {
+    Done(Value),
+    /// Sent once more, and its outcome is still unknown.
+    Unknown(UnknownCause),
+    /// Nothing was sent.
+    NotResent,
+}
+
+/// A probe that may be sent, and the run it is sent in.
+struct ProbeCall<'a> {
+    probe: &'a Probe,
+    lineage: LineageId,
+    input: Value,
+    request: CallRequest,
+}
+
+impl Gateway {
+    /// Appends `Resolved { by: User }` for an `Unknown` call; any other state is refused
+    /// naming the call.
+    pub fn resolve(
+        &self,
+        run: &RunId,
+        call: &CallId,
+        verdict: Verdict<'_>,
+    ) -> Result<(), GatewayError> {
+        if self.store.borrow().read_run(run)?.is_empty() {
+            return Err(StoreError::UnknownRun(run.clone()).into());
+        }
+        self.holding(run, |epoch| {
+            let (to, next_attempt) = match verdict {
+                Verdict::Done(result) => (Resolution::Done(self.put_json(run, result)?), None),
+                Verdict::NotDone => (Resolution::NotDone, self.free_attempt(run, call)?),
+            };
+            let resolved = Body::Effect(EffectEvent::Resolved {
+                call: call.clone(),
+                to,
+                by: Resolver::User,
+                next_attempt,
+            });
+            self.append(run, epoch, resolved)
+        })?;
+        Ok(())
+    }
+
+    /// The first attempt of the call's step that the ledger holds no row for. `None` when
+    /// the log has no send of the call.
+    fn free_attempt(&self, run: &RunId, call: &CallId) -> Result<Option<u32>, GatewayError> {
+        let store = self.store.borrow();
+        let events = store.read_run(run)?;
+        let lineage = events.iter().find_map(|event| match &event.body {
+            Body::RunStarted { lineage, .. } => Some(lineage),
+            _ => None,
+        });
+        let step = events.iter().rev().find_map(|event| match &event.body {
+            Body::Effect(EffectEvent::Intended { call: of, step, .. }) if of == call => Some(step),
+            _ => None,
+        });
+        let (Some(lineage), Some(step)) = (lineage, step) else {
+            return Ok(None);
+        };
+        for attempt in 0..=u32::MAX {
+            let key = EffectKey::derive(&self.key, lineage, step, attempt);
+            if store.effect(&key)?.is_none() {
+                return Ok(Some(attempt));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Settles the unknown writes of unfinished runs that policy gives a way to settle:
+    /// one resend under the recorded upstream key inside its dedup window, then a probe.
+    /// Anything else, and any doubt, leaves a write unknown for the user. The write the
+    /// user is `deciding` right now is left alone, as is a run a live process holds.
+    ///
+    /// `tell` gets each write that was settled, and as `Unknown` each that was resent and
+    /// is still unknown, at once, so a later failure hides none. A server that does not
+    /// answer is not tried again for the rest.
+    pub async fn settle_unknowns(
+        &self,
+        deciding: Option<(&RunId, &CallId)>,
+        mut tell: impl FnMut(Recovered),
+    ) -> Result<(), GatewayError> {
+        let unknown = self.store.borrow().unknown_writes()?;
+        let mut silent = Silent::new();
+        for (run, call) in unknown {
+            if deciding == Some((&run, &call)) {
+                continue;
+            }
+            let outcome = self
+                .settle_unknown(&run, &call, &mut silent)
+                .await
+                .map_err(|source| GatewayError::Settling {
+                    run: run.clone(),
+                    source: Box::new(source),
+                })?;
+            if let Some(outcome) = outcome {
+                tell(Recovered { run, call, outcome });
+            }
+        }
+        Ok(())
+    }
+
+    /// What became of the write, committed; `None` when it was neither settled nor resent.
+    async fn settle_unknown(
+        &self,
+        run: &RunId,
+        call: &CallId,
+        silent: &mut Silent,
+    ) -> Result<Option<Delivered>, GatewayError> {
+        let events = self.store.borrow().read_run(run)?;
+        // Without its arguments a write can be neither resent nor probed for.
+        let intent = match self.last_intent(run, &events, call) {
+            Ok(Some(intent)) => intent,
+            Ok(None) | Err(GatewayError::ShreddedBlob { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let Some(entry) = self
+            .policy
+            .reviewed(&intent.target, &intent.schema)
+            .filter(|entry| entry.upstream_key.is_some() || entry.probe.is_some())
+        else {
+            return Ok(None);
+        };
+        let server = intent.target.server();
+        let Some(config) = self.upstream.server(server).cloned() else {
+            return Ok(None);
+        };
+        let breaker = settle_breaker(&config);
+        if silent.contains(server) || !self.store.borrow().breaker_allows(server, breaker, now())? {
+            return Ok(None);
+        }
+        let Some(epoch) = self.claim(run)? else {
+            return Ok(None);
+        };
+        let settled = self
+            .settle_claimed(run, epoch, &intent, entry, &config, silent)
+            .await;
+        self.give_up(run, epoch, settled)
+    }
+
+    async fn settle_claimed(
+        &self,
+        run: &RunId,
+        epoch: Epoch,
+        intent: &Intent,
+        entry: &ToolPolicy,
+        config: &ServerConfig,
+        silent: &mut Silent,
+    ) -> Result<Option<Delivered>, GatewayError> {
+        // Another process may have settled the call before the claim; from here only the
+        // holder of the epoch may append.
+        let events = self.store.borrow().read_run(run)?;
+        let Some(cause) = still_unknown(&events, intent) else {
+            return Ok(None);
+        };
+        // What the log and policy rule out is decided first, so a write nothing can settle
+        // costs no secret lookup and no server start.
+        let slot = entry
+            .upstream_key
+            .as_ref()
+            .filter(|slot| may_resend(&events, intent, slot))
+            .filter(|_| self.still_agreed(&events, intent, &Annotations::default()));
+        let slot = match slot {
+            Some(slot) if !self.sent_since(run, &events, intent)? => Some(slot),
+            _ => None,
+        };
+        let probe = match &entry.probe {
+            Some(probe) => self.probe_call(run, intent, probe)?,
+            None => None,
+        };
+        if slot.is_none() && probe.is_none() {
+            return Ok(None);
+        }
+        // The replies cannot be scrubbed without every secret; leave the write unknown
+        // instead of blocking the command.
+        if self.seed_scrubber().is_err() {
+            return Ok(None);
+        }
+        // Covers the resend and every attempt of the probe.
+        let ttl = (lease_ttl(config) + MAX_BACKOFF)
+            .checked_mul(config.max_retries.saturating_add(2))
+            .unwrap_or(Duration::from_secs(24 * 60 * 60));
+        self.store
+            .borrow_mut()
+            .heartbeat(run, &self.owner, epoch, now(), ttl)?;
+
+        let call = intent.call.clone();
+        let mut left = None;
+        if let Some(slot) = slot {
+            let unknown = Unsettled {
+                run,
+                epoch,
+                events: &events,
+                intent,
+                config,
+                cause,
+            };
+            match self.resend(&unknown, slot, silent).await? {
+                Resend::Done(result) => return Ok(Some(Delivered::Ok { call, result })),
+                Resend::Unknown(cause) => {
+                    left = Some(Delivered::Unknown {
+                        call: call.clone(),
+                        cause,
+                    });
+                }
+                Resend::NotResent => {}
+            }
+        }
+        let Some(probe) = probe.filter(|_| !silent.contains(intent.target.server())) else {
+            return Ok(left);
+        };
+        let Some(found) = self.probe(probe, intent, config, silent).await? else {
+            return Ok(left);
+        };
+        self.resolve_done(run, epoch, &intent.call, &found, Resolver::Probe)?;
+        Ok(Some(Delivered::Ok {
+            call,
+            result: found,
+        }))
+    }
+
+    /// Whether policy still lets this write be sent as the reviewed tool it was sent to,
+    /// and the user agreed where policy asks.
+    fn still_agreed(&self, events: &[Event], intent: &Intent, annotations: &Annotations) -> bool {
+        let current = classify(&self.policy, &intent.target, &intent.schema, annotations);
+        let agreed = match current.decision {
+            Decision::Allow => true,
+            Decision::Approve => was_approved(events, intent),
+            Decision::Deny => false,
+        };
+        let args = Value::Object(intent.args.clone());
+        let secrets_allowed = tw_model::secret_handles(&args).is_ok_and(|secrets| {
+            disallowed_secret(&self.policy, &intent.target, &intent.schema, &secrets).is_none()
+        });
+        current.class == Class::Write && agreed && secrets_allowed
+    }
+
+    /// Whether another run sent the same content after this write was first sent. A resend
+    /// would then come after a send the user made knowing of this one.
+    fn sent_since(
+        &self,
+        run: &RunId,
+        events: &[Event],
+        intent: &Intent,
+    ) -> Result<bool, GatewayError> {
+        let Some(check) = since_first_send(events, intent) else {
+            return Ok(false);
+        };
+        let store = self.store.borrow();
+        Ok(store.earlier_send(&intent.content, run, check)?.is_some())
+    }
+
+    /// The server did not answer: counted on its breaker, and not tried again in this pass.
+    fn unanswered(
+        &self,
+        server: &ServerName,
+        config: &ServerConfig,
+        silent: &mut Silent,
+    ) -> Result<(), GatewayError> {
+        silent.insert(server.clone());
+        let breaker = settle_breaker(config);
+        Ok(self.store.borrow().breaker_failed(server, breaker, now())?)
+    }
+
+    fn resolve_done(
+        &self,
+        run: &RunId,
+        epoch: Epoch,
+        call: &CallId,
+        result: &Value,
+        by: Resolver,
+    ) -> Result<(), GatewayError> {
+        let blob = self.put_json(run, result)?;
+        failpoint::hit(Failpoint::ResponseUncommitted);
+        let resolved = Body::Effect(EffectEvent::Resolved {
+            call: call.clone(),
+            to: Resolution::Done(blob),
+            by,
+            next_attempt: None,
+        });
+        self.append(run, epoch, resolved)?;
+        Ok(())
+    }
+
+    /// Sends the write once more with the key its first send carried, to the server and
+    /// with the arguments that send had, when policy would still send it. Only a success
+    /// settles it: an error reply or a failed send tells nothing about the first one, so
+    /// the call is unknown again.
+    async fn resend(
+        &self,
+        unknown: &Unsettled<'_>,
+        slot: &UpstreamKeySlot,
+        silent: &mut Silent,
+    ) -> Result<Resend, GatewayError> {
+        let Unsettled {
+            run,
+            epoch,
+            events,
+            intent,
+            config,
+            cause,
+        } = *unknown;
+        let server = intent.target.server();
+        let Target::Tool { tool, .. } = &intent.target else {
+            return Ok(Resend::NotResent);
+        };
+        // The upstream dedups per account: another server config or secret value may reach
+        // one that never saw the key.
+        let sent = intent.upstream_key.as_ref().and_then(|sent| sent.digest);
+        let args = match self.bind(intent, config) {
+            Binding::Bound { args, digest } if digest.is_some() && digest == sent => args,
+            Binding::Bound { .. } | Binding::Failed(_) => return Ok(Resend::NotResent),
+        };
+        let Ok(conn) = self.upstream.connect(server).await else {
+            self.unanswered(server, config, silent)?;
+            return Ok(Resend::NotResent);
+        };
+        let Ok(tool) = listed(&conn, tool).await else {
+            self.unanswered(server, config, silent)?;
+            return Ok(Resend::NotResent);
+        };
+        let still_allowed = tool.is_some_and(|(schema, annotations)| {
+            schema == intent.schema && self.still_agreed(events, intent, &annotations)
+        });
+        if !still_allowed || !self.take_rate_slot(&intent.target, config)? {
+            return Ok(Resend::NotResent);
+        }
+        // Connecting and listing took time the window may not have had left.
+        let Some(check) =
+            since_first_send(events, intent).filter(|_| may_resend(events, intent, slot))
+        else {
+            return Ok(Resend::NotResent);
+        };
+
+        let logged = self
+            .store
+            .borrow_mut()
+            .append_send(run, epoch, intent.event(sent), check)?;
+        match logged {
+            Appended::Recorded(_) => {}
+            Appended::DuplicateBlocked | Appended::Repeats(_) => return Ok(Resend::NotResent),
+        }
+        failpoint::hit(Failpoint::IntentCommitted);
+        let reply = conn.call(&intent.target, &args).await;
+        failpoint::hit(Failpoint::SendReturned);
+        if reply.is_ok() {
+            self.store.borrow().breaker_succeeded(server)?;
+        } else {
+            self.unanswered(server, config, silent)?;
+        }
+        let cause = match reply {
+            Ok(reply) if !reply.is_error => {
+                let result = self.scrubber.borrow().scrub_json(&reply.result);
+                let by = Resolver::UpstreamKeyRetry;
+                self.resolve_done(run, epoch, &intent.call, &result, by)?;
+                return Ok(Resend::Done(result));
+            }
+            Err(SendError::Unknown { cause, .. }) => cause,
+            Ok(_) | Err(SendError::NotSent(_)) => cause,
+        };
+        let unknown = EffectEvent::Unknown {
+            call: intent.call.clone(),
+            cause,
+        };
+        self.append(run, epoch, Body::Effect(unknown))?;
+        Ok(Resend::Unknown(cause))
+    }
+
+    /// The probe to send for the write; `None` when it may not be sent now, or its answer
+    /// would prove nothing.
+    fn probe_call<'a>(
+        &self,
+        run: &RunId,
+        intent: &Intent,
+        probe: &'a Probe,
+    ) -> Result<Option<ProbeCall<'a>>, GatewayError> {
+        let target = Target::Tool {
+            server: intent.target.server().clone(),
+            tool: probe.tool.clone(),
+        };
+        let allowed_read = self.policy.entry(&target).is_some_and(|entry| {
+            entry.class == Some(Class::Read)
+                && entry.decision == Some(Decision::Allow)
+                && entry.schema.is_some()
+        });
+        let key = intent.upstream_key.as_ref().map(|sent| sent.key.as_str());
+        let Some(args) = expand(&probe.args, &intent.args, key).filter(|_| allowed_read) else {
+            return Ok(None);
+        };
+        let lineage = LineageId::parse(format!("probe-{run}-{}", intent.call))?;
+        let probed_lately = self.store.borrow().list_runs()?.iter().any(|earlier| {
+            let age = now().get().saturating_sub(earlier.started_at.get());
+            earlier.lineage == lineage && age < PROBE_INTERVAL_MS
+        });
+        if probed_lately {
+            return Ok(None);
+        }
+        Ok(Some(ProbeCall {
+            probe,
+            lineage,
+            input: json!({ "probes": { "run": run, "call": intent.call } }),
+            request: CallRequest {
+                target,
+                args,
+                label: None,
+            },
+        }))
+    }
+
+    /// Asks the declared read whether the write was done, in a run of its own that never
+    /// prompts. `None` when it does not show the effect, which proves nothing: the write
+    /// may still be in flight or not visible yet.
+    async fn probe(
+        &self,
+        call: ProbeCall<'_>,
+        intent: &Intent,
+        config: &ServerConfig,
+        silent: &mut Silent,
+    ) -> Result<Option<Value>, GatewayError> {
+        let start = Start {
+            source: PROBE_SCRIPT,
+            input: &call.input,
+            module: None,
+        };
+        let mut handle = self.start(Some(call.lineage), &start)?;
+        handle.suspends = true;
+        let server = intent.target.server();
+        let result = match self.invoke(&handle, call.request).await? {
+            Delivered::Ok { result, .. } => result,
+            other => {
+                match other {
+                    Delivered::Denied { rule, .. } if rule.as_str() == UNLISTED_RULE => {
+                        self.unanswered(server, config, silent)?;
+                    }
+                    Delivered::NotSent { .. } | Delivered::Unknown { .. } => {
+                        if config.circuit_breaker_threshold == 0 {
+                            self.unanswered(server, config, silent)?;
+                        } else {
+                            // The send loop has counted it on the server's own breaker.
+                            silent.insert(server.clone());
+                        }
+                    }
+                    _ => {}
+                }
+                self.finish(&handle, Err("the probe got no answer"))?;
+                return Ok(None);
+            }
+        };
+        self.finish(&handle, Ok(&result))?;
+        let found = result
+            .get("structuredContent")
+            .and_then(|answer| call.probe.found(answer));
+        Ok(found.map(|found| {
+            json!({
+                "content": [{ "type": "text", "text": found.to_string() }],
+                "structuredContent": found,
+            })
+        }))
+    }
+}
+
+/// Why the write is unknown; `None` when its last event says otherwise.
+fn still_unknown(events: &[Event], intent: &Intent) -> Option<UnknownCause> {
+    let last = events.iter().rev().find_map(|event| match &event.body {
+        Body::Effect(effect) if *effect.call() == intent.call => Some(effect),
+        _ => None,
+    });
+    match last {
+        Some(EffectEvent::Unknown { cause, .. }) => Some(*cause),
+        _ => None,
+    }
+}
+
+/// The log from the first send of the write under its current effect key.
+fn from_first_send<'a>(events: &'a [Event], intent: &Intent) -> Option<&'a [Event]> {
+    let first = events.iter().position(|event| {
+        matches!(&event.body, Body::Effect(EffectEvent::Intended { call, effect, .. })
+            if *call == intent.call && *effect == intent.effect)
+    })?;
+    Some(&events[first..])
+}
+
+/// Holds a resend back for what other runs sent since the write's first send. Nobody is
+/// asked about a resend, so there is no accepted send. An older send whose state changed
+/// since counts too, because the ledger keeps only the time of the last change.
+fn since_first_send(events: &[Event], intent: &Intent) -> Option<RepeatCheck<'static>> {
+    Some(RepeatCheck {
+        since: from_first_send(events, intent)?[0].at,
+        accepted: None,
+    })
+}
+
+/// The breaker settling obeys.
+fn settle_breaker(config: &ServerConfig) -> CircuitBreakerConfig {
+    match config.circuit_breaker_threshold {
+        0 => SETTLE_BREAKER,
+        _ => breaker_config(config),
+    }
+}
+
+/// Whether the upstream still dedups the write: its first send carried a key in the
+/// `slot` policy names now, is younger than the window, and was not resent yet.
+fn may_resend(events: &[Event], intent: &Intent, slot: &UpstreamKeySlot) -> bool {
+    if intent.upstream_key.as_ref().map(|sent| &sent.arg) != Some(&slot.arg) {
+        return false;
+    }
+    let Some(sends) = from_first_send(events, intent) else {
+        return false;
+    };
+    let unknowns = sends
+        .iter()
+        .filter(|event| {
+            matches!(&event.body, Body::Effect(EffectEvent::Unknown { call, .. })
+                if *call == intent.call)
+        })
+        .count();
+    let age = now().get().saturating_sub(sends[0].at.get());
+    unknowns == 1 && (0..i64::from(slot.window_hours) * HOUR_MS).contains(&age)
+}
+
+/// Whether the user approved the call as this class of this tool. A send after the
+/// question means they did.
+fn was_approved(events: &[Event], intent: &Intent) -> bool {
+    events.iter().any(|event| {
+        matches!(&event.body, Body::Effect(EffectEvent::ApprovalRequested { call, class, schema, .. })
+            if *call == intent.call && *class == intent.class && *schema == intent.schema)
+    })
+}

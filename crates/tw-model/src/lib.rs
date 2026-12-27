@@ -9,8 +9,8 @@ pub mod secret;
 
 pub use class::{Class, Decision, Outcome, UnknownCause};
 pub use event::{
-    ApprovalReason, Body, EffectEvent, Event, Issued, MODEL_VERSION, Mode, Resolution, Resolver,
-    RunEnd, Waiting,
+    ApprovalReason, Body, EarlierSend, EffectEvent, Event, Issued, MODEL_VERSION, Mode, Resolution,
+    Resolver, RunEnd, SentKey, Waiting,
 };
 pub use ids::{
     BlobRef, CallId, IdentifierError, LineageId, PromptName, ResourceUri, RuleId, RunId,
@@ -18,7 +18,8 @@ pub use ids::{
 };
 pub use keys::{
     ArgsDigest, ContentKey, DigestKey, EffectKey, HashParseError, MasterKey, ModuleHash,
-    PolicyHash, SchemaHash, ScriptHash, Seed, StepAssigner, StepKey, canonical_json,
+    PolicyHash, SchemaHash, ScriptHash, Seed, SendDigest, StepAssigner, StepKey, UpstreamKey,
+    canonical_json,
 };
 pub use secret::{
     HANDLE_KEY, HTTP_TOKEN_ENV, HTTP_TOKEN_ENVS, HandleError, map_handles, secret_handles,

@@ -1,15 +1,12 @@
-//! Recovery at process start and user resolution of `Unknown` calls.
+//! Recovery at process start of the calls a dead process left in flight, and run leases.
 
 use std::collections::BTreeMap;
 
-use tw_model::{
-    Body, CallId, Class, EffectEvent, Event, Resolution, Resolver, RunId, Target, UnknownCause,
-};
+use tw_model::{Body, CallId, Class, Decision, EffectEvent, Event, RunId, Target, UnknownCause};
 use tw_store::{Epoch, StoreError};
 
-use crate::invoke::{Intent, breaker_config, listed};
+use crate::invoke::{Intent, Sent, breaker_config, listed};
 use crate::{Delivered, Gateway, GatewayError, LEASE_MARGIN, now};
-use tw_model::Decision;
 use tw_policy::{Annotations, classify, disallowed_secret};
 
 /// A call recovery settled.
@@ -43,7 +40,7 @@ impl Gateway {
 
     /// Ends every `Intended` of `run` that has no terminal event as `Unknown(Crash)`,
     /// then retries each such Read once per the server's retry policy with the same
-    /// effect key. A Write stays `Unknown` until resolved.
+    /// effect key. A Write stays `Unknown`; see [`Gateway::settle_unknowns`].
     pub(crate) async fn settle_open_intents(
         &self,
         run: &RunId,
@@ -75,28 +72,6 @@ impl Gateway {
             });
         }
         Ok(recovered)
-    }
-
-    /// Appends `Resolved { by: User }` for an `Unknown` call; any other state is refused
-    /// naming the call.
-    pub fn resolve(&self, run: &RunId, call: &CallId, done: bool) -> Result<(), GatewayError> {
-        if self.store.borrow().read_run(run)?.is_empty() {
-            return Err(StoreError::UnknownRun(run.clone()).into());
-        }
-        self.holding(run, |epoch| {
-            let to = if done {
-                Resolution::Done(self.put_json(run, &serde_json::Value::Null)?)
-            } else {
-                Resolution::NotDone
-            };
-            let resolved = Body::Effect(EffectEvent::Resolved {
-                call: call.clone(),
-                to,
-                by: Resolver::User,
-            });
-            self.append(run, epoch, resolved)
-        })?;
-        Ok(())
     }
 
     /// Does `work` under the run's lease, which is given up also when `work` fails.
@@ -200,10 +175,13 @@ impl Gateway {
         let settled = self
             .send_attempts(run, epoch, &intent, &config, &mut Some(conn), false)
             .await?;
-        Ok(settled.map(|settled| settled.delivered))
+        Ok(match settled {
+            Sent::Settled(settled) => Some(settled.delivered),
+            Sent::Blocked | Sent::Repeats(_) => None,
+        })
     }
 
-    fn last_intent(
+    pub(crate) fn last_intent(
         &self,
         run: &RunId,
         events: &[Event],
@@ -224,6 +202,7 @@ impl Gateway {
             args,
             effect,
             content,
+            upstream_key,
         }) = intended
         else {
             return Ok(None);
@@ -241,6 +220,8 @@ impl Gateway {
             args: arguments,
             effect: *effect,
             content: *content,
+            upstream_key: upstream_key.clone(),
+            repeats: None,
             annotations: Annotations::default(),
         }))
     }

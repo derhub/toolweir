@@ -6,7 +6,7 @@ use crate::class::{Class, Outcome, UnknownCause};
 use crate::ids::{BlobRef, CallId, LineageId, RuleId, RunId, Seq, Target, WallMs};
 use crate::keys::{
     ArgsDigest, ContentKey, EffectKey, ModuleHash, PolicyHash, SchemaHash, ScriptHash, Seed,
-    StepKey,
+    SendDigest, StepKey, UpstreamKey,
 };
 
 /// Model version stamped into every event. A run whose `v` differs is never replayed.
@@ -100,6 +100,9 @@ pub enum EffectEvent {
         args: BlobRef,
         effect: EffectKey,
         content: ContentKey,
+        /// The idempotency key this send carries; `None` when policy names no slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_key: Option<SentKey>,
     },
     /// The call waits for the user's decision on exactly these arguments.
     ApprovalRequested {
@@ -144,6 +147,10 @@ pub enum EffectEvent {
         call: CallId,
         to: Resolution,
         by: Resolver,
+        /// With `NotDone`: the attempt the call is sent as next, one past the highest the
+        /// ledger held. Absent from older events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_attempt: Option<u32>,
     },
 }
 
@@ -169,10 +176,34 @@ pub struct Issued {
     pub args_digest: ArgsDigest,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// An upstream key, where in the arguments it was put, and what was sent where. A resend is
+/// a duplicate for the upstream only when all three are the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentKey {
+    pub key: UpstreamKey,
+    /// JSON Pointer into the arguments.
+    pub arg: String,
+    /// `None` when tw could not know all that was sent, and in older events; the write is
+    /// then never resent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<SendDigest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalReason {
     Policy,
+    /// Another run sent the same call recently. Policy may also want the approval.
+    Repeats(EarlierSend),
+}
+
+/// A write of another run with the same target and arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EarlierSend {
+    pub run: RunId,
+    pub call: CallId,
+    /// When that write last changed state.
+    pub at: WallMs,
 }
 
 /// How an `Unknown` call was settled.
@@ -187,4 +218,8 @@ pub enum Resolution {
 #[serde(rename_all = "snake_case")]
 pub enum Resolver {
     User,
+    /// The policy's probe found the write's effect.
+    Probe,
+    /// The upstream accepted a resend under the same upstream key.
+    UpstreamKeyRetry,
 }

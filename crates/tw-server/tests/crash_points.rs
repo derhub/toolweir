@@ -200,3 +200,34 @@ fn server_starts_when_nobody_reads_what_it_recovered() {
 
     assert_eq!(answer["status"], "completed", "{answer}");
 }
+
+/// The resend may have been applied by then, so its crash leaves the write to the user.
+#[test]
+fn crash_during_a_keyed_resend_is_not_resent() {
+    for (failpoint, sends) in [
+        ("after_intent_commit", 1),
+        ("after_send", 2),
+        ("after_response_before_commit", 2),
+    ] {
+        // The server's own value hides that only the crashing process has the failpoint set.
+        let env = r#"APPLIED = "{dir}/applied", TW_FAILPOINT = """#;
+        let home = Home::fake_env(env, "");
+        home.allow_keyed_write();
+        let lost = home.tw(&["call", "fake.keyed_write", "{}"]);
+        let run = field(&lost, "run");
+
+        let crashed = home.tw_failing_at(failpoint, &["runs", "list"]);
+        let calls = [home.calls(&run), home.calls(&run)];
+
+        let unknown = "target=fake.keyed_write class=write state=unknown cause=crash";
+        assert_eq!(
+            (crashed.status.code(), calls, home.call_log().len()),
+            (
+                None,
+                [vec![unknown.to_owned()], vec![unknown.to_owned()]],
+                sends
+            ),
+            "{failpoint}"
+        );
+    }
+}

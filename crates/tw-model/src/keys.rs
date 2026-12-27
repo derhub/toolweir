@@ -107,6 +107,12 @@ bytes32!(
     ""
 );
 bytes32!(
+    /// Keyed digest of the server a request went to and the arguments it carried.
+    SendDigest,
+    "send digest",
+    ""
+);
+bytes32!(
     /// SHA-256 of a tool's description and input schema; policy entries pin it.
     SchemaHash,
     "schema hash",
@@ -273,6 +279,45 @@ impl ContentKey {
             "tw.content",
             canonical_json(&Value::Object(object)).as_bytes(),
         ))
+    }
+}
+
+impl SendDigest {
+    /// `server` is whatever selects the upstream account, `args` the arguments with every
+    /// secret bound. Both may hold secrets; the key is what keeps the digest from
+    /// revealing them.
+    pub fn compute(key: &DigestKey, server: &Value, args: &Map<String, Value>) -> Self {
+        let mut object = Map::new();
+        object.insert("args".to_owned(), Value::Object(args.clone()));
+        object.insert("server".to_owned(), server.clone());
+        Self(key.mac("tw.send", canonical_json(&Value::Object(object)).as_bytes()))
+    }
+}
+
+/// The idempotency key an upstream dedups on: the first 160 bits of the effect key in
+/// base32, so every send of one effect carries the same one and it reveals nothing of the
+/// arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UpstreamKey(String);
+
+impl UpstreamKey {
+    pub fn derive(effect: &EffectKey) -> Self {
+        const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut key = String::with_capacity(32);
+        for group in effect.as_bytes()[..20].as_chunks::<5>().0 {
+            let bits = group
+                .iter()
+                .fold(0u64, |bits, byte| bits << 8 | u64::from(*byte));
+            for shift in (0..40).step_by(5).rev() {
+                key.push(char::from(ALPHABET[(bits >> shift & 31) as usize]));
+            }
+        }
+        Self(key)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -626,6 +671,32 @@ mod tests {
         let first = EffectKey::derive(&key(), &lineage, &step, 0);
         assert_eq!(first, EffectKey::derive(&key(), &lineage, &step, 0));
         assert_ne!(first, EffectKey::derive(&key(), &lineage, &step, 1));
+    }
+
+    /// The expected value is Python's HMAC-SHA256 of `tw.send`, a zero byte, and
+    /// `{"args":{"n":1},"server":{"command":"pay","env":{"TOKEN":"a"}}}`.
+    #[test]
+    fn send_digest_is_keyed_over_server_and_arguments() {
+        let server = json!({"env": {"TOKEN": "a"}, "command": "pay"});
+        let args = json!({"n": 1}).as_object().unwrap().clone();
+
+        let digest = SendDigest::compute(&key(), &server, &args);
+
+        assert_eq!(
+            digest.to_string(),
+            "40ab982e040556d3de6bf044c61381fe244c7303a31cacf31498aa94086dfe3f"
+        );
+    }
+
+    #[test]
+    fn upstream_key_is_base32_of_the_first_160_bits() {
+        let mut effect = [0xff; 32];
+        effect[..20].copy_from_slice(&std::array::from_fn::<u8, 20, _>(|i| i as u8));
+
+        let key = UpstreamKey::derive(&EffectKey::from_bytes(effect));
+
+        // `base64.b32encode(bytes(range(20)))` in Python.
+        assert_eq!(key.as_str(), "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT");
     }
 
     #[test]

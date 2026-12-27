@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use tw_model::{
-    Body, CallId, Class, ContentKey, EffectEvent, Event, Outcome, Resolution, RuleId, RunId,
-    SchemaHash, Seq, StepKey, UnknownCause, WallMs,
+    ApprovalReason, Body, CallId, Class, ContentKey, EarlierSend, EffectEvent, Event, Outcome,
+    Resolution, RuleId, RunId, SchemaHash, Seq, StepKey, UnknownCause, WallMs,
 };
 
 use crate::{Delivered, Gateway, GatewayError, Settlement};
@@ -31,6 +31,10 @@ pub(crate) struct PastCall {
     /// The class and schema the user was last asked about. Once the state is
     /// `Sendable`, the user approved exactly these.
     pub(crate) asked: Option<(Class, SchemaHash)>,
+    /// The earlier send the user was last shown; approving accepted it.
+    pub(crate) repeats: Option<EarlierSend>,
+    /// The attempt fixed when the call was resolved as not done.
+    pub(crate) attempt: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +111,8 @@ impl Gateway {
                     state: PastState::Sendable,
                     class: None,
                     asked: None,
+                    repeats: None,
+                    attempt: None,
                 });
             }
             let call = calls.get_mut(&id).ok_or_else(corrupt)?;
@@ -115,10 +121,18 @@ impl Gateway {
                     call.class = Some(*class);
                     None
                 }
-                EffectEvent::ApprovalRequested { class, schema, .. } => {
+                EffectEvent::ApprovalRequested {
+                    class,
+                    schema,
+                    reason,
+                    ..
+                } => {
                     call.state = PastState::AwaitingApproval(event.at);
                     call.class = Some(*class);
                     call.asked = Some((*class, *schema));
+                    if let ApprovalReason::Repeats(earlier) = reason {
+                        call.repeats = Some(earlier.clone());
+                    }
                     endings.remove(&id);
                     continue;
                 }
@@ -138,9 +152,14 @@ impl Gateway {
                     endings.remove(&id);
                     continue;
                 }
-                EffectEvent::Resolved { to, .. } => match to {
+                EffectEvent::Resolved {
+                    to, next_attempt, ..
+                } => match to {
                     Resolution::Done(blob) => Some(Ending::ResolvedDone(*blob)),
-                    Resolution::NotDone => None,
+                    Resolution::NotDone => {
+                        call.attempt = *next_attempt;
+                        None
+                    }
                 },
             };
             match ending {

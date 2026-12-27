@@ -29,6 +29,7 @@ keyring-core = "1.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3.27"
 tokio = { version = "1.54", features = ["macros", "rt", "time"] }
+zeroize = "1.9"
 
 [lints]
 workspace = true

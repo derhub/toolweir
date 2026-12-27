@@ -86,6 +86,7 @@ pub fn intended_write(call: &str, effect: EffectKey) -> Body {
         args: BlobRef::new(0),
         effect,
         content: content_key(),
+        upstream_key: None,
     })
 }
 
@@ -108,7 +109,7 @@ pub fn start_run(path: &Path, run: &RunId, owner: &str, lineage: &LineageId) -> 
 pub fn recorded(appended: Appended) -> tw_model::Event {
     match appended {
         Appended::Recorded(event) => event,
-        Appended::DuplicateBlocked => panic!("append was blocked as a duplicate"),
+        refused => panic!("append was refused: {refused:?}"),
     }
 }
 

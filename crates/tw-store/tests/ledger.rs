@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use tw_model::{Body, EffectEvent, Outcome, WallMs};
-use tw_store::{Appended, EffectRow, EffectState};
+use tw_model::{Body, EarlierSend, EffectEvent, Outcome, SentKey, UpstreamKey, WallMs};
+use tw_store::{Appended, EffectRow, EffectState, RepeatCheck};
 
 #[test]
 fn ledger_unique_effect_key() {
@@ -216,6 +216,7 @@ fn resolution_of_a_call_not_unknown_is_refused() {
         call: call_id("c1"),
         to: tw_model::Resolution::NotDone,
         by: tw_model::Resolver::User,
+        next_attempt: None,
     });
 
     let err = store.append(&run, epoch, resolved).unwrap_err();
@@ -245,4 +246,77 @@ fn denied_after_intended_is_refused() {
         "run run1 call c1 is intended; it cannot move to denied"
     );
     assert_eq!(store.read_run(&run).unwrap().last(), Some(&intended));
+}
+
+#[test]
+fn unknown_write_is_sent_again_only_under_an_upstream_key() {
+    for keyed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let lin = lineage("lin1");
+        let run = run_id("r1");
+        let (mut store, epoch) = start_run(&dir.path().join("tw.db"), &run, "owner", &lin);
+        let mut write = intended_write("c1", effect_key(&lin, 0));
+        if let (true, Body::Effect(EffectEvent::Intended { upstream_key, .. })) =
+            (keyed, &mut write)
+        {
+            *upstream_key = Some(SentKey {
+                key: UpstreamKey::derive(&effect_key(&lin, 0)),
+                arg: "/key".to_owned(),
+                digest: None,
+            });
+        }
+        recorded(store.append(&run, epoch, write.clone()).unwrap());
+        recorded(store.append(&run, epoch, unknown("c1")).unwrap());
+
+        let again = store.append(&run, epoch, write);
+
+        assert_eq!(
+            matches!(again, Ok(Appended::Recorded(_))),
+            keyed,
+            "{again:?}"
+        );
+        let state = store.effect(&effect_key(&lin, 0)).unwrap().unwrap().state;
+        let expected = if keyed {
+            EffectState::Intended
+        } else {
+            EffectState::Unknown
+        };
+        assert_eq!(state, expected);
+    }
+}
+
+#[test]
+fn send_of_content_another_run_sent_is_held_back_until_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let (lin1, lin2) = (lineage("lin1"), lineage("lin2"));
+    let (first, second) = (run_id("r1"), run_id("r2"));
+    let (mut store, epoch) = start_run(&path, &first, "owner", &lin1);
+    recorded(
+        store
+            .append(&first, epoch, intended_write("c1", effect_key(&lin1, 0)))
+            .unwrap(),
+    );
+    let sent = recorded(store.append(&first, epoch, completed_ok("c1")).unwrap());
+    drop(store);
+    let (mut store, epoch) = start_run(&path, &second, "owner", &lin2);
+    let earlier = EarlierSend {
+        run: first,
+        call: call_id("c1"),
+        at: sent.at,
+    };
+    let mut send = |since: i64, accepted: Option<&EarlierSend>| {
+        let check = RepeatCheck {
+            since: WallMs::new(since),
+            accepted,
+        };
+        let body = intended_write("c1", effect_key(&lin2, 0));
+        store.append_send(&second, epoch, body, check).unwrap()
+    };
+
+    let held = send(sent.at.get(), None);
+    let accepted = send(sent.at.get(), Some(&earlier));
+
+    assert_eq!(held, Appended::Repeats(earlier));
+    assert!(matches!(accepted, Appended::Recorded(_)), "{accepted:?}");
 }

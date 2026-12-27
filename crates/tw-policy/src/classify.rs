@@ -43,15 +43,13 @@ pub fn classify(
             decision: policy.retrieval(target),
         };
     }
-    let reviewed = match policy.entry(target) {
-        None => UNREVIEWED,
-        Some(entry) if *schema != SchemaHash::UNLISTED && entry.schema.as_ref() == Some(schema) => {
-            Classification {
-                class: entry.class.unwrap_or(Class::Write),
-                decision: entry.decision.unwrap_or(Decision::Approve),
-            }
-        }
-        Some(entry) => Classification {
+    let reviewed = match (policy.reviewed(target, schema), policy.entry(target)) {
+        (_, None) => UNREVIEWED,
+        (Some(entry), _) => Classification {
+            class: entry.class.unwrap_or(Class::Write),
+            decision: entry.decision.unwrap_or(Decision::Approve),
+        },
+        (None, Some(entry)) => Classification {
             class: Class::Write,
             decision: entry
                 .decision
@@ -78,8 +76,7 @@ pub fn disallowed_secret<'a>(
     names: &'a BTreeSet<SecretName>,
 ) -> Option<&'a SecretName> {
     let allowed = policy
-        .entry(target)
-        .filter(|entry| *schema != SchemaHash::UNLISTED && entry.schema.as_ref() == Some(schema))
+        .reviewed(target, schema)
         .map(|entry| entry.secrets.as_slice())
         .unwrap_or_default();
     names.iter().find(|name| !allowed.contains(name))

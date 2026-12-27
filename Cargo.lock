@@ -3841,6 +3841,7 @@ dependencies = [
  "tw-secrets",
  "tw-store",
  "tw-upstream",
+ "zeroize",
 ]
 
 [[package]]

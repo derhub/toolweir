@@ -41,6 +41,7 @@ fn die_with_c1_waiting_and_c2_done(db: &std::path::Path, run: &RunId) {
                 args: *args,
                 effect: EffectKey::derive(&key, lineage, step, 0),
                 content: ContentKey::derive(&key, step.target(), args_digest),
+                upstream_key: None,
             }),
             _ => None,
         });

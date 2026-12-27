@@ -5,7 +5,8 @@
 mod common;
 
 use common::{Fixture, call, sandbox};
-use serde_json::json;
+use serde_json::{Value, json};
+use tw_gateway::Verdict;
 use tw_model::Waiting;
 use tw_sandbox::{End, Sandbox, SandboxError};
 
@@ -20,7 +21,9 @@ async fn refused_decision_and_resolution_release_the_run() {
     let run = sandbox.execute(&first, script).await.unwrap().run;
     let shown = first.pending_approval(&run, &call("c-1")).unwrap();
 
-    let resolved = first.resolve(&run, &call("c-1"), true).unwrap_err();
+    let resolved = first
+        .resolve(&run, &call("c-1"), Verdict::Done(&Value::Null))
+        .unwrap_err();
     let decided = second.decide(&shown, true).map_err(|err| err.to_string());
     let decided_twice = first.decide(&shown, true).unwrap_err();
     let resumed = sandbox.resume(&second, &run).await.map(|report| report.end);

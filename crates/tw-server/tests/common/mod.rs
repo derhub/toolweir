@@ -115,7 +115,7 @@ impl Home {
         child.wait_with_output().unwrap()
     }
 
-    fn command_for(&self, args: &[&str]) -> Command {
+    pub fn command_for(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tw"));
         cmd.args(args)
             .env("TW_HOME", self.dir.path())
@@ -152,6 +152,15 @@ impl Home {
             })
             .collect();
         std::fs::write(self.dir.path().join("policy.toml"), policy).unwrap();
+    }
+
+    /// `policy.toml` that sends `keyed_write` without asking and resends it by its key.
+    pub fn allow_keyed_write(&self) {
+        self.decide(&[("keyed_write", "allow")]);
+        let path = self.dir.path().join("policy.toml");
+        let policy = std::fs::read_to_string(&path).unwrap();
+        let slot = "upstream_key = { arg = \"/key\", window_hours = 24 }\n";
+        std::fs::write(&path, policy + slot).unwrap();
     }
 
     /// `tw mcp <args>` with piped stdio.

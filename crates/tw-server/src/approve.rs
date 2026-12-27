@@ -6,7 +6,7 @@ use std::io::{self, IsTerminal, Write};
 
 use serde_json::Value;
 use tw_gateway::{ApprovalRequest, Approver};
-use tw_model::{Class, SchemaHash};
+use tw_model::{Class, SchemaHash, WallMs};
 
 use crate::cli::{escape_control, escape_keeping_layout};
 
@@ -50,10 +50,39 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
     } else {
         request.schema.to_string()
     };
+    let repeats = request.repeats.map_or_else(String::new, |earlier| {
+        format!(
+            "\nAlready sent: run {} call {} at {}, with the same arguments. Approving sends it again.",
+            earlier.run,
+            earlier.call,
+            utc_minute(earlier.at)
+        )
+    });
     format!(
-        "Approve tw upstream call {}?\nClass: {class}\nSchema: {schema}\nArgs:\n{}",
+        "Approve tw upstream call {}?{repeats}\nClass: {class}\nSchema: {schema}\nArgs:\n{}",
         escape_control(&request.target.to_string()),
         escape_keeping_layout(&args)
+    )
+}
+
+/// `YYYY-MM-DD HH:MM UTC`.
+fn utc_minute(at: WallMs) -> String {
+    let minutes = at.get().div_euclid(60_000);
+    let (days, minute) = (minutes.div_euclid(1440), minutes.rem_euclid(1440));
+    // Days to a Gregorian date, counting years from March so a leap day ends its year.
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted.div_euclid(146_097), shifted.rem_euclid(146_097));
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * from_march + 2) / 5 + 1;
+    let month = (from_march + 2) % 12 + 1;
+    let year = era * 400 + year_of_era + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minute / 60,
+        minute % 60
     )
 }
 
@@ -80,7 +109,7 @@ fn prompt_tty(message: &str, flag: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use serde_json::json;
-    use tw_model::{ServerName, Target, ToolName};
+    use tw_model::{CallId, EarlierSend, RunId, ServerName, Target, ToolName};
 
     use super::*;
 
@@ -96,6 +125,7 @@ mod tests {
             args: args.as_object().unwrap(),
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
+            repeats: None,
         };
 
         assert_eq!(
@@ -103,6 +133,47 @@ mod tests {
             "Approve tw upstream call stripe.pay\\u{feff}?\nClass: write\n\
              Schema: unlisted (the server could not be listed)\n\
              Args:\n{\n  \"to\\u{200b}\": \"a\\u{2028}b\\u{e0041}\"\n}"
+        );
+    }
+
+    #[test]
+    fn tool_call_message_names_the_earlier_run_of_a_repeated_write() {
+        let target = Target::Tool {
+            server: ServerName::parse("stripe").unwrap(),
+            tool: ToolName::parse("pay").unwrap(),
+        };
+        let earlier = EarlierSend {
+            run: RunId::parse("r-1").unwrap(),
+            call: CallId::parse("c-2").unwrap(),
+            // 2024-02-29T23:59:59Z
+            at: WallMs::new(1_709_251_199_000),
+        };
+        let request = ApprovalRequest {
+            target: &target,
+            args: &serde_json::Map::new(),
+            class: Class::Write,
+            schema: SchemaHash::UNLISTED,
+            repeats: Some(&earlier),
+        };
+
+        assert_eq!(
+            tool_call_message(&request),
+            "Approve tw upstream call stripe.pay?\n\
+             Already sent: run r-1 call c-2 at 2024-02-29 23:59 UTC, with the same arguments. \
+             Approving sends it again.\nClass: write\n\
+             Schema: unlisted (the server could not be listed)\nArgs:\n{}"
+        );
+    }
+
+    #[test]
+    fn utc_minute_handles_year_and_month_edges() {
+        assert_eq!(
+            [0, 951_782_400_000, 1_798_761_600_000].map(|ms| utc_minute(WallMs::new(ms))),
+            [
+                "1970-01-01 00:00 UTC",
+                "2000-02-29 00:00 UTC",
+                "2027-01-01 00:00 UTC"
+            ]
         );
     }
 }

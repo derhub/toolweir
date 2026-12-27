@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::process::Command;
+
 use common::*;
 
 #[test]
@@ -29,4 +31,122 @@ fn resolve_clears_unknown() {
             format!("tw: run {run} call {call}: no unknown record to move to done\n")
         )
     );
+}
+
+#[test]
+fn resolve_result_is_what_the_script_receives() {
+    let home = Home::fake("");
+    home.decide(&[("die_after_read", "allow")]);
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    let report = mcp.execute(r#"return (await tw.call("fake.die_after_read")).id;"#);
+    let run = report["run"].as_str().unwrap().to_owned();
+    drop(mcp);
+
+    let wrong = home.tw(&["resolve", &run, "c-1", "not-done", "--result", "{}"]);
+    let invalid = home.tw(&["resolve", &run, "c-1", "done", "--result", "{"]);
+    let resolved = home.tw(&[
+        "resolve",
+        &run,
+        "c-1",
+        "done",
+        "--result",
+        r#"{"id":"pay-7"}"#,
+    ]);
+
+    assert_eq!(
+        (stderr(&wrong), wrong.status.code(), invalid.status.code()),
+        (
+            "tw: --result goes with done; a call that was not done has no result\n".to_owned(),
+            Some(1),
+            Some(1)
+        )
+    );
+    assert_eq!(
+        stdout(&resolved),
+        format!("resolved run={run} call=c-1\ncompleted run={run}\n\"pay-7\"\n"),
+        "{}",
+        stderr(&resolved)
+    );
+}
+
+#[test]
+fn keyed_write_is_settled_by_the_next_command() {
+    let home = Home::fake_env(r#"APPLIED = "{dir}/applied""#, "");
+    home.allow_keyed_write();
+    let lost = home.tw(&["call", "fake.keyed_write", "{}"]);
+    let run = field(&lost, "run");
+
+    let next = home.tw(&["runs", "list"]);
+
+    assert_eq!(
+        (lost.status.code(), stderr(&next), home.calls(&run)),
+        (
+            Some(3),
+            format!("settled run={run} call=c-1 ok\n"),
+            vec![
+                "target=fake.keyed_write class=write state=done resolved_by=upstream_key_retry"
+                    .to_owned()
+            ]
+        )
+    );
+}
+
+#[test]
+fn failed_resend_is_reported_once() {
+    let home = Home::fake_env(r#"APPLIED = "{dir}/applied""#, "");
+    home.allow_keyed_write();
+    let lost = home.tw(&["call", "fake.keyed_write", r#"{"on_repeat": "die"}"#]);
+    let run = field(&lost, "run");
+
+    let next = home.tw(&["runs", "list"]);
+    let after = home.tw(&["runs", "list"]);
+
+    let told = format!(
+        "resent run={run} call=c-1 unknown cause=transport_lost\n\
+         The call was sent once more under its upstream key and is still unknown; it will \
+         not be sent again. Check it, then run: tw resolve {run} c-1 done|not-done\n"
+    );
+    assert_eq!(
+        (stderr(&next), stderr(&after), home.call_log().len()),
+        (told, String::new(), 2)
+    );
+}
+
+/// Sends of `keyed_write` after a `tw` start that `change` sets apart from the one that
+/// lost the write.
+fn sends_after(change: impl FnOnce(&Home, &mut Command)) -> usize {
+    let home = Home::fake_env(r#"APPLIED = "{dir}/applied""#, "");
+    home.allow_keyed_write();
+    let _ = home.tw(&["call", "fake.keyed_write", "{}"]);
+    let mut next = home.command_for(&["runs", "list"]);
+    change(&home, &mut next);
+    assert!(next.output().unwrap().status.success());
+    home.call_log().len()
+}
+
+#[test]
+fn keyed_write_is_not_resent_from_another_environment_or_directory() {
+    let sends = [
+        sends_after(|_, _| {}),
+        sends_after(|_, next| {
+            next.env("PAY_ACCOUNT", "two");
+        }),
+        sends_after(|home, next| {
+            next.current_dir(home.path());
+        }),
+        sends_after(|_, next| {
+            for name in [
+                "PWD",
+                "OLDPWD",
+                "SHLVL",
+                "_",
+                "TW_HTTP_TOKEN",
+                "TOOLWEIR_HTTP_TOKEN",
+            ] {
+                next.env(name, "7");
+            }
+        }),
+    ];
+
+    assert_eq!(sends, [2, 1, 1, 2]);
 }

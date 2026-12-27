@@ -7,7 +7,7 @@ use std::process::Command;
 
 use common::{Fixture, approve, call, events, sandbox};
 use serde_json::{Map, json};
-use tw_gateway::{CallRequest, Delivered, Issue};
+use tw_gateway::{CallRequest, Delivered, Issue, Verdict};
 use tw_model::{RunId, ServerName, Target, ToolName, Waiting};
 use tw_sandbox::{End, GUEST_MODULE, Sandbox};
 
@@ -136,14 +136,15 @@ async fn unknown_write_suspends_until_resolved() {
     let script = r#"return [await tw.call("fake.die_after_read")];"#;
 
     let suspended = sandbox.execute(&gateway, script).await.unwrap();
-    gateway.resolve(&suspended.run, &call("c-1"), true).unwrap();
+    let paid = Verdict::Done(&json!("paid"));
+    gateway.resolve(&suspended.run, &call("c-1"), paid).unwrap();
     let resumed = sandbox.resume(&gateway, &suspended.run).await.unwrap();
 
     assert_eq!(
         (suspended.end, resumed.end, fx.call_log()),
         (
             End::Suspended(Waiting::Resolution(call("c-1"))),
-            End::Completed(json!([null])),
+            End::Completed(json!(["paid"])),
             vec!["die_after_read {}".to_owned()],
         )
     );
