@@ -15,8 +15,8 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tw_gateway::{
-    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, Recovered, RollbackRequest,
-    ServersFile, Verdict,
+    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, OwnPaths, Recovered,
+    RollbackRequest, ServersFile, Verdict,
 };
 use tw_model::{
     Body, CallId, LineageId, Mode, RunId, SecretName, ServerName, StepLabel, Target, ToolName,
@@ -412,6 +412,10 @@ pub(crate) fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<G
         key,
         vault,
         Box::new(TerminalApprover { preapproved }),
+        OwnPaths {
+            directories: vec![paths.config.clone(), paths.data.clone()],
+            files: vec![std::env::current_exe().context("cannot tell where tw itself is")?],
+        },
     )?)
 }
 

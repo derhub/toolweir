@@ -124,6 +124,7 @@ impl Gateway {
                 steps: RefCell::default(),
                 issued: Cell::new(0),
                 history: RefCell::new(history),
+                drafts: RefCell::default(),
             },
             source: recorded.source,
             module,

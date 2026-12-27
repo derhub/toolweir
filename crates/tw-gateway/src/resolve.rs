@@ -50,6 +50,7 @@ struct Unsettled<'a> {
     epoch: Epoch,
     events: &'a [Event],
     intent: &'a Intent,
+    server: &'a ServerName,
     config: &'a ServerConfig,
     cause: UnknownCause,
     /// Of a compensator: the run it reverses a write of, also held.
@@ -75,7 +76,8 @@ struct ProbeCall<'a> {
 
 impl Gateway {
     /// Appends `Resolved { by: User }` for an `Unknown` call; any other state is refused
-    /// naming the call.
+    /// naming the call. So is `NotDone` for a write the file shows was done: made again, it
+    /// would save what it left itself as the contents an undo restores.
     pub fn resolve(
         &self,
         run: &RunId,
@@ -86,6 +88,14 @@ impl Gateway {
             return Err(StoreError::UnknownRun(run.clone()).into());
         }
         self.holding(run, |epoch| {
+            let reached = self.reached_target(run, call)?;
+            if let (Verdict::NotDone, Some(target)) = (verdict, reached) {
+                return Err(GatewayError::AlreadyDone {
+                    run: run.clone(),
+                    call: call.clone(),
+                    target,
+                });
+            }
             let (to, next_attempt) = match verdict {
                 Verdict::Done(result) => (Resolution::Done(self.put_json(run, result)?), None),
                 Verdict::NotDone => (Resolution::NotDone, self.free_attempt(run, call)?),
@@ -99,6 +109,17 @@ impl Gateway {
             self.append(run, epoch, resolved)
         })?;
         Ok(())
+    }
+
+    /// The file the unknown write `call` reached; `None` when nothing shows that it did.
+    fn reached_target(&self, run: &RunId, call: &CallId) -> Result<Option<Target>, GatewayError> {
+        let events = self.store.borrow().read_run(run)?;
+        let intent = match self.last_intent(run, &events, call) {
+            Ok(Some(intent)) if still_unknown(&events, &intent).is_some() => intent,
+            Ok(_) | Err(GatewayError::ShreddedBlob { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(self.reached_file(&intent).then_some(intent.target))
     }
 
     /// The first attempt of the call's step that the ledger holds no row for. `None` when
@@ -139,7 +160,8 @@ impl Gateway {
     }
 
     /// Settles the unknown writes of unfinished runs that policy gives a way to settle:
-    /// one resend under the recorded upstream key inside its dedup window, then a probe.
+    /// one resend under the recorded upstream key inside its dedup window, then a probe. For
+    /// a file write that is a look at the file.
     /// Anything else, and any doubt, leaves a write unknown for the user. The write the
     /// user is `deciding` right now is left alone, as is a run a live process holds.
     ///
@@ -185,6 +207,9 @@ impl Gateway {
             Ok(None) | Err(GatewayError::ShreddedBlob { .. }) => return Ok(None),
             Err(err) => return Err(err),
         };
+        let Some(server) = intent.target.server() else {
+            return self.settle_file(run, &intent);
+        };
         let Some(entry) = self
             .policy
             .reviewed(&intent.target, &intent.schema)
@@ -192,7 +217,6 @@ impl Gateway {
         else {
             return Ok(None);
         };
-        let server = intent.target.server();
         let Some(config) = self.upstream.server(server).cloned() else {
             return Ok(None);
         };
@@ -218,6 +242,9 @@ impl Gateway {
         config: &ServerConfig,
         silent: &mut Silent,
     ) -> Result<Option<Delivered>, GatewayError> {
+        let Some(server) = intent.target.server() else {
+            return Ok(None);
+        };
         // Another process may have settled the call before the claim; from here only the
         // holder of the epoch may append.
         let events = self.store.borrow().read_run(run)?;
@@ -236,7 +263,7 @@ impl Gateway {
             _ => None,
         };
         let probe = match &entry.probe {
-            Some(probe) => self.probe_call(run, intent, probe)?,
+            Some(probe) => self.probe_call(run, intent, server, probe)?,
             None => None,
         };
         if slot.is_none() && probe.is_none() {
@@ -263,6 +290,7 @@ impl Gateway {
                 epoch,
                 events: &events,
                 intent,
+                server,
                 config,
                 cause,
                 reverses: None,
@@ -278,10 +306,10 @@ impl Gateway {
                 Resend::NotResent => {}
             }
         }
-        let Some(probe) = probe.filter(|_| !silent.contains(intent.target.server())) else {
+        let Some(probe) = probe.filter(|_| !silent.contains(server)) else {
             return Ok(left);
         };
-        let Some(found) = self.probe(probe, intent, config, silent).await? else {
+        let Some(found) = self.probe(probe, server, config, silent).await? else {
             return Ok(left);
         };
         self.resolve_done(run, epoch, &intent.call, &found, Resolver::Probe)?;
@@ -334,7 +362,7 @@ impl Gateway {
         Ok(self.store.borrow().breaker_failed(server, breaker, now())?)
     }
 
-    fn resolve_done(
+    pub(crate) fn resolve_done(
         &self,
         run: &RunId,
         epoch: Epoch,
@@ -391,11 +419,11 @@ impl Gateway {
             epoch,
             events,
             intent,
+            server,
             config,
             cause,
             reverses,
         } = *unknown;
-        let server = intent.target.server();
         let Target::Tool { tool, .. } = &intent.target else {
             return Ok(Resend::NotResent);
         };
@@ -467,10 +495,11 @@ impl Gateway {
         &self,
         run: &RunId,
         intent: &Intent,
+        server: &ServerName,
         probe: &'a Probe,
     ) -> Result<Option<ProbeCall<'a>>, GatewayError> {
         let target = Target::Tool {
-            server: intent.target.server().clone(),
+            server: server.clone(),
             tool: probe.tool.clone(),
         };
         let allowed_read = self.policy.entry(&target).is_some_and(|entry| {
@@ -509,7 +538,7 @@ impl Gateway {
     async fn probe(
         &self,
         call: ProbeCall<'_>,
-        intent: &Intent,
+        server: &ServerName,
         config: &ServerConfig,
         silent: &mut Silent,
     ) -> Result<Option<Value>, GatewayError> {
@@ -523,7 +552,6 @@ impl Gateway {
         };
         let mut handle = self.start(Some(call.lineage), &start)?;
         handle.suspends = true;
-        let server = intent.target.server();
         let result = match self.invoke(&handle, call.request).await? {
             Delivered::Ok { result, .. } => result,
             other => {
@@ -559,7 +587,7 @@ impl Gateway {
 }
 
 /// Why the write is unknown; `None` when its last event says otherwise.
-fn still_unknown(events: &[Event], intent: &Intent) -> Option<UnknownCause> {
+pub(crate) fn still_unknown(events: &[Event], intent: &Intent) -> Option<UnknownCause> {
     let last = events.iter().rev().find_map(|event| match &event.body {
         Body::Effect(effect) if *effect.call() == intent.call => Some(effect),
         _ => None,

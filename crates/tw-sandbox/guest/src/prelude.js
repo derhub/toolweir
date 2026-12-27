@@ -33,6 +33,10 @@
     call: (tool, args = {}, opts = {}) => effect({ op: "call", tool, args, step: opts.step }),
     read: (server, uri) => effect({ op: "read", server, uri }),
     prompt: (server, name, args = {}) => effect({ op: "prompt", server, name, args }),
+    fs: freeze({
+      read: (root, path) => effect({ op: "fs.read", root, path }),
+      write: (root, path, contents, opts = {}) => effect({ op: "fs.write", root, path, contents, step: opts.step }),
+    }),
     // No prototype, so string conversion throws; the vault value never enters the guest.
     secret: (name) => freeze(Object.assign(create(null), { $secret: `${name}` })),
   }));

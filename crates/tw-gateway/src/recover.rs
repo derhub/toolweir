@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use tw_model::{Body, CallId, Class, Decision, EffectEvent, Event, RunId, Target, UnknownCause};
+use tw_model::{
+    Body, CallId, Class, Decision, EffectEvent, Event, Mode, RunId, Target, UnknownCause,
+};
 use tw_store::{Epoch, StoreError};
 
 use crate::invoke::{Intent, Sent, breaker_config, listed};
@@ -129,7 +131,21 @@ impl Gateway {
         let Some(mut intent) = self.last_intent(run, events, call)? else {
             return Ok(None);
         };
-        let server = intent.target.server().clone();
+        let Some(server) = intent.target.server().cloned() else {
+            // What a dry run would have written is known only to its replay.
+            let dry_run = matches!(
+                events.first().map(|event| &event.body),
+                Some(Body::RunStarted {
+                    mode: Mode::DryRun,
+                    ..
+                })
+            );
+            return if dry_run {
+                Ok(None)
+            } else {
+                self.read_again(run, epoch, intent)
+            };
+        };
         let Some(config) = self.upstream.server(&server).cloned() else {
             return Ok(None);
         };
@@ -150,7 +166,7 @@ impl Gateway {
                 Ok(Some(listed)) => listed,
                 _ => return Ok(None),
             },
-            Target::Resource { .. } | Target::Prompt { .. } => {
+            Target::Resource { .. } | Target::Prompt { .. } | Target::Fs { .. } => {
                 (intent.schema, Annotations::default())
             }
         };
@@ -203,6 +219,8 @@ impl Gateway {
             effect,
             content,
             upstream_key,
+            replaces,
+            directory,
         }) = intended
         else {
             return Ok(None);
@@ -223,6 +241,8 @@ impl Gateway {
             upstream_key: upstream_key.clone(),
             repeats: None,
             reverses: None,
+            replaces: *replaces,
+            directory: directory.clone(),
             annotations: Annotations::default(),
         }))
     }

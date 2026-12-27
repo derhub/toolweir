@@ -378,14 +378,25 @@ impl StepKey {
 }
 
 fn target_json(target: &Target) -> Value {
-    let (tag, field, name) = match target {
-        Target::Tool { tool, .. } => ("tool", "tool", tool.as_str()),
-        Target::Resource { uri, .. } => ("resource", "uri", uri.as_str()),
-        Target::Prompt { prompt, .. } => ("prompt", "prompt", prompt.as_str()),
+    let (tag, fields) = match target {
+        Target::Tool { server, tool } => (
+            "tool",
+            [("server", server.as_str()), ("tool", tool.as_str())],
+        ),
+        Target::Resource { server, uri } => (
+            "resource",
+            [("server", server.as_str()), ("uri", uri.as_str())],
+        ),
+        Target::Prompt { server, prompt } => (
+            "prompt",
+            [("server", server.as_str()), ("prompt", prompt.as_str())],
+        ),
+        Target::Fs { root, path } => ("fs", [("root", root.as_str()), ("path", path.as_str())]),
     };
-    let mut inner = Map::new();
-    inner.insert("server".to_owned(), Value::from(target.server().as_str()));
-    inner.insert(field.to_owned(), Value::from(name));
+    let inner = fields
+        .into_iter()
+        .map(|(field, name)| (field.to_owned(), Value::from(name)))
+        .collect();
     let mut outer = Map::new();
     outer.insert(tag.to_owned(), Value::Object(inner));
     Value::Object(outer)

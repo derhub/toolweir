@@ -4,7 +4,9 @@
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tw_gateway::{CallRequest, Delivered};
-use tw_model::{PromptName, ResourceUri, ServerName, StepLabel, Target, ToolName};
+use tw_model::{
+    FilePath, PromptName, ResourceUri, RootName, ServerName, StepLabel, Target, ToolName,
+};
 
 /// Rules a refusal is reported to the script as `DuplicateBlocked` for.
 const STEP_RULES: &str = "step:";
@@ -25,6 +27,18 @@ enum Request {
         server: String,
         name: String,
         args: Map<String, Value>,
+    },
+    #[serde(rename = "fs.read")]
+    FsRead {
+        root: String,
+        path: String,
+    },
+    #[serde(rename = "fs.write")]
+    FsWrite {
+        root: String,
+        path: String,
+        contents: String,
+        step: Option<String>,
     },
 }
 
@@ -53,12 +67,29 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<CallRequest> {
             };
             (target, args, None)
         }
+        Request::FsRead { root, path } => (file(&root, &path)?, Map::new(), None),
+        Request::FsWrite {
+            root,
+            path,
+            contents,
+            step,
+        } => {
+            let args = Map::from_iter([("contents".to_owned(), Value::from(contents))]);
+            (file(&root, &path)?, args, step)
+        }
     };
     let label = label.map(StepLabel::parse).transpose().ok()?;
     Some(CallRequest {
         target,
         args,
         label,
+    })
+}
+
+fn file(root: &str, path: &str) -> Option<Target> {
+    Some(Target::Fs {
+        root: RootName::parse(root).ok()?,
+        path: FilePath::parse(path).ok()?,
     })
 }
 

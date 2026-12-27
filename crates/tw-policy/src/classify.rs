@@ -30,13 +30,20 @@ const UNREVIEWED: Classification = Classification {
 /// hash. An entry with no pin or a stale pin is unclassified: Write, and its
 /// decision raised to at least `approve`, so a `deny` still holds.
 /// `readOnlyHint` is never read; `destructiveHint: true` raises `allow` to `approve`.
-/// Resources and prompts are retrieval methods by protocol, so they are Reads.
+/// Resources and prompts are retrieval methods by protocol, so they are Reads. A file is
+/// taken to be written, because only the arguments of a call say that it is a read.
 pub fn classify(
     policy: &Policy,
     target: &Target,
     schema: &SchemaHash,
     annotations: &Annotations,
 ) -> Classification {
+    if let Target::Fs { root, .. } = target {
+        return Classification {
+            class: Class::Write,
+            decision: policy.root(root).map_or(Decision::Deny, |root| root.write),
+        };
+    }
     if !matches!(target, Target::Tool { .. }) {
         return Classification {
             class: Class::Read,

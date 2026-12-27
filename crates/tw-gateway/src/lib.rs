@@ -1,4 +1,4 @@
-//! The single effect path of the event-sourced core. Every upstream call goes through
+//! The single effect path of the event-sourced core. Every upstream or file call goes through
 //! [`Gateway::invoke`]: classify, decide, limits, approval, binding of secret handles, one
 //! write-ahead `Intended` transaction, one send, and a terminal event committed before
 //! the outcome is returned. Results and error text are scrubbed of every bound
@@ -12,6 +12,7 @@ mod approval;
 mod catalog;
 mod failpoint;
 mod fork;
+mod fs;
 mod history;
 mod invoke;
 mod recover;
@@ -20,6 +21,8 @@ mod saga;
 mod script;
 
 use std::cell::{Cell, Ref, RefCell};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -36,6 +39,7 @@ use tw_upstream::Upstream;
 pub use approval::PendingApproval;
 pub use catalog::{Catalog, CatalogTool};
 pub use fork::{Choice, ForkRequest, ForkedRun};
+pub use fs::OwnPaths;
 pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
 pub use resolve::Verdict;
@@ -84,6 +88,14 @@ pub enum GatewayError {
     NoApprovalPending { run: RunId, call: CallId },
     #[error("run {run} call {call} changed since it was shown; look at it again")]
     ApprovalChanged { run: RunId, call: CallId },
+    #[error(
+        "run {run} call {call} cannot be resolved as not done: {target} is as that write was to leave it; resolve it as done"
+    )]
+    AlreadyDone {
+        run: RunId,
+        call: CallId,
+        target: Target,
+    },
     #[error("run {0}: the store refused to log an event")]
     NotLogged(RunId),
     /// Settling a call on the user's behalf failed in `run`.
@@ -106,6 +118,8 @@ pub struct ApprovalRequest<'a> {
     pub args: &'a Map<String, Value>,
     pub class: tw_model::Class,
     pub schema: tw_model::SchemaHash,
+    /// Of a file call: where its root leads. The answer holds only there.
+    pub directory: Option<&'a Path>,
     /// Another run already sent exactly this call; approving sends it again.
     pub repeats: Option<&'a EarlierSend>,
     /// `repeats` was chosen to be sent again when a run was forked; that choice alone does
@@ -122,7 +136,7 @@ pub struct EarlierWrite<'a> {
     pub args: &'a Map<String, Value>,
 }
 
-/// One `tw.call(target, args, { step })`, `tw.read`, or `tw.prompt`.
+/// One `tw.call(target, args, { step })`, `tw.read`, `tw.prompt`, or call of `tw.fs`.
 #[derive(Debug, Clone)]
 pub struct CallRequest {
     pub target: Target,
@@ -199,6 +213,8 @@ pub struct RunHandle {
     /// the script, so a call keeps its id on replay.
     issued: Cell<u32>,
     history: RefCell<history::History>,
+    /// What the file writes a dry run held back would have left.
+    drafts: RefCell<HashMap<fs::FileId, String>>,
 }
 
 pub struct Gateway {
@@ -216,6 +232,7 @@ pub struct Gateway {
     /// and the epoch fences each of them.
     owner: String,
     approver: Box<dyn Approver>,
+    own: OwnPaths,
 }
 
 /// How a run begins: a `tw call`, or a script with the guest module it runs on.
@@ -243,6 +260,7 @@ impl Gateway {
         key: DigestKey,
         vault: Vault,
         approver: Box<dyn Approver>,
+        own: OwnPaths,
     ) -> Result<Self, GatewayError> {
         Ok(Self {
             store: RefCell::new(store),
@@ -254,6 +272,7 @@ impl Gateway {
             seeded: Cell::new(false),
             owner: format!("tw:{}:{}", std::process::id(), random_hex(8)?),
             approver,
+            own,
         })
     }
 
@@ -342,6 +361,7 @@ impl Gateway {
             steps: RefCell::default(),
             issued: Cell::new(0),
             history: RefCell::default(),
+            drafts: RefCell::default(),
         })
     }
 

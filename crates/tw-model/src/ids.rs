@@ -150,6 +150,19 @@ validated_string!(
     validate_uri
 );
 validated_string!(
+    /// Name policy gives a directory that `tw.fs` may use.
+    RootName,
+    "fs root name",
+    validate_identifier
+);
+validated_string!(
+    /// Path of a file as the script wrote it. It may still lead out of its root; that is
+    /// found when it is resolved.
+    FilePath,
+    "file path",
+    validate_uri
+);
+validated_string!(
     /// Caller-chosen step label (`tw.call(t, a, { step })`).
     StepLabel,
     "step label",
@@ -184,14 +197,21 @@ pub enum Target {
         server: ServerName,
         prompt: PromptName,
     },
+    /// A file under a root policy grants. A write is told from a read by its arguments.
+    Fs {
+        root: RootName,
+        path: FilePath,
+    },
 }
 
 impl Target {
-    pub fn server(&self) -> &ServerName {
+    /// The upstream server the effect is sent to; `None` for a file.
+    pub fn server(&self) -> Option<&ServerName> {
         match self {
             Self::Tool { server, .. }
             | Self::Resource { server, .. }
-            | Self::Prompt { server, .. } => server,
+            | Self::Prompt { server, .. } => Some(server),
+            Self::Fs { .. } => None,
         }
     }
 }
@@ -202,6 +222,7 @@ impl fmt::Display for Target {
             Self::Tool { server, tool } => write!(f, "{server}.{tool}"),
             Self::Resource { server, uri } => write!(f, "{server} resource {uri}"),
             Self::Prompt { server, prompt } => write!(f, "{server} prompt {prompt}"),
+            Self::Fs { root, path } => write!(f, "file {root}/{path}"),
         }
     }
 }

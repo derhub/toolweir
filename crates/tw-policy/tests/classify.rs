@@ -386,3 +386,48 @@ fn probe_that_cannot_ask_for_the_upstream_key_is_refused() {
         ]
     );
 }
+
+fn file(root: &str) -> Target {
+    Target::Fs {
+        root: tw_model::RootName::parse(root).unwrap(),
+        path: tw_model::FilePath::parse("a.txt").unwrap(),
+    }
+}
+
+#[test]
+fn file_writes_ask_unless_policy_allows_and_need_a_granted_root() {
+    let policy = Policy::parse(
+        "[fs.root.work]\npath = \"/srv/work\"\n[fs.root.out]\npath = \"/srv/out\"\nwrite = \"allow\"\n",
+    )
+    .unwrap();
+
+    let decided = ["work", "out", "other"].map(|root| {
+        let call = classify(
+            &policy,
+            &file(root),
+            &SchemaHash::UNLISTED,
+            &Annotations::default(),
+        );
+        (call.class, call.decision)
+    });
+
+    assert_eq!(
+        decided,
+        [
+            (Class::Write, Decision::Approve),
+            (Class::Write, Decision::Allow),
+            (Class::Write, Decision::Deny),
+        ]
+    );
+}
+
+#[test]
+fn a_relative_fs_root_is_refused() {
+    let err = Policy::parse("[fs.root.work]\npath = \"~/work\"\n").unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("fs root path \"~/work\" must be absolute; ~ and variables are not expanded"),
+        "{err}"
+    );
+}

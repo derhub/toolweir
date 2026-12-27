@@ -42,7 +42,8 @@ const RUN_LOST: &str = "the run ended unexpectedly. Do not execute the script ag
 const INSTRUCTIONS: &str = "Use `search` to find upstream tools and their call signatures, then `execute` one JavaScript program that calls them with tw.call.";
 const EXECUTE: &str = "Run JavaScript as the body of an async function; `return` a JSON value. \
 Available: await tw.call(\"server.tool\", args, { step? }), tw.read(server, uri), \
-tw.prompt(server, name, args), tw.secret(name) as an argument value, console.log. There is no \
+tw.prompt(server, name, args), tw.fs.read(root, path) and tw.fs.write(root, path, text, { step? }) for \
+text files in the roots the user's policy names, tw.secret(name) as an argument value, console.log. There is no \
 other I/O and no timer. Failed calls throw: ToolError (.result holds the reply), ToolDenied, \
 NotSent, DuplicateBlocked. The answer has the run id and a status. For awaiting_approval ask the \
 user to run `tw approve <run> <call>`, for needs_resolution `tw resolve <run> <call> done|not-done`; \

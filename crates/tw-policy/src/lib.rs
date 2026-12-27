@@ -6,5 +6,7 @@ mod file;
 mod template;
 
 pub use classify::{Annotations, Classification, classify, disallowed_secret};
-pub use file::{CallTemplate, DryRunStub, Policy, PolicyError, Probe, ToolPolicy, UpstreamKeySlot};
+pub use file::{
+    CallTemplate, DryRunStub, Policy, PolicyError, Probe, RootPolicy, ToolPolicy, UpstreamKeySlot,
+};
 pub use template::expand;

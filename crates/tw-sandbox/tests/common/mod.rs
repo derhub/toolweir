@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use tw_gateway::{ApprovalRequest, Approver, Gateway, ServersFile};
+use tw_gateway::{ApprovalRequest, Approver, Gateway, OwnPaths, ServersFile};
 use tw_model::{Body, CallId, DigestKey, EffectEvent, MasterKey, RunId, SchemaHash};
 use tw_policy::Policy;
 use tw_sandbox::Sandbox;
@@ -84,6 +84,10 @@ impl Fixture {
             DigestKey::from_bytes([9; 32]),
             vault,
             Box::new(approver),
+            OwnPaths {
+                directories: vec![self.dir.clone()],
+                files: vec![self.dir.with_extension("bin")],
+            },
         )
         .unwrap()
     }

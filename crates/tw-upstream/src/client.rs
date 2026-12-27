@@ -165,6 +165,7 @@ impl Connection {
         args: &Map<String, Value>,
     ) -> Result<Result<CallReply, SendError>, ServiceError> {
         Ok(match target {
+            Target::Fs { .. } => Err(SendError::NotSent(format!("{target} is on no server"))),
             Target::Tool { tool, .. } => {
                 let params = CallToolRequestParams::new(tool.as_str().to_owned())
                     .with_arguments(args.clone());

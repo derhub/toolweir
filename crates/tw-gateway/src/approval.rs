@@ -1,5 +1,7 @@
 //! The user's decision on a call a suspended run waits for.
 
+use std::path::PathBuf;
+
 use serde_json::{Map, Value};
 use tw_model::{
     ApprovalReason, ArgsDigest, Body, CallId, Class, EffectEvent, Event, RunId, SchemaHash, Target,
@@ -18,6 +20,7 @@ pub struct PendingApproval {
     args: Map<String, Value>,
     class: Class,
     schema: SchemaHash,
+    directory: Option<PathBuf>,
     args_digest: ArgsDigest,
     reason: ApprovalReason,
     /// What the parent of a forked run sent, when `reason` is `Changed`.
@@ -31,6 +34,7 @@ impl PendingApproval {
             args: &self.args,
             class: self.class,
             schema: self.schema,
+            directory: self.directory.as_deref(),
             repeats: match &self.reason {
                 ApprovalReason::Repeats(from) | ApprovalReason::CarriedOver { from, .. } => {
                     Some(from)
@@ -83,6 +87,7 @@ impl Gateway {
             args,
             args_digest,
             reason,
+            directory,
             ..
         }) = last
         else {
@@ -104,6 +109,7 @@ impl Gateway {
             args,
             class: *class,
             schema: *schema,
+            directory: directory.clone(),
             args_digest: *args_digest,
             reason: reason.clone(),
             earlier_args: earlier_args.as_object().cloned().unwrap_or_default(),

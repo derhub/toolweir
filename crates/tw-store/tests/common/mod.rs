@@ -88,6 +88,8 @@ pub fn intended_write(call: &str, effect: EffectKey) -> Body {
         effect,
         content: content_key(),
         upstream_key: None,
+        replaces: None,
+        directory: None,
     })
 }
 

@@ -95,6 +95,7 @@ impl Fixture {
             digest(),
             self.vault(),
             Box::new(approver),
+            tw_gateway::OwnPaths::default(),
         )
         .unwrap()
     }

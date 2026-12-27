@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Write};
 
 use serde_json::{Map, Value};
 use tw_gateway::{ApprovalRequest, Approver};
-use tw_model::{Class, SchemaHash, WallMs};
+use tw_model::{Class, SchemaHash, Target, WallMs};
 
 use crate::cli::{escape_control, escape_keeping_layout};
 
@@ -23,7 +23,7 @@ impl Approver for TerminalApprover {
             eprintln!("{message}\nApproved by --approve.");
             return true;
         }
-        prompt_tty(&message, "--approve")
+        prompt_tty(&message, "--approve", request.target)
     }
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn confirm(request: &ApprovalRequest<'_>, yes: bool) -> bool {
         eprintln!("{message}\nApproved by --yes.");
         return true;
     }
-    prompt_tty(&message, "--yes")
+    prompt_tty(&message, "--yes", request.target)
 }
 
 /// Text every approval prompt shows. The tool name and arguments come from the user and
@@ -46,11 +46,19 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
         Class::Read => "read",
         Class::Write => "write",
     };
-    let schema = if request.schema == SchemaHash::UNLISTED {
-        "unlisted (the server could not be listed)".to_owned()
+    let is_file = matches!(request.target, Target::Fs { .. });
+    let kind = if is_file { "" } else { "upstream call " };
+    let schema = if is_file {
+        String::new()
+    } else if request.schema == SchemaHash::UNLISTED {
+        "\nSchema: unlisted (the server could not be listed)".to_owned()
     } else {
-        request.schema.to_string()
+        format!("\nSchema: {}", request.schema)
     };
+    let directory = request.directory.map_or_else(String::new, |directory| {
+        let directory = escape_control(&directory.display().to_string());
+        format!("\nDirectory: {directory}")
+    });
     let repeats = request.repeats.map_or_else(String::new, |earlier| {
         format!(
             "\nAlready sent: run {} call {} at {}, with the same arguments. Approving sends it again.",
@@ -74,7 +82,7 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
         )
     });
     format!(
-        "Approve tw upstream call {}?{carried_over}{repeats}{changed}\nClass: {class}\nSchema: {schema}\nArgs:\n{}",
+        "Approve tw {kind}{}?{carried_over}{repeats}{changed}{directory}\nClass: {class}{schema}\nArgs:\n{}",
         escape_control(&request.target.to_string()),
         escape_keeping_layout(&args)
     )
@@ -119,12 +127,14 @@ fn utc_minute(at: WallMs) -> String {
 }
 
 /// `flag` is the option that approves without a terminal.
-fn prompt_tty(message: &str, flag: &str) -> bool {
+fn prompt_tty(message: &str, flag: &str, target: &Target) -> bool {
     eprintln!("\n--- tw approval request ---\n{message}");
     if !io::stdin().is_terminal() {
-        eprintln!(
-            "Declined: stdin is not a terminal. Pass {flag}, or allow the tool in policy.toml with the schema above."
-        );
+        let allow = match target {
+            Target::Fs { root, .. } => format!("allow it in [fs.root.{root}] of policy.toml"),
+            _ => "allow the tool in policy.toml with the schema above".to_owned(),
+        };
+        eprintln!("Declined: stdin is not a terminal. Pass {flag}, or {allow}.");
         return false;
     }
     eprint!("Approve? [y/N]: ");
@@ -142,7 +152,7 @@ fn prompt_tty(message: &str, flag: &str) -> bool {
 mod tests {
     use serde_json::json;
     use tw_gateway::EarlierWrite;
-    use tw_model::{CallId, EarlierSend, RunId, ServerName, Target, ToolName};
+    use tw_model::{CallId, EarlierSend, FilePath, RootName, RunId, ServerName, ToolName};
 
     use super::*;
 
@@ -158,6 +168,7 @@ mod tests {
             args: args.as_object().unwrap(),
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
+            directory: None,
             repeats: None,
             carried_over: false,
             changed: None,
@@ -168,6 +179,30 @@ mod tests {
             "Approve tw upstream call stripe.pay\\u{feff}?\nClass: write\n\
              Schema: unlisted (the server could not be listed)\n\
              Args:\n{\n  \"to\\u{200b}\": \"a\\u{2028}b\\u{e0041}\"\n}"
+        );
+    }
+
+    #[test]
+    fn tool_call_message_shows_a_file_write_without_a_schema() {
+        let target = Target::Fs {
+            root: RootName::parse("work").unwrap(),
+            path: FilePath::parse("a.txt").unwrap(),
+        };
+        let args = json!({ "contents": "new\n" });
+        let request = ApprovalRequest {
+            target: &target,
+            args: args.as_object().unwrap(),
+            class: Class::Write,
+            schema: SchemaHash::UNLISTED,
+            directory: Some(std::path::Path::new("/files/w\nk")),
+            repeats: None,
+            carried_over: false,
+            changed: None,
+        };
+
+        assert_eq!(
+            tool_call_message(&request),
+            "Approve tw file work/a.txt?\nDirectory: /files/w\\nk\nClass: write\nArgs:\n{\n  \"contents\": \"new\\n\"\n}"
         );
     }
 
@@ -188,6 +223,7 @@ mod tests {
             args: &serde_json::Map::new(),
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
+            directory: None,
             repeats: Some(&earlier),
             carried_over: false,
             changed: None,
@@ -218,6 +254,7 @@ mod tests {
             args: &serde_json::Map::new(),
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
+            directory: None,
             repeats: Some(&earlier),
             carried_over: true,
             changed: None,
@@ -252,6 +289,7 @@ mod tests {
             args: new.as_object().unwrap(),
             class: Class::Write,
             schema: SchemaHash::UNLISTED,
+            directory: None,
             repeats: None,
             carried_over: false,
             changed: Some(EarlierWrite {

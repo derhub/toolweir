@@ -25,6 +25,27 @@ fn guest_imports_minimal() {
     );
 }
 
+#[tokio::test]
+async fn fs_adds_no_guest_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Fixture::at(dir.path()).gateway(&[], &[]);
+    let module = Module::new(&Engine::default(), GUEST_MODULE).unwrap();
+    let from_wasi = module
+        .imports()
+        .filter(|import| import.module().starts_with("wasi"))
+        .count();
+
+    let report = sandbox()
+        .execute(&gateway, "return Object.keys(tw.fs)")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        (report.end, from_wasi, module.imports().count()),
+        (End::Completed(json!(["read", "write"])), 0, 3)
+    );
+}
+
 /// Every run records the module's hash, so the bytes must not depend on the checkout.
 #[test]
 fn guest_module_holds_no_machine_path() {

@@ -3,13 +3,15 @@
 //! attempt binds the values anew, only for its send. A write with an upstream key also logs
 //! a keyed digest of the bound arguments and the server, which a resend must match.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tw_model::{
     ApprovalReason, ArgsDigest, BlobRef, Body, CallId, ChangedWrite, Class, ContentKey, Decision,
-    EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, RuleId, RunId, SchemaHash,
-    SendDigest, SentKey, StepKey, Target, ToolName, UpstreamKey, WallMs, secret_handles,
+    EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, Replaced, RuleId, RunId,
+    SchemaHash, SendDigest, SentKey, StepKey, Target, ToolName, UpstreamKey, WallMs,
+    secret_handles,
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
 use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
@@ -17,6 +19,7 @@ use tw_upstream::{CallReply, Connection, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
 use crate::fork::ForkMatch;
+use crate::fs::ROOT_CHANGED;
 use crate::history::{DECLINED, PastCall, PastState};
 use crate::{
     ApprovalRequest, CallRequest, Delivered, Gateway, GatewayError, RunHandle, Settlement,
@@ -50,6 +53,10 @@ pub(crate) struct Intent {
     /// Of a compensator: the run it reverses a write of. No send is logged once that run is
     /// no longer held.
     pub(crate) reverses: Option<HeldRun>,
+    /// Of a file write, once it is known.
+    pub(crate) replaces: Option<Replaced>,
+    /// Of a file call: the only directory its root may lead to.
+    pub(crate) directory: Option<PathBuf>,
 }
 
 /// A run and the epoch this process holds it under.
@@ -67,13 +74,28 @@ pub(crate) struct Reversal {
 
 /// A call that nothing known before asking anyone refuses, and what it is sent with.
 pub(crate) struct Admitted<'a> {
-    config: ServerConfig,
-    conn: Option<Connection>,
-    schema: SchemaHash,
-    annotations: Annotations,
-    class: Class,
-    decision: Decision,
-    slot: Option<&'a UpstreamKeySlot>,
+    pub(crate) route: Route,
+    pub(crate) schema: SchemaHash,
+    pub(crate) annotations: Annotations,
+    pub(crate) class: Class,
+    pub(crate) decision: Decision,
+    /// Of a file call: where its root leads.
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) slot: Option<&'a UpstreamKeySlot>,
+}
+
+/// What does an admitted call.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matched once per call and never collected"
+)]
+pub(crate) enum Route {
+    Server {
+        config: ServerConfig,
+        conn: Option<Connection>,
+    },
+    /// The gateway itself.
+    File,
 }
 
 /// What came of handing an intent to the send loop.
@@ -163,6 +185,8 @@ impl Intent {
                 .upstream_key
                 .clone()
                 .map(|sent| SentKey { digest, ..sent }),
+            replaces: self.replaces,
+            directory: self.directory.clone(),
         })
     }
 }
@@ -212,6 +236,9 @@ impl Gateway {
                 });
             }
             if past.state == PastState::Settled {
+                if run.dry_run && run.history.borrow().succeeded(position) {
+                    self.draft(run, &target, &args);
+                }
                 return Ok(Issue::Recorded);
             }
         }
@@ -283,12 +310,12 @@ impl Gateway {
             return self.reuse(run, &issued, kept);
         }
         let Admitted {
-            config,
-            mut conn,
+            route,
             schema,
             annotations,
             class,
             decision,
+            directory,
             slot,
         } = match self.admit(&issued.target, &issued.args).await? {
             Ok(admitted) => admitted,
@@ -297,6 +324,11 @@ impl Gateway {
         // Policy may have changed the class since the log last held this call. The new
         // class is then asked about even when policy would allow it: nobody agreed to it.
         let past = issued.past.as_ref();
+        // What was approved or tried in one directory is not done in another.
+        let before = past.and_then(|past| past.directory.as_ref());
+        if before.is_some_and(|before| Some(before) != directory.as_ref()) {
+            return self.deny(run, &issued, ROOT_CHANGED);
+        }
         let approved = past.and_then(|past| past.asked) == Some((class, schema));
         let reclassified = past
             .and_then(|past| past.class)
@@ -361,7 +393,7 @@ impl Gateway {
         // Asked about here so one prompt covers policy and repeat; the append checks again.
         let repeats = match class {
             Class::Write => self
-                .repeated(&run.run, &effect, &content, accepted.as_ref())?
+                .repeated(run, &issued.target, &effect, &content, accepted.as_ref())?
                 .or_else(|| match &issued.fork {
                     Some(ForkMatch::Relabeled { from, .. }) if accepted.is_none() => {
                         Some(from.clone())
@@ -377,21 +409,23 @@ impl Gateway {
                 args: self.copy_args(&run.run, earlier)?,
                 attempt,
             });
-            return self.ask(run, &issued, class, schema, reason);
+            return self.ask(run, &issued, (class, schema, directory), reason);
         }
         if let (Some(from), Some(attempt), false) = (carried_over, attempt, approved) {
             let from = from.clone();
             let reason = ApprovalReason::CarriedOver { from, attempt };
-            return self.ask(run, &issued, class, schema, reason);
+            return self.ask(run, &issued, (class, schema, directory), reason);
         }
         let must_ask = decision == Decision::Approve || reclassified || asks_again;
         if run.suspends && (repeats.is_some() || must_ask && !approved) {
             let reason = repeats.map_or(ApprovalReason::Policy, ApprovalReason::Repeats);
-            return self.ask(run, &issued, class, schema, reason);
+            return self.ask(run, &issued, (class, schema, directory), reason);
         }
         // Taken before approval, so a refused call never asks the user. A call that suspends
         // takes its slot when it is resumed.
-        if !self.take_rate_slot(&issued.target, &config)? {
+        if let Route::Server { config, .. } = &route
+            && !self.take_rate_slot(&issued.target, config)?
+        {
             return self.deny(run, &issued, "limit:rate");
         }
         let request = ApprovalRequest {
@@ -399,6 +433,7 @@ impl Gateway {
             args: &issued.args,
             class,
             schema,
+            directory: directory.as_deref(),
             repeats: repeats.as_ref(),
             carried_over: false,
             changed: None,
@@ -426,6 +461,12 @@ impl Gateway {
             step: issued.step.clone(),
             target: issued.target.clone(),
             args: issued.args.clone(),
+            replaces: None,
+            directory: directory.clone(),
+        };
+        let (config, mut conn) = match route {
+            Route::Server { config, conn } => (config, conn),
+            Route::File => return self.touch(run, &issued, intent),
         };
         loop {
             let sent = self
@@ -441,7 +482,7 @@ impl Gateway {
             // Another run sent the same content since the check above.
             if run.suspends {
                 let reason = ApprovalReason::Repeats(earlier);
-                return self.ask(run, &issued, class, schema, reason);
+                return self.ask(run, &issued, (class, schema, directory), reason);
             }
             let request = ApprovalRequest {
                 repeats: Some(&earlier),
@@ -462,7 +503,12 @@ impl Gateway {
         args: &Map<String, Value>,
     ) -> Result<Result<Admitted<'_>, &'static str>, GatewayError> {
         self.seed_scrubber()?;
-        let server = target.server();
+        let server = match target {
+            Target::Fs { root, path } => return Ok(self.admit_file(root, path, args)),
+            Target::Tool { server, .. }
+            | Target::Resource { server, .. }
+            | Target::Prompt { server, .. } => server,
+        };
         let Some(config) = self.upstream.server(server).cloned() else {
             return Ok(Err("upstream:unknown_server"));
         };
@@ -501,32 +547,34 @@ impl Gateway {
             return Ok(Err("limit:breaker"));
         }
         Ok(Ok(Admitted {
-            config,
-            conn,
+            route: Route::Server { config, conn },
             schema,
             annotations,
             class,
             decision,
+            directory: None,
             slot,
         }))
     }
 
     /// The send of another run the user must accept before this write is sent. `None` when
-    /// the ledger holds the write's own effect key: it is then refused without asking.
+    /// the ledger holds the write's own effect key: it is then refused without asking. Also
+    /// for a file, where writing the same again changes nothing.
     fn repeated(
         &self,
-        run: &RunId,
+        run: &RunHandle,
+        target: &Target,
         effect: &EffectKey,
         content: &ContentKey,
         accepted: Option<&EarlierSend>,
     ) -> Result<Option<EarlierSend>, GatewayError> {
-        if self.held(effect)? {
+        if matches!(target, Target::Fs { .. }) || self.held(effect)? {
             return Ok(None);
         }
         Ok(self
             .store
             .borrow()
-            .earlier_send(content, run, repeat_check(accepted))?)
+            .earlier_send(content, &run.run, repeat_check(accepted))?)
     }
 
     /// Whether the ledger would refuse a write with this effect key.
@@ -560,6 +608,7 @@ impl Gateway {
                     "structuredContent": stub,
                 })
             }
+            None if matches!(issued.target, Target::Fs { .. }) => Value::Null,
             None => json!({ "content": [] }),
         };
         let call = issued.call.clone();
@@ -574,6 +623,7 @@ impl Gateway {
             }),
         });
         let at = self.append(&run.run, run.epoch, completed)?;
+        self.draft(run, &issued.target, &issued.args);
         let delivered = Delivered::Ok { call, result };
         Ok(Settlement { at, delivered })
     }
@@ -597,7 +647,7 @@ impl Gateway {
     }
 
     /// Records a refusal in place of `Intended`; nothing is reserved or sent.
-    fn deny(
+    pub(crate) fn deny(
         &self,
         run: &RunHandle,
         issued: &IssuedCall,
@@ -618,13 +668,13 @@ impl Gateway {
         Ok(Settlement { at, delivered })
     }
 
-    /// Records the question the run suspends on.
+    /// Records the question the run suspends on: whether the call may be sent as this class,
+    /// to the tool with this schema, or in this directory.
     fn ask(
         &self,
         run: &RunHandle,
         issued: &IssuedCall,
-        class: Class,
-        schema: SchemaHash,
+        (class, schema, directory): (Class, SchemaHash, Option<PathBuf>),
         reason: ApprovalReason,
     ) -> Result<Settlement, GatewayError> {
         let content = ContentKey::derive(&self.key, &issued.target, &issued.digest);
@@ -638,6 +688,7 @@ impl Gateway {
             args: self.put_json(&run.run, &Value::Object(issued.args.clone()))?,
             args_digest: issued.digest,
             reason,
+            directory,
         });
         let at = self.append(&run.run, run.epoch, requested)?;
         let delivered = Delivered::AwaitingApproval { call };
@@ -646,7 +697,7 @@ impl Gateway {
 
     /// The ledger refused the write. The refusal is logged, so replay delivers it in the
     /// same place without asking the ledger again.
-    fn blocked(
+    pub(crate) fn blocked(
         &self,
         run: &RunHandle,
         issued: &IssuedCall,
@@ -695,8 +746,11 @@ impl Gateway {
         target: &Target,
         config: &ServerConfig,
     ) -> Result<bool, GatewayError> {
+        let Some(server) = target.server() else {
+            return Ok(true);
+        };
         let mut store = self.store.borrow_mut();
-        Ok(store.take_rate_slot(target.server(), config.max_calls_per_minute, now())?)
+        Ok(store.take_rate_slot(server, config.max_calls_per_minute, now())?)
     }
 
     /// Sends `intent` up to `1 + max_retries` times. Each attempt appends `Intended`
@@ -792,12 +846,10 @@ impl Gateway {
                 }
             }
         }
-        if last.is_some() {
-            self.store.borrow().breaker_failed(
-                intent.target.server(),
-                breaker_config(config),
-                now(),
-            )?;
+        if let (Some(_), Some(server)) = (&last, intent.target.server()) {
+            self.store
+                .borrow()
+                .breaker_failed(server, breaker_config(config), now())?;
         }
         Ok(last.map_or(Sent::Blocked, Sent::Settled))
     }
@@ -814,7 +866,7 @@ impl Gateway {
 
     /// Commits `NotSent` with its scrubbed reason. `will_retry` when another attempt
     /// follows, so this one is not the outcome of the call.
-    fn not_sent(
+    pub(crate) fn not_sent(
         &self,
         run: &RunId,
         epoch: Epoch,
@@ -886,7 +938,11 @@ impl Gateway {
 
     /// A new process may serve a changed tool; only what was decided on is sent.
     async fn reconnect(&self, intent: &Intent) -> Result<Connection, Failure> {
-        let fresh = self.upstream.connect(intent.target.server()).await?;
+        let Some(server) = intent.target.server() else {
+            let reason = format!("{} is on no server", intent.target);
+            return Err(SendError::NotSent(reason).into());
+        };
+        let fresh = self.upstream.connect(server).await?;
         let Target::Tool { tool, .. } = &intent.target else {
             return Ok(fresh);
         };
@@ -906,7 +962,7 @@ impl Gateway {
     /// The server answered: an `isError` reply counts as healthy for the breaker, and
     /// neither kind is sent again. The result is scrubbed before it is sealed and
     /// returned, so live and replayed deliveries are the same bytes.
-    fn complete(
+    pub(crate) fn complete(
         &self,
         run: &RunId,
         epoch: Epoch,
@@ -929,9 +985,9 @@ impl Gateway {
             issued: None,
         });
         let at: WallMs = self.append(run, epoch, completed)?;
-        self.store
-            .borrow()
-            .breaker_succeeded(intent.target.server())?;
+        if let Some(server) = intent.target.server() {
+            self.store.borrow().breaker_succeeded(server)?;
+        }
         let call = intent.call.clone();
         let delivered = if reply.is_error {
             Delivered::ToolError { call, result }

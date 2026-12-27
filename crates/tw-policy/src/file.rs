@@ -1,13 +1,17 @@
 //! `policy.toml`: one `[server.<server>.tool.<tool>]` table per reviewed tool, and
-//! optional `read` and `prompt` decisions in `[server.<server>]`.
+//! optional `read` and `prompt` decisions in `[server.<server>]`. One `[fs.root.<name>]`
+//! table per directory `tw.fs` may use.
 //! Unknown keys are refused, so a typo never silently drops a rule.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
-use tw_model::{Class, Decision, PolicyHash, SchemaHash, SecretName, ServerName, Target, ToolName};
+use tw_model::{
+    Class, Decision, PolicyHash, RootName, SchemaHash, SecretName, ServerName, Target, ToolName,
+};
 
 use crate::template::{misplaced_reference, secret_reference};
 
@@ -30,6 +34,7 @@ pub enum PolicyError {
 pub struct Policy {
     pub hash: PolicyHash,
     servers: BTreeMap<ServerName, ServerPolicy>,
+    roots: BTreeMap<RootName, RootPolicy>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -37,6 +42,29 @@ pub struct Policy {
 struct PolicyFile {
     #[serde(default)]
     server: BTreeMap<ServerName, ServerPolicy>,
+    #[serde(default)]
+    fs: FsPolicy,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FsPolicy {
+    #[serde(default)]
+    root: BTreeMap<RootName, RootPolicy>,
+}
+
+/// A directory `tw.fs` may use. Listing it grants its files to be read; writing one asks
+/// unless `write` says otherwise.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootPolicy {
+    /// Absolute.
+    #[serde(deserialize_with = "absolute_path")]
+    pub path: PathBuf,
+    #[serde(default = "allow")]
+    pub read: Decision,
+    #[serde(default = "approve")]
+    pub write: Decision,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -141,6 +169,7 @@ impl Policy {
         Ok(Self {
             hash: PolicyHash::of(text.as_bytes()),
             servers: file.server,
+            roots: file.fs.root,
         })
     }
 
@@ -151,15 +180,20 @@ impl Policy {
         self.servers.get(server)?.tool.get(tool)
     }
 
+    /// `None` when the user granted no root of that name.
+    pub fn root(&self, name: &RootName) -> Option<&RootPolicy> {
+        self.roots.get(name)
+    }
+
     /// The decision for a resource or prompt: allowed unless the server's table says
     /// otherwise, because installing the server is what grants its retrieval methods.
     pub(crate) fn retrieval(&self, target: &Target) -> Decision {
-        let entry = self.servers.get(target.server());
+        let entry = target.server().and_then(|server| self.servers.get(server));
         entry
             .and_then(|server| match target {
                 Target::Resource { .. } => server.read,
                 Target::Prompt { .. } => server.prompt,
-                Target::Tool { .. } => Some(Decision::Approve),
+                Target::Tool { .. } | Target::Fs { .. } => Some(Decision::Approve),
             })
             .unwrap_or(Decision::Allow)
     }
@@ -179,6 +213,24 @@ impl Policy {
             .flat_map(|entry| entry.secrets.iter().cloned())
             .collect()
     }
+}
+
+const fn allow() -> Decision {
+    Decision::Allow
+}
+
+const fn approve() -> Decision {
+    Decision::Approve
+}
+
+fn absolute_path<'de, D: Deserializer<'de>>(input: D) -> Result<PathBuf, D::Error> {
+    let path = PathBuf::deserialize(input)?;
+    if path.is_absolute() {
+        return Ok(path);
+    }
+    Err(D::Error::custom(format!(
+        "fs root path {path:?} must be absolute; ~ and variables are not expanded"
+    )))
 }
 
 fn slot_pointer<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {

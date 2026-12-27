@@ -231,3 +231,177 @@ fn crash_during_a_keyed_resend_is_not_resent() {
         );
     }
 }
+
+/// Lets `tw.fs` write below `root`, and nothing else.
+fn grant(home: &Home, root: &std::path::Path) {
+    let policy = format!("[fs.root.work]\npath = {root:?}\nwrite = \"allow\"\n");
+    std::fs::write(home.path().join("policy.toml"), policy).unwrap();
+}
+
+/// A directory with a file `a.txt` that holds `contents`.
+fn directory_with(contents: &str) -> tempfile::TempDir {
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("a.txt"), contents).unwrap();
+    files
+}
+
+fn names(dir: &tempfile::TempDir) -> Vec<String> {
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+fn a_txt(dir: &tempfile::TempDir) -> String {
+    std::fs::read_to_string(dir.path().join("a.txt")).unwrap()
+}
+
+/// Runs `code` on a file `a.txt` that holds "old", crashing at `failpoint`. No `tw` command
+/// has seen the run it returns since.
+fn crash_on_a_file(code: &str, failpoint: &str) -> (Home, tempfile::TempDir, String) {
+    let home = Home::fake("");
+    let files = directory_with("old");
+    grant(&home, files.path());
+    let mut mcp = home.mcp(&[], &[("TW_FAILPOINT", failpoint)]).initialize();
+
+    let answer = mcp.call("execute", serde_json::json!({ "code": code }));
+    mcp.finish();
+    assert_eq!(answer, None);
+    let run = home.store().list_runs().unwrap()[0].run.to_string();
+    (home, files, run)
+}
+
+/// What the file holds after [`crash_on_a_file`], the names beside it, and the call as the
+/// next `tw` command left it.
+fn crashed_file_call(code: &str, failpoint: &str) -> (String, Vec<String>, Vec<String>) {
+    let (home, files, run) = crash_on_a_file(code, failpoint);
+    let calls = home.calls(&run);
+    (a_txt(&files), names(&files), calls)
+}
+
+const FILE_WRITE: &str = r#"await tw.fs.write("work", "a.txt", "new")"#;
+
+#[test]
+fn a_crashed_file_read_is_made_again() {
+    let read = r#"await tw.fs.read("work", "a.txt")"#;
+
+    let (_, _, calls) = crashed_file_call(read, "after_intent_commit");
+
+    assert_eq!(calls, ["target=file work/a.txt class=read state=done"]);
+}
+
+#[test]
+fn a_file_write_that_reached_the_file_is_settled_as_done() {
+    let (held, names, calls) = crashed_file_call(FILE_WRITE, "after_send");
+
+    assert_eq!(
+        (held.as_str(), names, calls),
+        (
+            "new",
+            vec!["a.txt".to_owned()],
+            vec!["target=file work/a.txt class=write state=done resolved_by=probe".to_owned()]
+        )
+    );
+}
+
+#[test]
+fn a_file_write_that_did_not_reach_the_file_stays_unknown() {
+    let (held, names, calls) = crashed_file_call(FILE_WRITE, "after_intent_commit");
+
+    assert_eq!(
+        (held.as_str(), names, calls),
+        (
+            "old",
+            vec!["a.txt".to_owned()],
+            vec!["target=file work/a.txt class=write state=unknown cause=crash".to_owned()]
+        )
+    );
+}
+
+/// Redoing it would save what the write itself left as the contents to restore.
+#[test]
+fn a_file_write_that_reached_the_file_cannot_be_resolved_as_not_done() {
+    let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_send");
+
+    let refused = home.tw(&["resolve", &run, "c-1", "not-done"]);
+    let done = home.tw(&["resolve", &run, "c-1", "done"]);
+    let rolled_back = home.tw(&["rollback", &run]);
+
+    assert_eq!(
+        (refused.status.code(), stdout(&refused), stderr(&refused)),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "recovered run={run} call=c-1 unknown cause=crash\ntw: run {run} call c-1 cannot be resolved as not done: file work/a.txt is as that write was to leave it; resolve it as done\n"
+            )
+        )
+    );
+    assert_eq!(
+        (done.status.code(), rolled_back.status.code(), a_txt(&files)),
+        (Some(0), Some(0), "old".to_owned())
+    );
+}
+
+#[test]
+fn resolving_a_file_write_removes_what_its_crash_left_behind() {
+    let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_intent_commit");
+    let events = home
+        .store()
+        .read_run(&tw_model::RunId::parse(run.as_str()).unwrap())
+        .unwrap();
+    let effect = events.iter().find_map(|event| match &event.body {
+        tw_model::Body::Effect(tw_model::EffectEvent::Intended { effect, .. }) => Some(*effect),
+        _ => None,
+    });
+    let hex: String = effect.unwrap().as_bytes()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    std::fs::write(files.path().join(format!(".tw-{hex}.tmp")), "ne").unwrap();
+
+    let resolved = home.tw(&["resolve", &run, "c-1", "not-done"]);
+
+    assert_eq!(
+        (resolved.status.code(), names(&files), a_txt(&files)),
+        (Some(0), vec!["a.txt".to_owned()], "new".to_owned()),
+        "{}",
+        stderr(&resolved)
+    );
+}
+
+/// The file of the same name in the new directory says nothing about the write.
+#[test]
+fn an_unknown_file_write_is_looked_for_where_it_was_made() {
+    let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_intent_commit");
+    let elsewhere = directory_with("new");
+    grant(&home, elsewhere.path());
+
+    let calls = home.calls(&run);
+
+    assert_eq!(
+        (calls, a_txt(&files)),
+        (
+            vec!["target=file work/a.txt class=write state=unknown cause=crash".to_owned()],
+            "old".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_file_write_is_not_made_again_in_another_directory() {
+    let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_intent_commit");
+    let elsewhere = directory_with("other");
+    grant(&home, elsewhere.path());
+
+    home.tw(&["resolve", &run, "c-1", "not-done"]);
+
+    assert_eq!(
+        (home.calls(&run), a_txt(&files), a_txt(&elsewhere)),
+        (
+            vec!["target=file work/a.txt class=write state=denied rule=fs:root_changed".to_owned()],
+            "old".to_owned(),
+            "other".to_owned()
+        )
+    );
+}

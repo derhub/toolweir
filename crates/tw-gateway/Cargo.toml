@@ -11,6 +11,10 @@ publish = false
 failpoints = []
 
 [dependencies]
+cap-fs-ext = "4.0.3"
+# Holds the type an access check needs, which cap-fs-ext does not export.
+cap-primitives = "4.0.3"
+cap-std = "4.0.3"
 getrandom = "0.4"
 serde_json = "1.0"
 thiserror = "2.0"

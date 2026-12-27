@@ -3,6 +3,7 @@
 //! have the same step and content there.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 
 use tw_model::{
     ApprovalReason, Body, CallId, Class, ContentKey, EarlierSend, EffectEvent, Event, Issued,
@@ -44,6 +45,8 @@ pub(crate) struct PastCall {
     /// The attempt fixed when the call was resolved as not done, or shown as a changed or
     /// carried over write.
     pub(crate) attempt: Option<u32>,
+    /// Of a file call: where its root led when it was last asked about or sent.
+    pub(crate) directory: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +78,13 @@ impl History {
 
     pub(crate) fn next_settled(&mut self) -> Option<(u32, Settlement)> {
         self.settled.pop_front()
+    }
+
+    /// Whether the call at `position` has a result that is not delivered again yet.
+    pub(crate) fn succeeded(&self, position: u32) -> bool {
+        self.settled.iter().any(|(settled, outcome)| {
+            *settled == position && matches!(outcome.delivered, Delivered::Ok { .. })
+        })
     }
 
     /// Remembers that the user is asked about `content`.
@@ -124,20 +134,26 @@ impl Gateway {
                     asked: None,
                     repeats: None,
                     attempt: None,
+                    directory: None,
                 });
             }
             let call = calls.get_mut(&id).ok_or_else(corrupt)?;
             let ending = match effect {
-                EffectEvent::Intended { class, .. } => {
+                EffectEvent::Intended {
+                    class, directory, ..
+                } => {
                     call.class = Some(*class);
+                    call.directory.clone_from(directory);
                     None
                 }
                 EffectEvent::ApprovalRequested {
                     class,
                     schema,
                     reason,
+                    directory,
                     ..
                 } => {
+                    call.directory.clone_from(directory);
                     call.state = PastState::AwaitingApproval(event.at);
                     call.class = Some(*class);
                     call.asked = Some((*class, *schema));

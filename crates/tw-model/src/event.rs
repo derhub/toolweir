@@ -1,5 +1,7 @@
 //! The event envelope and the bodies a run's log holds.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::class::{Class, Outcome, UnknownCause};
@@ -111,6 +113,13 @@ pub enum EffectEvent {
         /// The idempotency key this send carries; `None` when policy names no slot.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upstream_key: Option<SentKey>,
+        /// What a file write takes the place of; present exactly for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<Replaced>,
+        /// The directory the root of a file call led to, symlinks resolved; present exactly
+        /// for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<PathBuf>,
     },
     /// The call waits for the user's decision on exactly these arguments.
     ApprovalRequested {
@@ -121,6 +130,9 @@ pub enum EffectEvent {
         args: BlobRef,
         args_digest: ArgsDigest,
         reason: ApprovalReason,
+        /// As in `Intended`; approving allows the call only there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<PathBuf>,
     },
     /// Refusing ends the call; approving lets the resumed run send it.
     ApprovalDecided {
@@ -258,6 +270,15 @@ pub struct EarlierSend {
     pub call: CallId,
     /// When that write last changed state.
     pub at: WallMs,
+}
+
+/// What was at the path of a file write before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Replaced {
+    /// No file; the write creates it.
+    Nothing,
+    Contents(BlobRef),
 }
 
 /// How a write is dealt with by a rollback.

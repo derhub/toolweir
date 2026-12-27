@@ -1,4 +1,5 @@
-//! Rolling a run back: the compensators policy declares for its writes, sent in reverse
+//! Rolling a run back: the compensators policy declares for its writes, and for a file write
+//! the one that puts back what it replaced, sent in reverse
 //! completion order in a run of their own, each an ordinary call of the gateway.
 //!
 //! Everything that can be checked without sending is checked first, for every write, and a
@@ -404,7 +405,7 @@ impl Gateway {
     }
 
     /// The call that reverses `call`, as current policy declares it for the tool as it was
-    /// when the write was sent; or why there is none.
+    /// when the write was sent, or the undo of a file write; or why there is none.
     fn compensator(
         &self,
         run: &RunId,
@@ -419,12 +420,15 @@ impl Gateway {
             }
             Err(err) => return Err(err),
         };
+        let Some(server) = intent.target.server() else {
+            return self.file_undo(run, &intent);
+        };
         let entry = self.policy.reviewed(&intent.target, &intent.schema);
         let Some(template) = entry.and_then(|entry| entry.compensate.as_ref()) else {
             return Ok(Err("policy declares no compensator for it"));
         };
         let target = Target::Tool {
-            server: intent.target.server().clone(),
+            server: server.clone(),
             tool: template.tool.clone(),
         };
         // A read is sent again after an unknown outcome and holds no ledger row.

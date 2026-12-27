@@ -227,3 +227,62 @@ fn compensator_lost_in_a_crash_is_not_sent_again() {
         );
     }
 }
+
+#[test]
+fn a_file_write_is_undone_unless_the_file_changed_and_own_files_are_refused() {
+    let home = Home::fake("");
+    let files = tempfile::tempdir().unwrap();
+    let file = files.path().join("a.txt");
+    std::fs::write(&file, "old").unwrap();
+    let policy = format!(
+        "[fs.root.work]\npath = {:?}\nwrite = \"allow\"\n[fs.root.tw]\npath = {:?}\n",
+        files.path().to_str().unwrap(),
+        home.path().to_str().unwrap()
+    );
+    std::fs::write(home.path().join("policy.toml"), policy).unwrap();
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    let answer = mcp.execute(
+        r#"const old = await tw.fs.read("work", "a.txt");
+           await tw.fs.write("work", "a.txt", old + " and new");
+           return await tw.fs.read("tw", "policy.toml").catch((e) => e.message);"#,
+    );
+    mcp.finish();
+    let written = std::fs::read_to_string(&file).unwrap();
+    let run = home.only_run();
+    std::fs::write(&file, "edited").unwrap();
+
+    let stuck = home.tw(&["rollback", &run]);
+    let left = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, &written).unwrap();
+    let retried = home.tw(&["rollback", &run, "--retry", "c-2"]);
+
+    assert_eq!(
+        (&answer["result"], written.as_str()),
+        (
+            &serde_json::json!("nothing was sent: refused by fs:own_file"),
+            "old and new"
+        ),
+        "{answer}"
+    );
+    assert_eq!(
+        (stuck.status.code(), stdout(&stuck), left.as_str()),
+        (
+            Some(1),
+            format!(
+                "compensation_stuck run={run} call=c-2 rollback={} outcome=denied rule=fs:changed\n",
+                field(&stuck, "rollback")
+            ),
+            "edited"
+        )
+    );
+    assert_eq!(
+        (
+            stdout(&retried).lines().next().map(ToOwned::to_owned),
+            std::fs::read_to_string(&file).unwrap()
+        ),
+        (
+            Some(format!("compensated run={run} call=c-2")),
+            "old".to_owned()
+        )
+    );
+}

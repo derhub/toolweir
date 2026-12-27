@@ -63,6 +63,7 @@ impl Fixture {
             DigestKey::from_bytes([9; 32]),
             self.vault(),
             Box::new(Refuse),
+            tw_gateway::OwnPaths::default(),
         )
         .unwrap()
     }
@@ -326,6 +327,7 @@ async fn unresolvable_secret_refuses_the_call_not_the_gateway() {
         DigestKey::from_bytes([9; 32]),
         vault,
         Box::new(Refuse),
+        tw_gateway::OwnPaths::default(),
     )
     .unwrap();
     let run = gw.start_run(None, &json!({})).unwrap();
@@ -337,5 +339,51 @@ async fn unresolvable_secret_refuses_the_call_not_the_gateway() {
             "cannot load secret github for scrubbing: varlock: /nonexistent/varlock failed to start"
         ),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_holding_a_secret_is_neither_read_nor_overwritten() {
+    let fx = Fixture::new();
+    let secret = SecretName::parse("github").unwrap();
+    fx.vault().set_secret(&secret, SECRET).unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let held = format!("token = {SECRET_BASE64}\n");
+    std::fs::write(files.path().join("env"), &held).unwrap();
+    let gw = fx.gateway(&format!(
+        "{}[fs.root.work]\npath = {:?}\nwrite = \"allow\"\n",
+        policy_allowing("github"),
+        files.path().to_str().unwrap()
+    ));
+    let run = gw.start_run(None, &json!(null)).unwrap();
+    let request = |path: &str, args: Value| CallRequest {
+        target: Target::Fs {
+            root: tw_model::RootName::parse("work").unwrap(),
+            path: tw_model::FilePath::parse(path).unwrap(),
+        },
+        args: args.as_object().unwrap().clone(),
+        label: None,
+    };
+
+    let mut rules = Vec::new();
+    for request in [
+        request("env", json!({})),
+        request("env", json!({ "contents": "x" })),
+        request("new", json!({ "contents": SECRET })),
+    ] {
+        match gw.invoke(&run, request).await.unwrap() {
+            Delivered::Denied { rule, .. } => rules.push(rule.to_string()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    assert_eq!(
+        (
+            rules,
+            std::fs::read_to_string(files.path().join("env")).unwrap(),
+            files.path().join("new").exists(),
+            leaks(&fx.event_bodies().concat()),
+        ),
+        (vec!["fs:secret".to_owned(); 3], held, false, false)
     );
 }
