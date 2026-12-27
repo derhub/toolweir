@@ -37,7 +37,11 @@ pub(crate) fn engine() -> Result<Engine, crate::SandboxError> {
         .epoch_interruption(true)
         // Checked against `max_wasm_stack` although no guest runs on an async stack.
         .async_stack_size(THREAD_STACK)
-        .max_wasm_stack(WASM_STACK);
+        .max_wasm_stack(WASM_STACK)
+        // Registering it takes libunwind's process-wide pthread rwlock, which on macOS can
+        // hang for good when a signal (SIGCHLD of an upstream) interrupts a contended wait.
+        // Only native debuggers and profilers read it; traps and wasm backtraces do not.
+        .native_unwind_info(false);
     let engine = Engine::new(&config)?;
     let weak = engine.weak();
     std::thread::Builder::new()
