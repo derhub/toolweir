@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -24,6 +25,9 @@ use crate::cli::note;
 use crate::mcp::Server;
 
 type Mcp = StreamableHttpService<Server, LocalSessionManager>;
+
+/// Pause after a failed `accept`, which fails again at once while its cause lasts.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 enum BindError {
@@ -77,10 +81,15 @@ pub(crate) async fn serve(
     let mut shutdown = std::pin::pin!(shutdown_signal());
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                tokio::spawn(serve_connection(stream, Arc::clone(&mcp), expected.clone()));
-            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    tokio::spawn(serve_connection(stream, Arc::clone(&mcp), expected.clone()));
+                }
+                Err(error) => {
+                    note(&format!("tw: cannot accept a connection: {error}"));
+                    tokio::time::sleep(ACCEPT_BACKOFF).await;
+                }
+            },
             signal = &mut shutdown => {
                 return signal.context("cannot listen for shutdown signals");
             }

@@ -2,9 +2,8 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::io::{BufRead, BufReader};
+use std::net::TcpStream;
 
 use common::*;
 use serde_json::{Value, json};
@@ -383,34 +382,6 @@ fn class_changed_after_the_request_is_asked_again() {
     );
 }
 
-/// Status code of a POST of `initialize`.
-fn post(addr: &str, host: &str, token: Option<&str>) -> String {
-    let body = json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": { "name": "test", "version": "0" },
-        },
-    })
-    .to_string();
-    let auth = token.map_or_else(String::new, |token| {
-        format!("Authorization: Bearer {token}\r\n")
-    });
-    let mut stream = TcpStream::connect(addr).unwrap();
-    write!(
-        stream,
-        "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\
-         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
-    let mut head = [0; 12];
-    stream.read_exact(&mut head).unwrap();
-    String::from_utf8_lossy(&head[9..]).into_owned()
-}
-
 #[test]
 fn http_checks_the_token_and_the_host() {
     let home = Home::fake("");
@@ -419,36 +390,40 @@ fn http_checks_the_token_and_the_host() {
     BufReader::new(server.child.stderr.take().unwrap())
         .read_line(&mut line)
         .unwrap();
-    let addr = line
-        .trim()
-        .strip_prefix("tw: serving MCP at http://")
-        .and_then(|rest| rest.strip_suffix("/mcp"))
-        .unwrap_or_else(|| panic!("{line}"));
+    let addr = http_address(&line);
 
     let statuses = [
-        post(addr, addr, None),
-        post(addr, addr, Some("t0keN")),
-        post(addr, "attacker.example", Some("t0ken")),
-        post(addr, addr, Some("t0ken")),
+        post(&addr, &addr, None),
+        post(&addr, &addr, Some("t0keN")),
+        post(&addr, "attacker.example", Some("t0ken")),
+        post(&addr, &addr, Some("t0ken")),
     ];
 
     assert_eq!(statuses, ["401", "401", "403", "200"]);
 }
 
+#[cfg(unix)]
 #[test]
-fn http_serves_when_nobody_reads_its_address() {
+fn http_keeps_serving_after_a_failed_accept() {
     let home = Home::fake("");
-    let free = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap().to_string();
-    drop(free);
-    let mut server = home.mcp_unread(&["--http", &addr]);
+    // More connections than the server has descriptors for, so that `accept` fails.
+    let mut server = home.tw_with_descriptors(32, &["mcp", "--http", "127.0.0.1:0"]);
+    let mut stderr = BufReader::new(server.child.stderr.take().unwrap()).lines();
+    let addr = http_address(&stderr.next().unwrap().unwrap());
 
-    while TcpStream::connect(&addr).is_err() {
-        assert_eq!(server.child.try_wait().unwrap(), None, "the server ended");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let held: Vec<TcpStream> = (0..40)
+        .map(|_| TcpStream::connect(&addr).unwrap())
+        .collect();
+    let failure = stderr.next().map(Result::unwrap).unwrap_or_default();
+    drop(held);
 
-    assert_eq!(post(&addr, &addr, None), "200");
+    assert_eq!(
+        (failure.as_str(), post(&addr, &addr, None).as_str()),
+        (
+            "tw: cannot accept a connection: Too many open files (os error 24)",
+            "200"
+        )
+    );
 }
 
 #[test]

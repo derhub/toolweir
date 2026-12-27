@@ -1,6 +1,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
@@ -176,19 +177,33 @@ impl Home {
 
     fn mcp_writing_to(&self, stderr: Stdio, args: &[&str], env: &[(&str, &str)]) -> Mcp {
         let mut command = self.command_for(&[&["mcp"], args].concat());
-        let mut child = command
+        command
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()
-            .unwrap();
-        Mcp {
-            stdin: child.stdin.take(),
-            stdout: BufReader::new(child.stdout.take().unwrap()),
-            child,
-            last_id: 0,
+            .stderr(stderr);
+        Mcp::spawn(command)
+    }
+
+    /// `tw <args>` with piped stdio and at most `limit` open file descriptors.
+    #[cfg(unix)]
+    pub fn tw_with_descriptors(&self, limit: u32, args: &[&str]) -> Mcp {
+        let tw = self.command_for(args);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &format!("ulimit -n {limit}; exec \"$0\" \"$@\"")])
+            .arg(tw.get_program())
+            .args(tw.get_args())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (name, value) in tw.get_envs() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
         }
+        Mcp::spawn(command)
     }
 
     pub fn call_log(&self) -> Vec<String> {
@@ -259,6 +274,16 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
+    fn spawn(mut command: Command) -> Self {
+        let mut child = command.spawn().unwrap();
+        Self {
+            stdin: child.stdin.take(),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            last_id: 0,
+        }
+    }
+
     pub fn initialize(mut self) -> Self {
         self.request(
             "initialize",
@@ -344,3 +369,40 @@ pub fn field(out: &Output, key: &str) -> String {
 }
 
 pub const WRITE_ARGS: &str = r#"{"n":1}"#;
+
+/// The address in the line a `tw mcp --http` server prints once it listens.
+pub fn http_address(line: &str) -> String {
+    line.trim()
+        .strip_prefix("tw: serving MCP at http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .unwrap_or_else(|| panic!("{line}"))
+        .to_owned()
+}
+
+/// Status code of a POST of `initialize`.
+pub fn post(addr: &str, host: &str, token: Option<&str>) -> String {
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        },
+    })
+    .to_string();
+    let auth = token.map_or_else(String::new, |token| {
+        format!("Authorization: Bearer {token}\r\n")
+    });
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\
+         Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut head = [0; 12];
+    stream.read_exact(&mut head).unwrap();
+    String::from_utf8_lossy(&head[9..]).into_owned()
+}
