@@ -53,7 +53,8 @@ tw.sleep(ms), and tw.signal(name, { timeoutMs? }), which gives the JSON payload 
 `tw signal <run> <name> <json>`, or undefined after the timeout. await tw.run(name, input) runs a \
 script the user reviewed, which sees `input`, and gives what it returns; step labels are shared by the \
 whole run, so running a script twice repeats its labels. There is no other I/O. An integer beyond \
-2^53 - 1 in a result, a signal or `input` is a string of its digits: pass it on as it is. A number beyond \
+2^53 - 1 in a result, a signal or `input` is a string of its digits: pass it on as it is. One over 64 bits \
+in a server's answer arrives as an already rounded number: do not use it as an id. A number beyond \
 that range is refused in arguments and in what you return, so write such an id as a string. JSON.parse of a \
 text rounds it as in any JavaScript. Failed calls throw: \
 ToolError (.result holds the reply), ToolDenied, NotSent, DuplicateBlocked, and ScriptError when a \

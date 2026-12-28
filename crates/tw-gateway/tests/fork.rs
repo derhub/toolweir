@@ -141,6 +141,16 @@ async fn fork_reordered_and_concurrent() {
     )
     .await;
     let sent = fx.call_log();
+    // The parent's two concurrent writes end in either order. The fork's c-1 stands for the
+    // parent's c-3 and its c-2 for c-4, and it is given them in the order they ended there.
+    let ended: Vec<String> = events(&gateway, &parent.run)
+        .iter()
+        .filter_map(|event| match event.as_str() {
+            "completed c-3" => Some("reused c-1".to_owned()),
+            "completed c-4" => Some("reused c-2".to_owned()),
+            _ => None,
+        })
+        .collect();
 
     let request = ForkRequest {
         source: Some(
@@ -161,14 +171,12 @@ async fn fork_reordered_and_concurrent() {
         (
             End::Completed(json!("same")),
             sent,
-            steps(&[
-                "started",
-                "reused c-1",
-                "reused c-2",
-                "reused c-3",
-                "reused c-4",
-                "finished",
-            ])
+            [
+                steps(&["started"]),
+                ended,
+                steps(&["reused c-3", "reused c-4", "finished"]),
+            ]
+            .concat()
         )
     );
 }
