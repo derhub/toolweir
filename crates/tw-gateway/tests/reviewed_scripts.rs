@@ -373,7 +373,8 @@ async fn scripts_share_the_limit_of_calls_and_only_some_exist_at_once() {
         return "all";
     "#;
     review(&gateway, "many", many, "").await;
-    review(&gateway, "waits", r#"await tw.sleep(1); return 1;"#, "").await;
+    // Due at once: a later timer would suspend the run rather than complete it.
+    review(&gateway, "waits", r#"await tw.sleep(0); return 1;"#, "").await;
 
     let twice = r#"await tw.run("many"); return await tw.run("many");"#;
     let (_, twice) = execute(&gateway, twice).await;
