@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use tw_model::{Body, RunEnd, Waiting};
+use tw_model::{Body, RunEnd, WaitEvent, Waiting, WallMs};
 use tw_store::Store;
 
 /// The legacy toolweir store stamps `user_version` 1 too; only `application_id`
@@ -132,4 +132,49 @@ fn version_3_database_accepts_a_superseded_run() {
         (runs.len(), &runs[0].run, runs[0].state.to_string()),
         (1, &run, "superseded".to_owned())
     );
+}
+
+#[test]
+fn version_4_database_accepts_a_sleeping_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let run = run_id("run1");
+    let (store, epoch) = start_run(&path, &run, "owner", &lineage("l"));
+    drop(store);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE r AS SELECT * FROM runs;
+             DROP TABLE runs;
+             CREATE TABLE runs (
+                 run TEXT PRIMARY KEY, lineage TEXT NOT NULL, script TEXT NOT NULL,
+                 policy TEXT NOT NULL,
+                 state TEXT NOT NULL CHECK (state IN
+                     ('running','suspended','completed','failed','diverged','superseded')),
+                 started_at INTEGER NOT NULL, ended_at INTEGER
+             );
+             INSERT INTO runs SELECT * FROM r;
+             DROP TABLE r;
+             DROP TABLE waits; DROP TABLE signals;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+
+    let mut store = Store::open(&path, &master(), &key()).unwrap();
+    let call = call_id("c-1");
+    let wake_at = WallMs::new(5);
+    let set = Body::Wait(WaitEvent::TimerSet {
+        call: call.clone(),
+        ms: 5,
+        wake_at,
+    });
+    recorded(store.append(&run, epoch, set).unwrap());
+    let waiting = Waiting::Timer { call, wake_at };
+    recorded(
+        store
+            .append(&run, epoch, Body::Suspended { waiting })
+            .unwrap(),
+    );
+
+    assert_eq!(store.list_runs().unwrap()[0].state, "sleeping");
 }

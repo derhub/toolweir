@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tw_model::{
     ApprovalReason, ArgsDigest, BlobRef, Body, CallId, ChangedWrite, Class, ContentKey, Decision,
     EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, Replaced, RuleId, RunId,
-    SchemaHash, SendDigest, SentKey, StepKey, Target, ToolName, UpstreamKey, WallMs,
+    SchemaHash, SendDigest, SentKey, ServerName, StepKey, Target, ToolName, UpstreamKey, WallMs,
     secret_handles,
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
@@ -18,7 +18,7 @@ use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
 use tw_upstream::{CallReply, Connection, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
-use crate::fork::ForkMatch;
+use crate::fork::{EndedAt, ForkMatch};
 use crate::fs::ROOT_CHANGED;
 use crate::history::{DECLINED, PastCall, PastState};
 use crate::{
@@ -91,6 +91,7 @@ pub(crate) struct Admitted<'a> {
 )]
 pub(crate) enum Route {
     Server {
+        server: ServerName,
         config: ServerConfig,
         conn: Option<Connection>,
     },
@@ -119,12 +120,23 @@ pub struct IssuedCall {
     past: Option<PastCall>,
     /// What a call of a forked run has to do with its parent.
     fork: Option<ForkMatch>,
+    ended_before: Option<EndedAt>,
 }
 
 impl IssuedCall {
     /// Whether an earlier process already recorded this call.
     pub fn in_log(&self) -> bool {
         self.past.is_some()
+    }
+
+    /// When the call a fork makes or takes over with this one ended before.
+    pub fn ended_before(&self) -> Option<EndedAt> {
+        self.ended_before
+    }
+
+    /// Whether a fork takes the outcome over, so that settling it sends nothing.
+    pub fn is_reused(&self) -> bool {
+        matches!(self.fork, Some(ForkMatch::Reuse(_)))
     }
 }
 
@@ -223,17 +235,20 @@ impl Gateway {
         let step = run.steps.borrow_mut().assign(&target, digest, label);
         let content = ContentKey::derive(&self.key, &target, &digest);
         // Also for a call the log holds: it takes what it matched from the later ones.
-        let fork = run
-            .fork
-            .as_ref()
-            .and_then(|plan| plan.borrow_mut().lookup(&step, &content));
+        let plan = run.fork.as_ref();
+        let fork = plan.and_then(|plan| plan.borrow_mut().lookup(&step, &content));
+        let ended_before = plan.and_then(|plan| plan.borrow_mut().take_ended(&step, &content));
+        let diverged = || GatewayError::Diverged {
+            run: run.run.clone(),
+            call: call.clone(),
+        };
+        if run.history.borrow().wait(position).is_some() {
+            return Err(diverged());
+        }
         let past = run.history.borrow().call(position).cloned();
         if let Some(past) = &past {
             if past.step != step || past.content != content {
-                return Err(GatewayError::Diverged {
-                    run: run.run.clone(),
-                    call,
-                });
+                return Err(diverged());
             }
             if past.state == PastState::Settled {
                 if run.dry_run && run.history.borrow().succeeded(position) {
@@ -251,6 +266,7 @@ impl Gateway {
             reversal: None,
             past,
             fork,
+            ended_before,
         }))
     }
 
@@ -274,17 +290,20 @@ impl Gateway {
             reversal: Some(reversal),
             past: None,
             fork: None,
+            ended_before: None,
         }
     }
 
     /// Runs one issued call: classify, decide (deny, or a secret handle the policy does
     /// not allow for this tool, refuses), breaker, approval (also for a write another run
     /// sent within the last 7 days, or one that changes a write of the run forked from, or
-    /// that an earlier fork was to send again, or any call with content this run asked about
-    /// before), rate slot, then per attempt secret binding, one transaction (epoch check, ledger
-    /// reserve for a Write, `Intended`), and one send. The terminal event is committed
-    /// before this returns. Only `NotSent`, and a Read's `Unknown`, are sent again, per the
-    /// server's retry policy and with the same effect key.
+    /// that an earlier fork was to send again, or that a fork of an unedited script makes and
+    /// no run above it sent, or any call with content this run asked about before), rate slot,
+    /// then per attempt secret binding, one transaction (epoch check, ledger reserve for a
+    /// Write, `Intended`), and one send. The terminal event is committed before this returns.
+    /// Only `NotSent`, and a Read's `Unknown`, are sent again, per the server's retry policy
+    /// and with the same effect key. A write whose effect key the ledger holds is refused
+    /// before anyone is asked.
     ///
     /// A call the log left unknown or undecided returns that state again and sends
     /// nothing. So does a call a forked run keeps from its parent, and every write of a dry
@@ -379,11 +398,12 @@ impl Gateway {
             Some(attempt) => EffectKey::derive(&self.key, &run.lineage, &issued.step, attempt),
             None => self.next_attempt_key(&run.lineage, &issued.step)?,
         };
-        if run.dry_run && class == Class::Write {
-            return self.dry_run(run, &issued, &schema, &effect, &content);
-        }
-        if asks_again && self.held(&effect)? {
+        // An approval would not send it.
+        if class == Class::Write && self.held(&effect)? {
             return self.blocked(run, &issued, &effect, &content);
+        }
+        if run.dry_run && class == Class::Write {
+            return self.dry_run(run, &issued, &schema);
         }
         let accepted = match (past.and_then(|past| past.repeats.clone()), &issued.fork) {
             // The user chose to repeat this send. One made since is asked about.
@@ -393,7 +413,7 @@ impl Gateway {
         // Asked about here so one prompt covers policy and repeat; the append checks again.
         let repeats = match class {
             Class::Write => self
-                .repeated(run, &issued.target, &effect, &content, accepted.as_ref())?
+                .repeated(run, &issued.target, &content, accepted.as_ref())?
                 .or_else(|| match &issued.fork {
                     Some(ForkMatch::Relabeled { from, .. }) if accepted.is_none() => {
                         Some(from.clone())
@@ -416,15 +436,20 @@ impl Gateway {
             let reason = ApprovalReason::CarriedOver { from, attempt };
             return self.ask(run, &issued, (class, schema, directory), reason);
         }
-        let must_ask = decision == Decision::Approve || reclassified || asks_again;
+        let strayed = class == Class::Write && matches!(&issued.fork, Some(ForkMatch::NotInParent));
+        let must_ask = decision == Decision::Approve || reclassified || asks_again || strayed;
         if run.suspends && (repeats.is_some() || must_ask && !approved) {
-            let reason = repeats.map_or(ApprovalReason::Policy, ApprovalReason::Repeats);
+            let reason = match repeats {
+                Some(earlier) => ApprovalReason::Repeats(earlier),
+                None if strayed => ApprovalReason::NotInParent,
+                None => ApprovalReason::Policy,
+            };
             return self.ask(run, &issued, (class, schema, directory), reason);
         }
         // Taken before approval, so a refused call never asks the user. A call that suspends
         // takes its slot when it is resumed.
-        if let Route::Server { config, .. } = &route
-            && !self.take_rate_slot(&issued.target, config)?
+        if let Route::Server { server, config, .. } = &route
+            && !self.take_rate_slot((server, config))?
         {
             return self.deny(run, &issued, "limit:rate");
         }
@@ -436,6 +461,7 @@ impl Gateway {
             directory: directory.as_deref(),
             repeats: repeats.as_ref(),
             carried_over: false,
+            not_in_parent: false,
             changed: None,
         };
         let must_ask = decision == Decision::Approve || repeats.is_some();
@@ -464,13 +490,18 @@ impl Gateway {
             replaces: None,
             directory: directory.clone(),
         };
-        let (config, mut conn) = match route {
-            Route::Server { config, conn } => (config, conn),
+        let (server, config, mut conn) = match route {
+            Route::Server {
+                server,
+                config,
+                conn,
+            } => (server, config, conn),
             Route::File => return self.touch(run, &issued, intent),
         };
+        let to = (&server, &config);
         loop {
             let sent = self
-                .send_attempts(&run.run, run.epoch, &intent, &config, &mut conn, true)
+                .send_attempts(&run.run, run.epoch, &intent, to, &mut conn, true)
                 .await?;
             let earlier = match sent {
                 Sent::Settled(settled) => return Ok(settled),
@@ -547,7 +578,11 @@ impl Gateway {
             return Ok(Err("limit:breaker"));
         }
         Ok(Ok(Admitted {
-            route: Route::Server { config, conn },
+            route: Route::Server {
+                server: server.clone(),
+                config,
+                conn,
+            },
             schema,
             annotations,
             class,
@@ -557,18 +592,16 @@ impl Gateway {
         }))
     }
 
-    /// The send of another run the user must accept before this write is sent. `None` when
-    /// the ledger holds the write's own effect key: it is then refused without asking. Also
-    /// for a file, where writing the same again changes nothing.
+    /// The send of another run the user must accept before this write is sent. `None` for a
+    /// file, where writing the same again changes nothing.
     fn repeated(
         &self,
         run: &RunHandle,
         target: &Target,
-        effect: &EffectKey,
         content: &ContentKey,
         accepted: Option<&EarlierSend>,
     ) -> Result<Option<EarlierSend>, GatewayError> {
-        if matches!(target, Target::Fs { .. }) || self.held(effect)? {
+        if matches!(target, Target::Fs { .. }) {
             return Ok(None);
         }
         Ok(self
@@ -590,12 +623,7 @@ impl Gateway {
         run: &RunHandle,
         issued: &IssuedCall,
         schema: &SchemaHash,
-        effect: &EffectKey,
-        content: &ContentKey,
     ) -> Result<Settlement, GatewayError> {
-        if self.held(effect)? {
-            return self.blocked(run, issued, effect, content);
-        }
         let stub = self
             .policy
             .reviewed(&issued.target, schema)
@@ -743,12 +771,8 @@ impl Gateway {
 
     pub(crate) fn take_rate_slot(
         &self,
-        target: &Target,
-        config: &ServerConfig,
+        (server, config): (&ServerName, &ServerConfig),
     ) -> Result<bool, GatewayError> {
-        let Some(server) = target.server() else {
-            return Ok(true);
-        };
         let mut store = self.store.borrow_mut();
         Ok(store.take_rate_slot(server, config.max_calls_per_minute, now())?)
     }
@@ -764,11 +788,11 @@ impl Gateway {
         run: &RunId,
         epoch: Epoch,
         intent: &Intent,
-        config: &ServerConfig,
+        (server, config): (&ServerName, &ServerConfig),
         conn: &mut Option<Connection>,
         first_slot_taken: bool,
     ) -> Result<Sent, GatewayError> {
-        if !first_slot_taken && !self.take_rate_slot(&intent.target, config)? {
+        if !first_slot_taken && !self.take_rate_slot((server, config))? {
             return Ok(Sent::Blocked);
         }
         let mut last = None;
@@ -824,7 +848,7 @@ impl Gateway {
                 }
                 Err(Failure::Send(SendError::NotSent(reason))) => {
                     *conn = None;
-                    let will_retry = self.may_retry(attempt, intent, config)?;
+                    let will_retry = self.may_retry(attempt, (server, config))?;
                     last = Some(self.not_sent(run, epoch, intent, reason, will_retry)?);
                     if !will_retry {
                         break;
@@ -840,13 +864,13 @@ impl Gateway {
                     let at = self.append(run, epoch, Body::Effect(unknown))?;
                     let delivered = Delivered::Unknown { call, cause };
                     last = Some(Settlement { at, delivered });
-                    if intent.class == Class::Write || !self.may_retry(attempt, intent, config)? {
+                    if intent.class == Class::Write || !self.may_retry(attempt, (server, config))? {
                         break;
                     }
                 }
             }
         }
-        if let (Some(_), Some(server)) = (&last, intent.target.server()) {
+        if last.is_some() {
             self.store
                 .borrow()
                 .breaker_failed(server, breaker_config(config), now())?;
@@ -858,10 +882,9 @@ impl Gateway {
     fn may_retry(
         &self,
         attempt: u32,
-        intent: &Intent,
-        config: &ServerConfig,
+        to: (&ServerName, &ServerConfig),
     ) -> Result<bool, GatewayError> {
-        Ok(attempt < config.max_retries && self.take_rate_slot(&intent.target, config)?)
+        Ok(attempt < to.1.max_retries && self.take_rate_slot(to)?)
     }
 
     /// Commits `NotSent` with its scrubbed reason. `will_retry` when another attempt

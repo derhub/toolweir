@@ -292,17 +292,19 @@ impl Gateway {
         let mut undecided = Vec::new();
         for (call, applied) in writes {
             let row = self.store.borrow().applied_effect(run, &call.id)?;
+            let applied_here = applied.from.run == *run;
             let state = row.as_ref().map(|row| row.state);
-            let reason = match (state, applied.from.run == *run) {
-                (_, false) => {
-                    let (from, sent_as) = (&applied.from.run, &applied.from.call);
+            if applied_here && state == Some(EffectState::Compensated) {
+                continue;
+            }
+            let reversible = matches!(state, Some(EffectState::Done | EffectState::CompStuck));
+            let Some(row) = row.filter(|_| applied_here && reversible) else {
+                let (from, sent_as) = (&applied.from.run, &applied.from.call);
+                let reason = if applied_here {
+                    "the tool reported an error, so what it changed is not known".to_owned()
+                } else {
                     format!("run {from} sent it as {sent_as}; roll that run back to reverse it")
-                }
-                (Some(EffectState::Done | EffectState::CompStuck), true) => String::new(),
-                (Some(EffectState::Compensated), true) => continue,
-                _ => "the tool reported an error, so what it changed is not known".to_owned(),
-            };
-            let Some(row) = row.filter(|_| reason.is_empty()) else {
+                };
                 let call = call.id.clone();
                 plan.left.push(Left { call, reason });
                 continue;

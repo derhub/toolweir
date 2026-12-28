@@ -41,6 +41,14 @@ pub enum Verdict<'a> {
     NotDone,
 }
 
+/// A write settled as not done although its file could not be looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unchecked {
+    pub target: Target,
+    /// Why not, as the rule a script's call to it would be refused by.
+    pub rule: &'static str,
+}
+
 /// Servers that did not answer while the unknown writes were being settled.
 type Silent = BTreeSet<ServerName>;
 
@@ -77,28 +85,28 @@ struct ProbeCall<'a> {
 impl Gateway {
     /// Appends `Resolved { by: User }` for an `Unknown` call; any other state is refused
     /// naming the call. So is `NotDone` for a write the file shows was done: made again, it
-    /// would save what it left itself as the contents an undo restores.
+    /// would save what it left itself as the contents an undo restores. Where the file
+    /// cannot be looked at the user's word stands, and the caller has to tell them so.
     pub fn resolve(
         &self,
         run: &RunId,
         call: &CallId,
         verdict: Verdict<'_>,
-    ) -> Result<(), GatewayError> {
+    ) -> Result<Option<Unchecked>, GatewayError> {
         if self.store.borrow().read_run(run)?.is_empty() {
             return Err(StoreError::UnknownRun(run.clone()).into());
         }
         self.holding(run, |epoch| {
-            let reached = self.reached_target(run, call)?;
-            if let (Verdict::NotDone, Some(target)) = (verdict, reached) {
-                return Err(GatewayError::AlreadyDone {
-                    run: run.clone(),
-                    call: call.clone(),
-                    target,
-                });
-            }
-            let (to, next_attempt) = match verdict {
-                Verdict::Done(result) => (Resolution::Done(self.put_json(run, result)?), None),
-                Verdict::NotDone => (Resolution::NotDone, self.free_attempt(run, call)?),
+            let (to, next_attempt, unchecked) = match verdict {
+                Verdict::Done(result) => {
+                    let result = self.put_json(run, result)?;
+                    (Resolution::Done(result), None, None)
+                }
+                Verdict::NotDone => {
+                    let unchecked = self.refuse_if_reached(run, call)?;
+                    let attempt = self.free_attempt(run, call)?;
+                    (Resolution::NotDone, attempt, unchecked)
+                }
             };
             let resolved = Body::Effect(EffectEvent::Resolved {
                 call: call.clone(),
@@ -106,20 +114,35 @@ impl Gateway {
                 by: Resolver::User,
                 next_attempt,
             });
-            self.append(run, epoch, resolved)
-        })?;
-        Ok(())
+            self.append(run, epoch, resolved)?;
+            Ok(unchecked)
+        })
     }
 
-    /// The file the unknown write `call` reached; `None` when nothing shows that it did.
-    fn reached_target(&self, run: &RunId, call: &CallId) -> Result<Option<Target>, GatewayError> {
+    /// Refuses when its file shows that the unknown write `call` was done.
+    fn refuse_if_reached(
+        &self,
+        run: &RunId,
+        call: &CallId,
+    ) -> Result<Option<Unchecked>, GatewayError> {
         let events = self.store.borrow().read_run(run)?;
         let intent = match self.last_intent(run, &events, call) {
             Ok(Some(intent)) if still_unknown(&events, &intent).is_some() => intent,
             Ok(_) | Err(GatewayError::ShreddedBlob { .. }) => return Ok(None),
             Err(err) => return Err(err),
         };
-        Ok(self.reached_file(&intent).then_some(intent.target))
+        match self.reached_file(&intent) {
+            Ok(false) => Ok(None),
+            Ok(true) => Err(GatewayError::AlreadyDone {
+                run: run.clone(),
+                call: call.clone(),
+                target: intent.target,
+            }),
+            Err(rule) => Ok(Some(Unchecked {
+                target: intent.target,
+                rule,
+            })),
+        }
     }
 
     /// The first attempt of the call's step that the ledger holds no row for. `None` when
@@ -228,23 +251,19 @@ impl Gateway {
             return Ok(None);
         };
         let settled = self
-            .settle_claimed(run, epoch, &intent, entry, &config, silent)
+            .settle_claimed((run, epoch), &intent, entry, (server, &config), silent)
             .await;
         self.give_up(run, epoch, settled)
     }
 
     async fn settle_claimed(
         &self,
-        run: &RunId,
-        epoch: Epoch,
+        (run, epoch): (&RunId, Epoch),
         intent: &Intent,
         entry: &ToolPolicy,
-        config: &ServerConfig,
+        (server, config): (&ServerName, &ServerConfig),
         silent: &mut Silent,
     ) -> Result<Option<Delivered>, GatewayError> {
-        let Some(server) = intent.target.server() else {
-            return Ok(None);
-        };
         // Another process may have settled the call before the claim; from here only the
         // holder of the epoch may append.
         let events = self.store.borrow().read_run(run)?;
@@ -445,7 +464,7 @@ impl Gateway {
         let still_allowed = tool.is_some_and(|(schema, annotations)| {
             schema == intent.schema && self.still_agreed(events, intent, &annotations)
         });
-        if !still_allowed || !self.take_rate_slot(&intent.target, config)? {
+        if !still_allowed || !self.take_rate_slot((server, config))? {
             return Ok(Resend::NotResent);
         }
         // Connecting and listing took time the window may not have had left.

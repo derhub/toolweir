@@ -239,6 +239,108 @@ async fn fs_own_files_denied() {
     assert!(!home.join("not_there_yet").exists());
 }
 
+/// Such a link leads to no file, so it hides none.
+#[tokio::test]
+async fn a_dead_link_among_the_own_files_does_not_refuse_the_others() {
+    let files = Files::new();
+    files.put("a.txt", "old");
+    let home = files.dir.path().join("home");
+    symlink("../work/a.txt/deeper", home.join("through_a_file")).unwrap();
+    symlink("loop", home.join("loop")).unwrap();
+    let gateway = files.gateway();
+
+    let out = outcomes(&gateway, &both("work", "a.txt")).await;
+
+    assert_eq!(out, ["\"old\"", "null"]);
+}
+
+/// The user is shown the path the script gave, so it has to be the file that is changed.
+#[tokio::test]
+async fn a_write_through_a_symlink_is_refused() {
+    let files = Files::new();
+    std::fs::create_dir(files.path("sub")).unwrap();
+    files.put("sub/real.txt", "old");
+    symlink("sub/real.txt", files.path("notes.txt")).unwrap();
+    symlink("sub", files.path("dir")).unwrap();
+    let write = |path: &str| format!("() => tw.fs.write(\"work\", {path:?}, \"new\")");
+    let script = |path: &str| format!("return await ({})()", write(path));
+
+    let asking = files.gateway_asking("", NeverAsked);
+    let asked = execute(&asking, &script("notes.txt")).await.end;
+    let out = outcomes(
+        &files.gateway(),
+        &[
+            write("notes.txt"),
+            write("dir/real.txt"),
+            write("dir/new.txt"),
+            write("dir/../made.txt"),
+            "() => tw.fs.read(\"work\", \"dir/real.txt\")".to_owned(),
+            write("sub/../sub/./real.txt"),
+        ],
+    )
+    .await;
+
+    let End::Failed(asked) = asked else {
+        panic!("{asked:?}");
+    };
+    assert!(asked.contains(&refused("fs:symlink")), "{asked}");
+    let mut expected = vec![refused("fs:symlink"); 4];
+    expected.extend(["\"old\"".to_owned(), "null".to_owned()]);
+    assert_eq!(
+        (out, files.names(), files.get("sub/real.txt")),
+        (
+            expected,
+            ["dir", "notes.txt", "sub"].map(String::from).to_vec(),
+            Some("new".to_owned())
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_read_that_asks_is_refused_through_a_symlink() {
+    let files = Files::new();
+    files.put("real.txt", "old");
+    symlink("real.txt", files.path("link")).unwrap();
+    let gateway = files.gateway_asking("read = \"approve\"", NeverAsked);
+
+    let end = execute(
+        &gateway,
+        r#"return await tw.fs.read("work", "link").catch((e) => e.message)"#,
+    )
+    .await
+    .end;
+
+    assert_eq!(end, End::Completed(json!(refused("fs:symlink"))));
+}
+
+/// The file became a symlink after the write was approved, or made.
+#[tokio::test]
+async fn a_path_that_became_a_symlink_is_neither_written_nor_undone() {
+    let files = Files::new();
+    files.put("a.txt", "old");
+    files.put("other.txt", "new");
+    let gateway = files.gateway_asking("", NeverAsked);
+    let script = r#"return await tw.fs.write("work", "a.txt", "new").catch((e) => e.message)"#;
+    let become_link = || {
+        std::fs::remove_file(files.path("a.txt")).unwrap();
+        symlink("other.txt", files.path("a.txt")).unwrap();
+    };
+    let waiting = execute(&gateway, script).await.run;
+    approve(&gateway, &waiting, "c-1");
+    become_link();
+    let resumed = sandbox().resume(&gateway, &waiting).await.unwrap().end;
+    std::fs::remove_file(files.path("a.txt")).unwrap();
+    let gateway = files.gateway();
+    let made = execute(&gateway, script).await.run;
+    become_link();
+
+    let undone = gateway.rollback(&of(&made)).await.unwrap_err().to_string();
+
+    assert_eq!(resumed, End::Completed(json!(refused("fs:symlink"))));
+    assert!(undone.contains("(fs:symlink)"), "{undone}");
+    assert_eq!(files.get("other.txt"), Some("new".to_owned()));
+}
+
 /// Only where the file system ignores case do the two names mean one file.
 #[tokio::test]
 async fn fs_own_files_denied_in_other_case() {
@@ -531,13 +633,12 @@ async fn fs_write_undo_restores() {
     let old = "old \u{e9}\r\nno newline at the end";
     files.put("a.txt", old);
     std::fs::set_permissions(files.path("a.txt"), PermissionsExt::from_mode(0o640)).unwrap();
-    symlink("a.txt", files.path("link")).unwrap();
     let gateway = files.gateway();
     let report = execute(
         &gateway,
         r#"return [
             await tw.fs.write("work", "a.txt", "one"),
-            await tw.fs.write("work", "link", "two"),
+            await tw.fs.write("work", "./a.txt", "two"),
             await tw.fs.write("work", "created.txt", ""),
         ]"#,
     )
@@ -557,7 +658,7 @@ async fn fs_write_undo_restores() {
             (
                 Some("two".to_owned()),
                 Some(String::new()),
-                ["a.txt", "created.txt", "link"].map(String::from).to_vec()
+                ["a.txt", "created.txt"].map(String::from).to_vec()
             )
         )
     );
@@ -566,7 +667,7 @@ async fn fs_write_undo_restores() {
         (
             compensated(&["c-3", "c-2", "c-1"]),
             Some(old.to_owned()),
-            ["a.txt", "link"].map(String::from).to_vec(),
+            vec!["a.txt".to_owned()],
             0o640
         )
     );

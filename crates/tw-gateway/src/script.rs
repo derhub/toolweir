@@ -37,7 +37,12 @@ impl RunHandle {
         self.history.borrow_mut().next_settled()
     }
 
-    /// Calls the log holds that the replayed script has not issued yet.
+    /// Whether no write is sent and no wait takes time.
+    pub fn is_dry(&self) -> bool {
+        self.dry_run
+    }
+
+    /// Calls and waits the log holds that the replayed script has not issued yet.
     pub fn expects_calls(&self) -> bool {
         self.history.borrow().last_position() > self.issued.get()
     }
@@ -92,7 +97,7 @@ impl Gateway {
         })?;
         let fork = match &recorded.origin {
             Some(origin) => {
-                let plan = self.fork_plan(origin)?;
+                let plan = self.fork_plan(origin)?.of_script(&recorded.source);
                 self.check_plan(&plan)?;
                 Some(RefCell::new(plan))
             }
@@ -184,7 +189,7 @@ impl Gateway {
         })
     }
 
-    /// Records that the run waits for the user and gives up the lease. The caller has
+    /// Records what the run waits for and gives up the lease. The caller has
     /// drained every call in flight.
     pub fn suspend(&self, run: &RunHandle, waiting: Waiting) -> Result<(), GatewayError> {
         self.append(&run.run, run.epoch, Body::Suspended { waiting })?;

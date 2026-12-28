@@ -39,6 +39,14 @@ policy allows it. Forking an unfinished run ends that run. A fork of a fork also
 writes its parent was to take over and did not reach. One of them that was to be rerun waits
 for approval, because that choice was made for the parent.
 
+What a fork takes over is delivered in the order the parent recorded. What it waits for or
+reads again may turn out otherwise than in the parent, and lead the same script to another
+write. A fork of an unedited script, one equal to that of any run above it, therefore asks
+before every write that no run above it sent, whatever policy allows. This also holds for the
+writes that come after the point where the parent stopped, so going on with a half-done run by
+a fork means to approve each write that is left. A new write of an edited script is up to
+policy alone. A write that a sibling fork already sent is refused without asking.
+
 Once any script run has asked about a call, every later call it makes to the same target with
 the same arguments waits for approval as well or is refused, whatever the user answered and
 also after a resume. Neither a policy that allows it nor a choice to rerun it sends it. A

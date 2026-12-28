@@ -18,7 +18,9 @@ mod invoke;
 mod recover;
 mod resolve;
 mod saga;
+mod scheduler;
 mod script;
+mod waits;
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
@@ -29,7 +31,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
     BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode, RuleId,
-    RunId, Seed, StepAssigner, StepLabel, Target, UnknownCause, WallMs,
+    RunId, Seed, SignalName, StepAssigner, StepLabel, Target, UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
@@ -38,14 +40,17 @@ use tw_upstream::Upstream;
 
 pub use approval::PendingApproval;
 pub use catalog::{Catalog, CatalogTool};
-pub use fork::{Choice, ForkRequest, ForkedRun};
+pub use fork::{Choice, EndedAt, ForkRequest, ForkedRun};
 pub use fs::OwnPaths;
 pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
-pub use resolve::Verdict;
+pub use resolve::{Unchecked, Verdict};
 pub use saga::{Left, Rollback, RollbackRequest, Stuck};
+pub use scheduler::Standing;
 pub use script::ResumedRun;
+pub use tw_store::Queued;
 pub use tw_upstream::{ConfigError, ServerConfig, ServersFile};
+pub use waits::{IssuedWait, OpenWait, WaitRequest, waiting_for};
 
 /// Lease time past the call timeout, so a live holder never loses its run mid-call.
 const LEASE_MARGIN: Duration = Duration::from_secs(30);
@@ -125,6 +130,8 @@ pub struct ApprovalRequest<'a> {
     /// `repeats` was chosen to be sent again when a run was forked; that choice alone does
     /// not send it.
     pub carried_over: bool,
+    /// A fork of an unedited script came to a write no run above it sent.
+    pub not_in_parent: bool,
     /// The call looks like an edit of this write; approving sends it as well.
     pub changed: Option<EarlierWrite<'a>>,
 }
@@ -209,7 +216,7 @@ pub struct RunHandle {
     /// What a forked run may take from its parent.
     fork: Option<RefCell<fork::ForkPlan>>,
     steps: RefCell<StepAssigner>,
-    /// Calls issued so far; the next one is `c-<issued + 1>`. Issue order is fixed by
+    /// Calls and waits issued so far; the next one is `c-<issued + 1>`. Issue order is fixed by
     /// the script, so a call keeps its id on replay.
     issued: Cell<u32>,
     history: RefCell<history::History>,
@@ -250,6 +257,8 @@ struct Start<'a> {
 struct Fork {
     origin: ForkOrigin,
     seed: Seed,
+    /// The signals of these names are not passed on from a parent it supersedes.
+    held_back: Vec<SignalName>,
 }
 
 impl Gateway {
@@ -346,7 +355,14 @@ impl Gateway {
             origin: start.fork.as_ref().map(|fork| fork.origin.clone()),
         };
         let started_at = match start.supersedes {
-            Some(parent) => store.append_superseding(&run, epoch, started, parent)?.at,
+            Some(parent) => {
+                let fork = start.fork.as_ref();
+                let passes =
+                    |name: &SignalName| fork.is_some_and(|fork| !fork.held_back.contains(name));
+                store
+                    .append_superseding(&run, epoch, started, parent, passes)?
+                    .at
+            }
             None => committed_at(&run, &store.append(&run, epoch, started)?)?,
         };
         Ok(RunHandle {

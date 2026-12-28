@@ -343,6 +343,49 @@ fn a_file_write_that_reached_the_file_cannot_be_resolved_as_not_done() {
     );
 }
 
+/// Nothing can tell then whether the write reached it, which only the user can find out.
+#[test]
+fn resolving_a_file_write_as_not_done_warns_when_the_file_cannot_be_looked_at() {
+    let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_send");
+    let moved = files.path().with_extension("moved");
+    std::fs::rename(files.path(), &moved).unwrap();
+    home.calls(&run);
+
+    let resolved = home.tw(&["resolve", &run, "c-1", "not-done"]);
+    std::fs::rename(&moved, files.path()).unwrap();
+
+    assert_eq!(
+        (
+            stdout(&resolved).lines().next().map(ToOwned::to_owned),
+            stderr(&resolved).lines().next().map(ToOwned::to_owned)
+        ),
+        (
+            Some(format!("resolved run={run} call=c-1")),
+            Some(
+                "Warning: file work/a.txt cannot be looked at now (fs:root_unavailable), so nothing checked that the write was not done. If it was, doing it again makes its undo restore the wrong contents."
+                    .to_owned()
+            )
+        )
+    );
+}
+
+/// Whatever the symlink leads to was not written by that call.
+#[cfg(unix)]
+#[test]
+fn an_unknown_file_write_is_not_settled_through_a_symlink() {
+    let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_intent_commit");
+    std::fs::write(files.path().join("other.txt"), "new").unwrap();
+    std::fs::remove_file(files.path().join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("other.txt", files.path().join("a.txt")).unwrap();
+
+    let calls = home.calls(&run);
+
+    assert_eq!(
+        calls,
+        ["target=file work/a.txt class=write state=unknown cause=crash"]
+    );
+}
+
 #[test]
 fn resolving_a_file_write_removes_what_its_crash_left_behind() {
     let (home, files, run) = crash_on_a_file(FILE_WRITE, "after_intent_commit");
@@ -402,6 +445,46 @@ fn a_file_write_is_not_made_again_in_another_directory() {
             vec!["target=file work/a.txt class=write state=denied rule=fs:root_changed".to_owned()],
             "old".to_owned(),
             "other".to_owned()
+        )
+    );
+}
+
+/// The timer is on record as fired but the script has not gone on. The next server must
+/// still find the run, and send only what was never sent.
+#[test]
+fn crash_after_a_timer_fired() {
+    let home = Home::fake("");
+    home.decide(&[("write_once", "allow")]);
+    let mut crashing = home
+        .mcp(&[], &[("TW_FAILPOINT", "after_timer_fired")])
+        .initialize();
+    let code = r#"
+        await tw.call("fake.write_once", { n: 1 });
+        await tw.sleep(500);
+        await tw.call("fake.write_once", { n: 2 });
+    "#;
+    let run = crashing.execute(code)["run"].as_str().unwrap().to_owned();
+    let mut crashed = None;
+    wait_until("the server crashed", || {
+        crashed = crashing.child.try_wait().unwrap();
+        crashed.is_some()
+    });
+    let sent_before = home.call_log();
+
+    let _next = home.mcp(&[], &[]).initialize();
+    wait_until("the run completed", || {
+        field(&home.tw(&["runs", "show", &run]), "state") == "completed"
+    });
+
+    assert_eq!(
+        (crashed.unwrap().code(), sent_before, home.call_log()),
+        (
+            None,
+            vec![r#"write_once {"n": 1}"#.to_owned()],
+            vec![
+                r#"write_once {"n": 1}"#.to_owned(),
+                r#"write_once {"n": 2}"#.to_owned(),
+            ]
         )
     );
 }

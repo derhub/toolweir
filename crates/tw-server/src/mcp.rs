@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,13 +18,15 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tw_model::HTTP_TOKEN_ENV;
-use tw_sandbox::Sandbox;
+use tw_gateway::GatewayError;
+use tw_model::{HTTP_TOKEN_ENV, RunId};
+use tw_sandbox::{Sandbox, SandboxError};
 
 use crate::cli::{
     Paths, escape_control, note, open_gateway, read_optional, refuse_plaintext_secrets,
 };
 use crate::search::{Hit, Index};
+use crate::wake::{Scheduler, Wakes};
 use crate::{http, script};
 
 /// How long a listing of the upstream servers is reused.
@@ -43,12 +46,15 @@ const INSTRUCTIONS: &str = "Use `search` to find upstream tools and their call s
 const EXECUTE: &str = "Run JavaScript as the body of an async function; `return` a JSON value. \
 Available: await tw.call(\"server.tool\", args, { step? }), tw.read(server, uri), \
 tw.prompt(server, name, args), tw.fs.read(root, path) and tw.fs.write(root, path, text, { step? }) for \
-text files in the roots the user's policy names, tw.secret(name) as an argument value, console.log. There is no \
-other I/O and no timer. Failed calls throw: ToolError (.result holds the reply), ToolDenied, \
+text files in the roots the user's policy names, tw.secret(name) as an argument value, console.log, \
+tw.sleep(ms), and tw.signal(name, { timeoutMs? }), which gives the JSON payload the user sends with \
+`tw signal <run> <name> <json>`, or undefined after the timeout. There is no other I/O. Failed calls throw: ToolError (.result holds the reply), ToolDenied, \
 NotSent, DuplicateBlocked. The answer has the run id and a status. For awaiting_approval ask the \
 user to run `tw approve <run> <call>`, for needs_resolution `tw resolve <run> <call> done|not-done`; \
 the script then continues where it stopped, so do not execute it again. For interrupted ask the \
 user to run the `tw resume <run>` it names; executing again would repeat the writes. \
+sleeping and awaiting_signal are not errors: the run goes on by itself at waitingFor.wakeAt or once the \
+signal is sent. Pass { run } instead of { code } to get what became of a run, or to continue one that can go on. \
 With dryRun: true reads are sent and writes are not: `writes` lists each write that would have been \
 sent, and the script gets a stand-in result for it.";
 
@@ -67,10 +73,36 @@ const fn default_limit() -> u32 {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExecuteArgs {
-    code: String,
+struct RawExecuteArgs {
+    code: Option<String>,
+    run: Option<RunId>,
     #[serde(default, rename = "dryRun")]
     dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "RawExecuteArgs")]
+enum ExecuteArgs {
+    New {
+        code: String,
+        dry_run: bool,
+    },
+    /// Go on with this run.
+    Run(RunId),
+}
+
+impl TryFrom<RawExecuteArgs> for ExecuteArgs {
+    type Error = &'static str;
+
+    fn try_from(raw: RawExecuteArgs) -> Result<Self, Self::Error> {
+        let RawExecuteArgs { code, run, dry_run } = raw;
+        match (code, run) {
+            (Some(code), None) => Ok(Self::New { code, dry_run }),
+            (None, Some(_)) if dry_run => Err("dryRun goes with code, not with run"),
+            (None, Some(run)) => Ok(Self::Run(run)),
+            _ => Err("give either code or run"),
+        }
+    }
 }
 
 /// The search index of one catalog, valid while the configuration it was built from is.
@@ -98,6 +130,9 @@ pub(crate) struct Server {
     sandbox: Arc<Sandbox>,
     indexed: Arc<Mutex<Option<Indexed>>>,
     runs: Arc<Semaphore>,
+    wakes: Wakes,
+    /// Set when the server stops; no run is woken from then on.
+    stopping: Arc<AtomicBool>,
 }
 
 /// Serves until the client disconnects (stdio) or a shutdown signal arrives (HTTP).
@@ -111,6 +146,14 @@ pub(crate) async fn serve(
         sandbox: Arc::new(script::sandbox()?),
         indexed: Arc::default(),
         runs: Arc::new(Semaphore::new(MAX_RUNS as usize)),
+        wakes: Wakes::default(),
+        stopping: Arc::default(),
+    };
+    let scheduler = {
+        let server = server.clone();
+        let (server_paths, wakes) = (server.paths.clone(), server.wakes.clone());
+        let wake = move |run| server.clone().wake(run);
+        Scheduler::start(server_paths, wakes, wake)?
     };
     let served = match http {
         Some(addr) => {
@@ -119,6 +162,8 @@ pub(crate) async fn serve(
         }
         None => serve_stdio(server.clone()).await,
     };
+    server.stopping.store(true, Ordering::Relaxed);
+    scheduler.stop();
     let idle = server.runs.acquire_many(MAX_RUNS);
     if tokio::time::timeout(SHUTDOWN_GRACE, idle).await.is_err() {
         note("tw: stopping while scripts still run; continue them with tw resume <run>");
@@ -176,10 +221,53 @@ impl Server {
         let (paths, sandbox) = (self.paths.clone(), Arc::clone(&self.sandbox));
         on_own_thread(Some(permit), RUN_LOST, move || async move {
             let gateway = open_gateway(&paths, false)?;
-            refuse_plaintext_secrets(&gateway, "script lines", &Value::from(args.code.as_str()))?;
-            script::execute(&sandbox, &gateway, &args.code, args.dry_run).await
+            match args {
+                ExecuteArgs::New { code, dry_run } => {
+                    let lines = Value::from(code.as_str());
+                    refuse_plaintext_secrets(&gateway, "script lines", &lines)?;
+                    script::execute(&sandbox, &gateway, &code, dry_run).await
+                }
+                ExecuteArgs::Run(run) => script::go_on(&sandbox, &gateway, &run).await,
+            }
         })
         .await
+    }
+
+    /// Resumes a run that is due.
+    async fn wake(self, run: RunId) {
+        // The semaphore is never closed.
+        let Ok(permit) = Arc::clone(&self.runs).acquire_owned().await else {
+            return;
+        };
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let (paths, sandbox, woken) = (self.paths.clone(), Arc::clone(&self.sandbox), run.clone());
+        let resumed = on_own_thread(Some(permit), RUN_LOST, move || async move {
+            let gateway = open_gateway(&paths, false)?;
+            match sandbox.resume(&gateway, &woken).await {
+                Ok(report) => Ok(Some(script::status(&report.end))),
+                // Someone else was faster.
+                Err(SandboxError::Gateway(
+                    GatewayError::RunBusy(_) | GatewayError::Finished(_),
+                )) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        })
+        .await;
+        match resumed {
+            Ok(status) => {
+                self.wakes.succeeded(&run);
+                if let Some(status) = status {
+                    note(&format!("tw: woke run {run}: {status}"));
+                }
+            }
+            Err(err) => {
+                self.wakes.failed(&run, Instant::now());
+                let err = escape_control(&format!("{err:#}"));
+                note(&format!("tw: cannot wake run {run}, will try again: {err}"));
+            }
+        }
     }
 }
 
@@ -243,9 +331,9 @@ impl ServerHandler for Server {
                     "type": "object",
                     "properties": {
                         "code": { "type": "string" },
+                        "run": { "type": "string", "description": "id of an earlier run to go on with, instead of code" },
                         "dryRun": { "type": "boolean", "default": false },
                     },
-                    "required": ["code"],
                     "additionalProperties": false,
                 })),
             ),

@@ -71,8 +71,9 @@ pub(crate) enum Reservation {
 pub struct RepeatCheck<'a> {
     /// Older sends do not count.
     pub since: WallMs,
-    /// The send the user was shown when they approved this one; it and every older one
-    /// no longer count.
+    /// The send the user was shown when they approved this one; it and every older one no
+    /// longer count. It counts again once its row changed: it may have been sent once more, or
+    /// found to be applied, which the user did not know.
     pub accepted: Option<&'a EarlierSend>,
 }
 
@@ -90,7 +91,7 @@ pub(crate) fn earlier_send(
             "SELECT run, call, at FROM effects
              WHERE content_key = ?1 AND at >= ?2 AND run != ?3
                AND state NOT IN ('not_sent','not_done','compensated')
-               AND (?4 IS NULL OR (at > ?4 AND NOT (run = ?5 AND call = ?6)))
+               AND (?4 IS NULL OR at > ?4 OR (at != ?4 AND run = ?5 AND call = ?6))
              ORDER BY at DESC LIMIT 1",
             params![
                 content.as_bytes(),

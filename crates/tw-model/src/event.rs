@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::class::{Class, Outcome, UnknownCause};
 use crate::fork::ForkOrigin;
-use crate::ids::{BlobRef, CallId, LineageId, RuleId, RunId, Seq, Target, WallMs};
+use crate::ids::{
+    BlobRef, CallId, LineageId, RuleId, RunId, Seq, SignalId, SignalName, Target, WallMs,
+};
 use crate::keys::{
     ArgsDigest, ContentKey, EffectKey, ModuleHash, PolicyHash, SchemaHash, ScriptHash, Seed,
     SendDigest, StepKey, UpstreamKey,
@@ -50,7 +52,9 @@ pub enum Body {
         origin: Option<ForkOrigin>,
     },
     Effect(EffectEvent),
-    /// The run waits for the user; no call is in flight and no guest exists.
+    Wait(WaitEvent),
+    /// The run waits for the user, a timer, or a signal; no call is in flight and no guest
+    /// exists.
     Suspended {
         waiting: Waiting,
     },
@@ -68,12 +72,25 @@ pub enum Waiting {
     Approval(CallId),
     /// `tw resolve` on this call, whose outcome is unknown.
     Resolution(CallId),
+    /// The time `tw.sleep` ends at, the earliest when several do.
+    Timer { call: CallId, wake_at: WallMs },
+    /// `tw signal` with this name.
+    Signal {
+        call: CallId,
+        name: SignalName,
+        /// When the run goes on without it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_at: Option<WallMs>,
+    },
 }
 
 impl Waiting {
     pub fn call(&self) -> &CallId {
         match self {
-            Self::Approval(call) | Self::Resolution(call) => call,
+            Self::Approval(call)
+            | Self::Resolution(call)
+            | Self::Timer { call, .. }
+            | Self::Signal { call, .. } => call,
         }
     }
 }
@@ -213,6 +230,46 @@ impl EffectEvent {
     }
 }
 
+/// A `tw.sleep` or `tw.signal`. It has a call id like an effect, taken from the same count,
+/// so replay matches both by position; nothing is sent for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitEvent {
+    TimerSet {
+        call: CallId,
+        /// How long the script asked to sleep; replay must ask for the same.
+        ms: u64,
+        wake_at: WallMs,
+    },
+    /// The sleep is over, or the signal did not come in time.
+    TimerFired { call: CallId },
+    SignalAwaited {
+        call: CallId,
+        name: SignalName,
+        /// As `ms` of `TimerSet`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_at: Option<WallMs>,
+    },
+    SignalReceived {
+        call: CallId,
+        signal: SignalId,
+        payload: BlobRef,
+    },
+}
+
+impl WaitEvent {
+    pub fn call(&self) -> &CallId {
+        match self {
+            Self::TimerSet { call, .. }
+            | Self::TimerFired { call }
+            | Self::SignalAwaited { call, .. }
+            | Self::SignalReceived { call, .. } => call,
+        }
+    }
+}
+
 /// Identity of one issued call. A label alone does not identify it: the same label with
 /// other arguments is another call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +308,9 @@ pub enum ApprovalReason {
         /// As [`ChangedWrite::attempt`].
         attempt: u32,
     },
+    /// A forked run of an unedited script issued a write no run above it sent. Asked even
+    /// when policy allows the write.
+    NotInParent,
 }
 
 /// The parent's write a changed one is likely an edit of.

@@ -34,6 +34,39 @@ fn resolve_clears_unknown() {
 }
 
 #[test]
+fn call_blocked_by_an_unknown_one_says_how_to_settle_that() {
+    let home = Home::fake("call_timeout_ms = 500\n");
+    let args = [
+        "call",
+        "fake.slow",
+        WRITE_ARGS,
+        "--approve",
+        "--step",
+        "pay",
+    ];
+    let first = home.tw(&args);
+    let (run, call) = (field(&first, "run"), field(&first, "call"));
+
+    let blocked = home.tw(&args);
+    home.tw(&["resolve", &run, &call, "done"]);
+    let settled = home.tw(&args);
+
+    let hint = format!(
+        "That call may have been applied. Check it, then run: tw resolve {run} {call} done|not-done"
+    );
+    assert_eq!(
+        [&blocked, &settled].map(|out| (
+            out.status.code(),
+            stdout(out).contains(&format!(" holder_run={run} holder_call={call}")),
+            stderr(out).contains(&hint)
+        )),
+        [(Some(1), true, true), (Some(1), true, false)],
+        "{}",
+        stderr(&blocked)
+    );
+}
+
+#[test]
 fn resolve_result_is_what_the_script_receives() {
     let home = Home::fake("");
     home.decide(&[("die_after_read", "allow")]);
@@ -192,6 +225,53 @@ fn deciding_about_a_repeat_does_not_resend_the_first_send() {
             (Some(format!("{state} run={waiting}")), sends),
             "{command:?}: {}",
             stderr(&out)
+        );
+    }
+}
+
+/// The approval was given while the first send was lost. It has been sent again since, so the
+/// user has to agree to one more.
+#[test]
+fn approval_does_not_outlive_the_resend_of_the_write_it_repeats() {
+    for settle_first in [&["runs", "list"][..], &[]] {
+        let home = Home::fake_env(r#"UNDO = "{dir}/undo""#, "");
+        home.decide(&[("undo_thing", "allow")]);
+        home.resend_by_key("undo_thing");
+        home.undo_fails("thing-1 die");
+        let mut mcp = home.mcp(&[], &[]).initialize();
+        let code = r#"await tw.call("fake.undo_thing", { id: "thing-1" });"#;
+        mcp.execute(code);
+        let waiting = mcp.execute(code)["run"].as_str().unwrap().to_owned();
+        drop(mcp);
+        home.undo_fails("");
+        // `approve` logs the decision and then fails before it can go on with the run.
+        let db = rusqlite::Connection::open(home.path().join("tw.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON events WHEN NEW.body LIKE '%resumed%'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+        let cut_off = home.tw(&["approve", &waiting, "c-1", "--yes"]);
+        db.execute_batch("DROP TRIGGER fail").unwrap();
+        if !settle_first.is_empty() {
+            home.tw(settle_first);
+        }
+
+        let resumed = home.tw(&["resume", &waiting]);
+
+        assert_eq!(
+            (
+                cut_off.status.code(),
+                stdout(&resumed),
+                home.call_log().len()
+            ),
+            (
+                Some(1),
+                format!("awaiting_approval run={waiting} call=c-1\n"),
+                2
+            ),
+            "{}",
+            stderr(&resumed)
         );
     }
 }

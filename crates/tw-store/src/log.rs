@@ -5,12 +5,13 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use tw_model::{
     Body, CallId, Class, Compensation, EarlierSend, EffectEvent, EffectKey, Event, LineageId,
-    MODEL_VERSION, Outcome, Resolution, Resolver, RunEnd, RunId, Seq, StepKey, WallMs,
+    MODEL_VERSION, Outcome, Resolution, Resolver, RunEnd, RunId, Seq, SignalName, StepKey, Waiting,
+    WallMs,
 };
 
 use crate::lease::{self, Epoch};
 use crate::ledger::{self, EffectRow, EffectState, RepeatCheck, Reservation};
-use crate::{Store, StoreError, corrupt, now};
+use crate::{Store, StoreError, corrupt, now, waits};
 
 /// Result of an append that passed the epoch check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,13 +102,15 @@ impl Store {
     }
 
     /// Appends the `RunStarted` of `run`, a fork or a rollback of the unfinished `parent`,
-    /// and ends `parent` as superseded by it, in one transaction, so never both can go on or neither.
+    /// and ends `parent` as superseded by it, in one transaction, so never both can go on or
+    /// neither. The signals `parent` had not taken go to `run` as far as their name `passes`.
     pub fn append_superseding(
         &mut self,
         run: &RunId,
         epoch: Epoch,
         started: Body,
         parent: (&RunId, Epoch),
+        passes: impl Fn(&SignalName) -> bool,
     ) -> Result<Event, StoreError> {
         let (parent, parent_epoch) = parent;
         let tx = self
@@ -118,6 +121,7 @@ impl Store {
         let at = now();
         project(&tx, run, at, &started)?;
         let event = insert_event(&tx, run, at, started)?;
+        waits::pass_on(&tx, &self.master, parent, run, passes)?;
         let end = RunEnd::Superseded(run.clone());
         let finished = Body::Finished { end };
         project(&tx, parent, at, &finished)?;
@@ -158,8 +162,8 @@ impl Store {
 pub struct RunSummary {
     pub run: RunId,
     pub lineage: LineageId,
-    /// `running`, `suspended`, `completed`, `failed`, `diverged`, or
-    /// `superseded`.
+    /// `running`, `suspended` (waits for the user), `sleeping`, `awaiting_signal`,
+    /// `completed`, `failed`, `diverged`, or `superseded`.
     pub state: String,
     pub started_at: WallMs,
 }
@@ -313,7 +317,18 @@ fn project(
         }
         (_, None) => Err(StoreError::UnknownRun(run.clone())),
         (Body::Effect(effect), Some(lineage)) => project_effect(tx, run, &lineage, at, effect),
-        (Body::Suspended { .. }, Some(_)) => set_run_state(tx, run, "suspended"),
+        (Body::Wait(wait), Some(_)) => {
+            waits::project(tx, run, wait)?;
+            Ok(Reservation::Reserved)
+        }
+        (Body::Suspended { waiting }, Some(_)) => {
+            let state = match waiting {
+                Waiting::Approval(_) | Waiting::Resolution(_) => "suspended",
+                Waiting::Timer { .. } => "sleeping",
+                Waiting::Signal { .. } => "awaiting_signal",
+            };
+            set_run_state(tx, run, state)
+        }
         (Body::Resumed, Some(_)) => set_run_state(tx, run, "running"),
         (Body::Finished { end }, Some(_)) => {
             let state = match end {
@@ -326,6 +341,7 @@ fn project(
                 "UPDATE runs SET state = ?1, ended_at = ?2 WHERE run = ?3",
                 params![state, at.get(), run.as_str()],
             )?;
+            waits::close(tx, run)?;
             Ok(Reservation::Reserved)
         }
     }

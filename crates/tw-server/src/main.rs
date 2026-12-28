@@ -5,9 +5,11 @@ mod approve;
 mod cli;
 mod http;
 mod mcp;
+mod own;
 mod runs;
 mod script;
 mod search;
+mod wake;
 
 use std::process::ExitCode;
 

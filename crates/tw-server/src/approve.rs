@@ -72,6 +72,11 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
     } else {
         ""
     };
+    let not_in_parent = if request.not_in_parent {
+        "\nNot sent before: the run this one was forked from did not send this write. The same script came to it now: it goes on where that run stopped, or something it read or waited for turned out otherwise."
+    } else {
+        ""
+    };
     let changed = request.changed.map_or_else(String::new, |earlier| {
         format!(
             "\nLooks like an edit of run {} call {}, sent at {}. Approving sends this one as well.\n{}",
@@ -82,7 +87,7 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
         )
     });
     format!(
-        "Approve tw {kind}{}?{carried_over}{repeats}{changed}{directory}\nClass: {class}{schema}\nArgs:\n{}",
+        "Approve tw {kind}{}?{carried_over}{not_in_parent}{repeats}{changed}{directory}\nClass: {class}{schema}\nArgs:\n{}",
         escape_control(&request.target.to_string()),
         escape_keeping_layout(&args)
     )
@@ -171,6 +176,7 @@ mod tests {
             directory: None,
             repeats: None,
             carried_over: false,
+            not_in_parent: false,
             changed: None,
         };
 
@@ -197,6 +203,7 @@ mod tests {
             directory: Some(std::path::Path::new("/files/w\nk")),
             repeats: None,
             carried_over: false,
+            not_in_parent: false,
             changed: None,
         };
 
@@ -226,6 +233,7 @@ mod tests {
             directory: None,
             repeats: Some(&earlier),
             carried_over: false,
+            not_in_parent: false,
             changed: None,
         };
 
@@ -235,6 +243,29 @@ mod tests {
              Already sent: run r-1 call c-2 at 2024-02-29 23:59 UTC, with the same arguments. \
              Approving sends it again.\nClass: write\n\
              Schema: unlisted (the server could not be listed)\nArgs:\n{}"
+        );
+    }
+
+    #[test]
+    fn tool_call_message_says_the_run_above_did_not_send_the_write() {
+        let target = Target::Tool {
+            server: ServerName::parse("fake").unwrap(),
+            tool: ToolName::parse("pay").unwrap(),
+        };
+        let request = ApprovalRequest {
+            target: &target,
+            args: &Map::new(),
+            class: Class::Write,
+            schema: SchemaHash::UNLISTED,
+            directory: None,
+            repeats: None,
+            carried_over: false,
+            not_in_parent: true,
+            changed: None,
+        };
+        assert_eq!(
+            tool_call_message(&request),
+            "Approve tw upstream call fake.pay?\nNot sent before: the run this one was forked from did not send this write. The same script came to it now: it goes on where that run stopped, or something it read or waited for turned out otherwise.\nClass: write\nSchema: unlisted (the server could not be listed)\nArgs:\n{}"
         );
     }
 
@@ -257,6 +288,7 @@ mod tests {
             directory: None,
             repeats: Some(&earlier),
             carried_over: true,
+            not_in_parent: false,
             changed: None,
         };
 
@@ -292,6 +324,7 @@ mod tests {
             directory: None,
             repeats: None,
             carried_over: false,
+            not_in_parent: false,
             changed: Some(EarlierWrite {
                 sent: &sent,
                 args: old.as_object().unwrap(),

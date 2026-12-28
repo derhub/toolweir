@@ -13,6 +13,7 @@ use tw_model::{
 use tw_store::{EffectState, Store};
 
 use crate::cli::escape_control;
+use crate::script::rfc3339;
 
 /// One write a run touched, sent or not.
 #[derive(Debug, PartialEq, Serialize)]
@@ -71,6 +72,7 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
     let mut lineage = String::new();
     let mut state = "running";
     let mut unresolved = None;
+    let mut until = String::new();
     let mut about = String::new();
     for Event { body, .. } in &events {
         match body {
@@ -89,19 +91,26 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
                 }
             }
             Body::Suspended { waiting } => {
+                until = waits_until(waiting);
                 state = match waiting {
                     Waiting::Approval(_) => "awaiting_approval",
                     Waiting::Resolution(call) => {
                         unresolved = Some(call);
                         "needs_resolution"
                     }
+                    Waiting::Timer { .. } => "sleeping",
+                    Waiting::Signal { .. } => "awaiting_signal",
                 }
             }
             Body::Effect(EffectEvent::Resolved { call, .. }) if unresolved == Some(call) => {
                 state = "resumable";
             }
-            Body::Resumed => state = "running",
+            Body::Resumed => {
+                until.clear();
+                state = "running";
+            }
             Body::Finished { end } => {
+                until.clear();
                 state = match end {
                     RunEnd::Completed(_) => "completed",
                     RunEnd::Failed(_) => "failed",
@@ -112,10 +121,10 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
                     }
                 }
             }
-            Body::Effect(_) => {}
+            Body::Effect(_) | Body::Wait(_) => {}
         }
     }
-    println!("run={run} lineage={lineage} state={state}{about}");
+    println!("run={run} lineage={lineage} state={state}{until}{about}");
     for (call, view) in calls(&events) {
         let rolled_back = match store.applied_effect(run, &call)?.map(|row| row.state) {
             Some(EffectState::Compensated) => " compensation=done",
@@ -128,6 +137,18 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The signal and the time a suspended run waits for, as `runs show` prints them.
+fn waits_until(waiting: &Waiting) -> String {
+    match waiting {
+        Waiting::Approval(_) | Waiting::Resolution(_) => String::new(),
+        Waiting::Timer { wake_at, .. } => format!(" wake_at={}", rfc3339(*wake_at)),
+        Waiting::Signal { name, wake_at, .. } => {
+            let until = wake_at.map_or_else(String::new, |at| format!(" wake_at={}", rfc3339(at)));
+            format!(" signal={name}{until}")
+        }
+    }
 }
 
 #[derive(Default)]
@@ -209,6 +230,7 @@ fn fold_call(calls: &mut Vec<(CallId, CallView)>, effect: &EffectEvent) {
                         from.run, from.call
                     )
                 }
+                ApprovalReason::NotInParent => " not_in_parent=true".to_owned(),
             };
         }
         EffectEvent::ApprovalDecided { approved, .. } => {

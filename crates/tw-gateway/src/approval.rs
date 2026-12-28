@@ -39,9 +39,12 @@ impl PendingApproval {
                 ApprovalReason::Repeats(from) | ApprovalReason::CarriedOver { from, .. } => {
                     Some(from)
                 }
-                ApprovalReason::Policy | ApprovalReason::Changed(_) => None,
+                ApprovalReason::Policy
+                | ApprovalReason::Changed(_)
+                | ApprovalReason::NotInParent => None,
             },
             carried_over: matches!(self.reason, ApprovalReason::CarriedOver { .. }),
+            not_in_parent: self.reason == ApprovalReason::NotInParent,
             changed: match &self.reason {
                 ApprovalReason::Changed(changed) => Some(EarlierWrite {
                     sent: &changed.from,
@@ -49,7 +52,8 @@ impl PendingApproval {
                 }),
                 ApprovalReason::Policy
                 | ApprovalReason::Repeats(_)
-                | ApprovalReason::CarriedOver { .. } => None,
+                | ApprovalReason::CarriedOver { .. }
+                | ApprovalReason::NotInParent => None,
             },
         }
     }
@@ -100,7 +104,8 @@ impl Gateway {
             ApprovalReason::Changed(changed) => self.blob_json(run, changed.args)?,
             ApprovalReason::Policy
             | ApprovalReason::Repeats(_)
-            | ApprovalReason::CarriedOver { .. } => Value::Null,
+            | ApprovalReason::CarriedOver { .. }
+            | ApprovalReason::NotInParent => Value::Null,
         };
         Ok(PendingApproval {
             run: run.clone(),

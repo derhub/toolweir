@@ -9,6 +9,17 @@
 //! No choice is made for the user: a write that ended after the cut needs an explicit
 //! disposition, and a parent with an unknown write is not forked. The result of a write that
 //! was rolled back is never taken over; it can only be sent again.
+//!
+//! A sleep or signal that ended by the cut ends the same way in the fork without waiting; a
+//! later one is waited for again. Signals an unfinished parent had not taken go to the fork
+//! that takes its place, unless the parent took an earlier one of that name after the cut.
+//!
+//! What the fork takes over from its parent is delivered in the order the parent recorded, and
+//! a call made again keeps its place in it. An unedited script can still go another way: a read
+//! made again may find something else or fail, and a race or a signal may end otherwise. So in a
+//! fork of an unedited script every write that no run above it sent needs approval, whatever
+//! policy says, also one the parent had only not come to yet. In an edited script a new write is
+//! what the user asked for, and policy alone decides.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,13 +27,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::Value;
 use tw_model::{
     BlobRef, Body, CallId, Class, ContentKey, Disposition, EarlierSend, EffectEvent, Event,
-    ForkOrigin, LineageId, Mode, Outcome, Resolution, RunId, Seq, StepKey, Target,
+    ForkOrigin, LineageId, Mode, Outcome, Resolution, RunId, ScriptHash, Seq, StepKey, Target,
 };
 use tw_store::{EffectState, Epoch};
 
 use crate::history::position;
 use crate::invoke::IssuedCall;
 use crate::script::is_finished;
+use crate::waits::{PlannedWait, TakenEnd, WaitRequest, planned_waits, take_planned, taken_after};
 use crate::{Delivered, Fork, Gateway, GatewayError, RunHandle, Settlement, Start};
 
 /// What to fork and how. A step is named by its label, or by its call id as `tw runs show`
@@ -87,16 +99,33 @@ pub(crate) struct ParentCall {
     pub(crate) fate: Fate,
 }
 
+/// When a call or wait ended in the run forked from. What was left by a run further up comes
+/// after all of that, because the parent never got to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct EndedAt {
+    runs_above: u32,
+    seq: Seq,
+}
+
 /// Every earlier call that can be matched, and what the child's issued calls took. The
 /// parent's calls come first, so they win over those of the runs it was forked from.
 #[derive(Debug)]
 pub(crate) struct ForkPlan {
     calls: Vec<Planned>,
+    /// Every call that ended, also one whose outcome the child cannot take, until the child
+    /// issues it again.
+    ended: Vec<(StepKey, ContentKey, EndedAt)>,
     /// Calls the child issued so far, per target.
     issued: HashMap<Target, u32>,
     /// The writes the child was asked about as an edit or a repeat of a parent write. The
     /// user may have declined, so the same content is asked about however often it comes.
     asked: Vec<(ContentKey, Suspect)>,
+    /// The parent's sleeps and signals up to the fork point.
+    waits: Vec<PlannedWait>,
+    /// The scripts of the parent and the runs above it.
+    scripts: Vec<ScriptHash>,
+    /// Whether the child runs one of `scripts`.
+    unedited: bool,
 }
 
 /// The parent write a write of the child is suspected to change or repeat.
@@ -113,6 +142,7 @@ struct Planned {
     /// Its position among its own run's calls to the same target.
     ordinal: u32,
     applied: Applied,
+    ended: EndedAt,
     take: Take,
     claimed: bool,
 }
@@ -155,13 +185,25 @@ pub(crate) enum ForkMatch {
     },
     /// This write, which an earlier fork was to send again and did not.
     CarriedOver(EarlierSend),
+    /// None, though the script is unedited. A write then needs approval.
+    NotInParent,
+}
+
+impl EndedAt {
+    pub(crate) const fn in_parent(seq: Seq) -> Self {
+        Self { runs_above: 0, seq }
+    }
 }
 
 impl ForkPlan {
     fn new(origin: &ForkOrigin, calls: Vec<ParentCall>) -> Self {
         let mut issued: HashMap<Target, u32> = HashMap::new();
         let mut planned = Vec::new();
+        let mut ended = Vec::new();
         for call in calls {
+            if let Some(seq) = call.ended {
+                ended.push((call.step.clone(), call.content, EndedAt::in_parent(seq)));
+            }
             let ordinal = next_ordinal(&mut issued, call.step.target());
             let Fate::Applied(applied) = call.fate else {
                 continue;
@@ -178,6 +220,7 @@ impl ForkPlan {
                 step: call.step,
                 content: call.content,
                 ordinal,
+                ended: EndedAt::in_parent(applied.ended),
                 applied,
                 take,
                 claimed: false,
@@ -185,9 +228,31 @@ impl ForkPlan {
         }
         Self {
             calls: planned,
+            ended,
             issued: HashMap::new(),
             asked: Vec::new(),
+            waits: Vec::new(),
+            scripts: Vec::new(),
+            unedited: false,
         }
+    }
+
+    /// The plan for a child that runs `source`.
+    pub(crate) fn of_script(mut self, source: &str) -> Self {
+        self.unedited = self.scripts.contains(&ScriptHash::of(source.as_bytes()));
+        self
+    }
+
+    /// How the parent's wait that the child's next one stands for ended.
+    pub(crate) fn take_wait(&mut self, request: &WaitRequest) -> Option<TakenEnd> {
+        take_planned(&mut self.waits, request)
+    }
+
+    /// When the earlier call that the child's next one repeats ended.
+    pub(crate) fn take_ended(&mut self, step: &StepKey, content: &ContentKey) -> Option<EndedAt> {
+        let mut ended = self.ended.iter();
+        let at = ended.position(|(of, with, _)| of == step && with == content)?;
+        Some(self.ended.remove(at).2)
     }
 
     /// Matches the child's next issued call. Each parent call is taken once. The result
@@ -212,8 +277,10 @@ impl ForkPlan {
             return Some(suspect.into_match(false));
         }
         let mut asked = self.asked.iter();
-        let (_, suspect) = asked.find(|(before, _)| before == content)?;
-        Some(suspect.clone().into_match(true))
+        if let Some((_, suspect)) = asked.find(|(before, _)| before == content) {
+            return Some(suspect.clone().into_match(true));
+        }
+        self.unedited.then_some(ForkMatch::NotInParent)
     }
 
     /// The parent write that the child's call, which matches none exactly, may stand for.
@@ -260,6 +327,7 @@ impl ForkPlan {
         self.calls
             .retain(|call| !call.claimed && call.applied.class == Class::Write);
         for call in &mut self.calls {
+            call.ended.runs_above += 1;
             if call.take != Take::Reuse {
                 call.take = Take::Ask;
             }
@@ -324,6 +392,7 @@ impl Gateway {
         self.check_plan(&plan)?;
         let source = request.source.map_or(recorded.source, ToOwned::to_owned);
         let supersedes = !request.dry_run && !is_finished(&events);
+        let held_back = taken_after(&events, origin.at);
         let start = Start {
             source: &source,
             input: &Value::Null,
@@ -336,11 +405,12 @@ impl Gateway {
             fork: Some(Fork {
                 origin,
                 seed: recorded.seed,
+                held_back,
             }),
             supersedes: supersedes.then_some((parent, epoch)),
         };
         let mut handle = self.start(Some(recorded.lineage), &start)?;
-        handle.fork = Some(RefCell::new(plan));
+        handle.fork = Some(RefCell::new(plan.of_script(&source)));
         Ok(ForkedRun { handle, source })
     }
 
@@ -360,16 +430,24 @@ impl Gateway {
         events: &[Event],
         calls: Vec<ParentCall>,
     ) -> Result<ForkPlan, GatewayError> {
-        let above = events.first().and_then(|event| match &event.body {
-            Body::RunStarted { origin, .. } => origin.as_ref(),
-            _ => None,
-        });
-        let inherited = match above {
-            Some(above) => self.fork_plan(above)?.left_by(&calls),
-            None => Vec::new(),
+        let (script, above) = match events.first().map(|event| &event.body) {
+            Some(Body::RunStarted { script, origin, .. }) => (Some(*script), origin.as_ref()),
+            _ => (None, None),
         };
+        let (mut scripts, inherited) = match above {
+            Some(above) => {
+                let mut plan = self.fork_plan(above)?;
+                (std::mem::take(&mut plan.scripts), plan.left_by(&calls))
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        scripts.extend(script);
         let mut plan = ForkPlan::new(origin, calls);
+        plan.scripts = scripts;
+        let ended = |call: &Planned| (call.step.clone(), call.content, call.ended);
+        plan.ended.extend(inherited.iter().map(ended));
         plan.calls.extend(inherited);
+        plan.waits = planned_waits(&origin.parent, events, origin.at);
         Ok(plan)
     }
 

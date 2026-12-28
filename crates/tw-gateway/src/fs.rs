@@ -11,15 +11,19 @@
 //! gave is used from there on, so neither `..` nor a symlink leads out. The files tw itself
 //! runs on are refused under every name, because they are compared by identity, and before
 //! they are opened: closing any handle to the open database would drop the locks this process
-//! holds on it.
+//! holds on it. The programs of its servers may be read but not written.
 //!
-//! A root may come to lead to another directory. An approval, a write made again, and an undo
-//! hold only for the directory the log names.
+//! The user is shown the path a script gave, so a write, and a read that needs approval, is
+//! refused where a symlink below the root makes that another file.
+//!
+//! A root may come to lead to another directory. An approval, a write resumed in the same
+//! run, and an undo hold only for the directory the log names. A fork issues its calls anew:
+//! one it sends again goes to where the root leads then.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use cap_fs_ext::{
     AccessType, DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt, OpenOptionsSyncExt,
@@ -54,17 +58,23 @@ const UNREADABLE: Rule = "fs:unreadable";
 const NOT_A_FILE: Rule = "fs:not_a_file";
 const ROOT_UNAVAILABLE: Rule = "fs:root_unavailable";
 pub(crate) const ROOT_CHANGED: Rule = "fs:root_changed";
+const SYMLINK: Rule = "fs:symlink";
 
 /// Most symlinks followed from the last name of a path.
 const MAX_LINKS: usize = 40;
 
-/// Where tw keeps its database, keys, and policy, and the binary itself. `tw.fs` never
-/// touches them, whatever root policy grants.
+/// What tw itself runs on. Whatever root policy grants, `tw.fs` touches none of it, except
+/// that it may read `programs`.
 #[derive(Debug, Clone, Default)]
 pub struct OwnPaths {
     /// Refused with everything below them, also what does not exist yet.
     pub directories: Vec<PathBuf>,
+    /// Like `programs`, also where there is no file yet.
     pub files: Vec<PathBuf>,
+    /// Of these only the names that start with `.env`, also those that do not exist yet.
+    pub env_directories: Vec<PathBuf>,
+    /// What the upstream servers run.
+    pub programs: Vec<PathBuf>,
 }
 
 /// Device and inode.
@@ -83,6 +93,8 @@ pub(crate) enum FileId {
 struct Spot {
     dir: Dir,
     name: OsString,
+    /// Whether a symlink below the root led here.
+    linked: bool,
 }
 
 struct Held {
@@ -99,6 +111,7 @@ struct Found {
     spot: Option<Spot>,
     file: Option<FileId>,
     held: Option<Held>,
+    is_program: bool,
 }
 
 /// Why a file was not changed, or may have been.
@@ -173,6 +186,8 @@ impl Gateway {
         args: &Map<String, Value>,
     ) -> Result<Found, Rule> {
         let new = written(args);
+        let reads = self.policy.root(root).map(|policy| policy.read);
+        let by_path = new.is_some() || reads == Some(Decision::Approve);
         let directory = self.directory(root)?;
         let expected = args.get("directory");
         if expected.is_some_and(|expected| expected.as_str() != directory.to_str()) {
@@ -181,6 +196,12 @@ impl Gateway {
         let found = self.find(directory, path)?;
         if new.is_some() && found.spot.is_none() {
             return Err(NO_DIRECTORY);
+        }
+        if by_path && found.spot.as_ref().is_some_and(|spot| spot.linked) {
+            return Err(SYMLINK);
+        }
+        if new.is_some() && found.is_program {
+            return Err("fs:program");
         }
         let new = new.flatten();
         if new.is_some_and(|new| new.len() > MAX_CONTENTS) {
@@ -208,6 +229,7 @@ impl Gateway {
                     spot: None,
                     file: None,
                     held: None,
+                    is_program: false,
                 });
             }
             spot => spot?,
@@ -215,17 +237,28 @@ impl Gateway {
         let there = spot.metadata()?;
         let linked = there.as_ref().is_some_and(|file| file.nlink() > 1);
         let own = own_ids(&self.own, linked).map_err(|_| UNREADABLE)?;
+        let dir = id(&spot.dir.dir_metadata().map_err(|_| UNREADABLE)?);
+        let would_be = |paths: &[PathBuf]| -> Result<bool, Rule> {
+            Ok(there.is_none() && leads_to(paths, dir, &spot.name).map_err(|_| UNREADABLE)?)
+        };
         // Nothing before this may open the file.
-        let is_own_file = there.as_ref().is_some_and(|file| own.contains(&id(file)));
+        let is_own_file = there.as_ref().is_some_and(|file| own.contains(&id(file)))
+            || would_be(&self.own.files)?
+            || is_env_name(&spot.name)
+                && ids(&self.own.env_directories)
+                    .map_err(|_| UNREADABLE)?
+                    .contains(&dir);
         if is_own_file || spot.below_any(&own).map_err(|_| UNREADABLE)? {
             return Err("fs:own_file");
         }
+        let programs = ids(&self.own.programs).map_err(|_| UNREADABLE)?;
+        let is_program = there
+            .as_ref()
+            .is_some_and(|file| programs.contains(&id(file)))
+            || would_be(&self.own.programs)?;
         let file = match &there {
             Some(file) => FileId::Existing(id(file)),
-            None => FileId::New(
-                id(&spot.dir.dir_metadata().map_err(|_| UNREADABLE)?),
-                spot.name.clone(),
-            ),
+            None => FileId::New(dir, spot.name.clone()),
         };
         let held = there.map(|there| spot.read(&there)).transpose()?;
         Ok(Found {
@@ -233,6 +266,7 @@ impl Gateway {
             spot: Some(spot),
             file: Some(file),
             held,
+            is_program,
         })
     }
 
@@ -402,7 +436,7 @@ impl Gateway {
         };
         let settle = || {
             let events = self.store.borrow().read_run(run)?;
-            if still_unknown(&events, intent).is_none() || !self.reached_file(intent) {
+            if still_unknown(&events, intent).is_none() || self.reached_file(intent) != Ok(true) {
                 return Ok(None);
             }
             let (call, result) = (intent.call.clone(), Value::Null);
@@ -413,24 +447,23 @@ impl Gateway {
         self.give_up(run, epoch, settled)
     }
 
-    /// Whether the file is as the unknown write `intent` was to leave it. Looked at where the
-    /// write was made, wherever its root leads now, and what a process that died before its
-    /// rename left there is removed.
-    pub(crate) fn reached_file(&self, intent: &Intent) -> bool {
+    /// Whether the file is as the unknown write `intent` was to leave it, or why that cannot
+    /// be told. Looked at where the write was made, wherever its root leads now, and what a
+    /// process that died before its rename left there is removed. No file call: false.
+    pub(crate) fn reached_file(&self, intent: &Intent) -> Result<bool, Rule> {
         let (Target::Fs { path, .. }, Some(new), Some(directory)) =
             (&intent.target, written(&intent.args), &intent.directory)
         else {
-            return false;
+            return Ok(false);
         };
-        let Ok(found) = self.find(directory.clone(), path) else {
-            return false;
-        };
-        let Some(spot) = &found.spot else {
-            return false;
-        };
+        let found = self.find(directory.clone(), path)?;
+        let spot = found.spot.as_ref().ok_or(NO_DIRECTORY)?;
+        if spot.linked {
+            return Err(SYMLINK);
+        }
         // There is mostly none.
         let _ = spot.dir.remove_file(temporary_name(&intent.effect));
-        found.text() == new
+        Ok(found.text() == new)
     }
 
     /// The write that puts back what `intent` replaced, or why there is none.
@@ -637,15 +670,41 @@ fn locate(root: &Path, path: &str) -> Result<Spot, Rule> {
                 return Err(refuse(err));
             }
             _ => {
+                let linked = followed > 0 || !is_plain(&root, parent, &dir).map_err(refuse)?;
                 let name = name.to_owned();
-                return Ok(Spot { dir, name });
+                return Ok(Spot { dir, name, linked });
             }
         }
     }
     Err(UNREADABLE)
 }
 
-fn split(path: &Path) -> Result<(&Path, &std::ffi::OsStr), Rule> {
+/// Whether `path` leads from `root` to `dir` without a symlink. Compared with the opened
+/// `dir`, so the answer holds for it whatever becomes of the path.
+fn is_plain(root: &Dir, path: &Path, dir: &Dir) -> io::Result<bool> {
+    let mut above = vec![root.try_clone()?];
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => {
+                let next = above.last().map(|at| at.open_dir_nofollow(name));
+                let Some(Ok(next)) = next else {
+                    return Ok(false);
+                };
+                above.push(next);
+            }
+            Component::ParentDir => {
+                above.pop();
+            }
+            _ => {}
+        }
+    }
+    let Some(at) = above.last() else {
+        return Ok(false);
+    };
+    Ok(id(&at.dir_metadata()?) == id(&dir.dir_metadata()?))
+}
+
+fn split(path: &Path) -> Result<(&Path, &OsStr), Rule> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(NOT_A_FILE);
     };
@@ -686,22 +745,81 @@ fn own_ids(own: &OwnPaths, deep: bool) -> io::Result<HashSet<Id>> {
                     paths.push(entry.path());
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if leads_nowhere(&err) => {}
             Err(err) => return Err(err),
         }
         paths.push(directory);
     }
+    for directory in &own.env_directories {
+        match std::fs::read_dir(directory) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if is_env_name(&entry.file_name()) {
+                        paths.push(entry.path());
+                    }
+                }
+            }
+            Err(err) if leads_nowhere(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    ids(&paths)
+}
+
+/// The identities of what `paths` lead to.
+fn ids(paths: &[PathBuf]) -> io::Result<HashSet<Id>> {
     let mut ids = HashSet::new();
     for path in paths {
         match std::fs::metadata(path) {
             Ok(found) => {
                 ids.insert(id(&Metadata::from_just_metadata(found)));
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if leads_nowhere(&err) => {}
             Err(err) => return Err(err),
         }
     }
     Ok(ids)
+}
+
+/// Whether one of `paths`, or a symlink there, is `name` in the directory `dir`, for a file
+/// that does not exist and so has no identity. Case is ignored, as some file systems do. Which
+/// other names those take for one that is not ASCII is unknown here, and it may be an ASCII
+/// one, so where one of `paths` leads to no file yet, every such name counts as it.
+fn leads_to(paths: &[PathBuf], dir: Id, name: &OsStr) -> io::Result<bool> {
+    for path in paths {
+        let mut path = path.clone();
+        for _ in 0..=MAX_LINKS {
+            let Ok((parent, last)) = split(&path) else {
+                break;
+            };
+            let is_name = last.eq_ignore_ascii_case(name)
+                || !(last.is_ascii() && name.is_ascii()) && path.symlink_metadata().is_err();
+            if is_name && ids(&[parent.to_owned()])?.contains(&dir) {
+                return Ok(true);
+            }
+            let Ok(target) = std::fs::read_link(&path) else {
+                break;
+            };
+            path = parent.join(target);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a path fails because there is nothing it could lead to.
+fn leads_nowhere(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Case is ignored, as some file systems do.
+fn is_env_name(name: &OsStr) -> bool {
+    let start = name.as_encoded_bytes().get(..4);
+    start.is_some_and(|start| start.eq_ignore_ascii_case(b".env"))
 }
 
 /// Fixed by the effect key, so what a crash left behind can be found again.

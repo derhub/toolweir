@@ -175,6 +175,19 @@ validated_string!(
     validate_identifier
 );
 validated_string!(
+    /// What `tw.signal(name)` waits for and `tw signal` sends.
+    SignalName,
+    "signal name",
+    validate_token
+);
+validated_string!(
+    /// One signal sent to a run, unique within that run; the same id sent again is the same
+    /// signal.
+    SignalId,
+    "signal id",
+    validate_token
+);
+validated_string!(
     /// The rule that refused a call, such as `policy:deny` or `limit:rate`.
     RuleId,
     "rule id",

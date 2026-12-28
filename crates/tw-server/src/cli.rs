@@ -1,9 +1,8 @@
 //! The `tw` commands. Every command but `secret set` first recovers calls a crashed
 //! process left `Intended`. Those that neither send a call the user asked for, carry out
 //! the user's decision about a write, nor belong to a dry run then settle unknown writes as
-//! far as policy allows. Shown
-//! text has control and hidden characters escaped (behaviour of the legacy
-//! `src/store/workflows.rs` `escape_control`).
+//! far as policy allows. Shown text has control and hidden characters escaped (behaviour of
+//! the legacy `src/store/workflows.rs` `escape_control`).
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -15,19 +14,21 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tw_gateway::{
-    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, OwnPaths, Recovered,
-    RollbackRequest, ServersFile, Verdict,
+    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, Queued, Recovered,
+    RollbackRequest, ServersFile, Unchecked, Verdict,
 };
 use tw_model::{
-    Body, CallId, LineageId, Mode, RunId, SecretName, ServerName, StepLabel, Target, ToolName,
+    Body, CallId, LineageId, Mode, RunId, SecretName, ServerName, SignalId, SignalName, StepLabel,
+    Target, ToolName,
 };
 use tw_policy::Policy;
 use tw_sandbox::SandboxError;
 use tw_secrets::{Scrubber, SecretsFile, Vault};
-use tw_store::Store;
+use tw_store::{EffectState, Store};
 use zeroize::Zeroizing;
 
 use crate::approve::{self, TerminalApprover};
+use crate::own::own_paths;
 use crate::runs::cause_name;
 use crate::{mcp, runs, script};
 
@@ -106,7 +107,19 @@ enum GatewayCommand {
     /// Refuse the call a suspended script waits for and resume the script, which gets a
     /// `ToolDenied` error.
     Deny { run: String, call: String },
-    /// Continue a script run whose process died, or whose unknown call is settled.
+    /// Send a script the signal it waits for with `tw.signal(name)`, or will wait for.
+    Signal {
+        run: String,
+        name: String,
+        /// What `tw.signal` gives the script.
+        #[arg(value_name = "JSON", allow_hyphen_values = true)]
+        payload: String,
+        /// Names this signal, so sending it again changes nothing; random when not given.
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Continue a script run whose process died, whose unknown call is settled, or that can
+    /// go on after a sleep or signal.
     Resume { run: String },
     /// Run a script run again from a step, reusing what it did up to there. A step is a
     /// label, or a call id from `runs show`. Every write sent after it needs a decision:
@@ -199,7 +212,7 @@ impl From<ForkChoice> for Choice {
 #[derive(Debug, Clone)]
 pub(crate) struct Paths {
     pub(crate) config: PathBuf,
-    data: PathBuf,
+    pub(crate) data: PathBuf,
 }
 
 impl Paths {
@@ -270,8 +283,13 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 ResolveOutcome::Done => Verdict::Done(&result),
                 ResolveOutcome::NotDone => Verdict::NotDone,
             };
-            gateway.resolve(&run, &call, verdict)?;
+            let unchecked = gateway.resolve(&run, &call, verdict)?;
             println!("resolved run={run} call={call}");
+            if let Some(Unchecked { target, rule }) = unchecked {
+                note(&escape_control(&format!(
+                    "Warning: {target} cannot be looked at now ({rule}), so nothing checked that the write was not done. If it was, doing it again makes its undo restore the wrong contents."
+                )));
+            }
             match script::resume(&gateway, &run).await {
                 // A `tw call` run has no script to continue.
                 Err(SandboxError::Gateway(GatewayError::NotReplayable { .. })) => {
@@ -294,6 +312,16 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
             gateway.decide(&gateway.pending_approval(&run, &call)?, false)?;
             Ok(script::print(&script::resume(&gateway, &run).await?))
+        }
+        GatewayCommand::Signal {
+            run,
+            name,
+            payload,
+            id,
+        } => {
+            let id = id.map(SignalId::parse).transpose()?;
+            let (run, name) = (RunId::parse(&run)?, SignalName::parse(&name)?);
+            signal(&gateway, &run, &name, &payload, id)
         }
         GatewayCommand::Resume { run } => {
             let report = script::resume(&gateway, &RunId::parse(&run)?).await?;
@@ -321,8 +349,11 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 source: source.as_deref(),
                 dry_run,
             };
-            let report = script::sandbox()?.fork(&gateway, &request).await?;
-            Ok(script::print_fork(&gateway, &report))
+            let forked = script::sandbox()?.fork(&gateway, &request).await;
+            if let Err(SandboxError::Interrupted { run, .. }) = &forked {
+                script::note_signals_left(&gateway, request.parent, run);
+            }
+            Ok(script::print_fork(&gateway, request.parent, &forked?))
         }
         GatewayCommand::Rollback {
             run,
@@ -362,7 +393,8 @@ fn settles_unknowns(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Resu
         | GatewayCommand::Call { .. }
         | GatewayCommand::Deny { .. }
         | GatewayCommand::Fork { .. }
-        | GatewayCommand::Rollback { .. } => return Ok(false),
+        | GatewayCommand::Rollback { .. }
+        | GatewayCommand::Signal { .. } => return Ok(false),
         GatewayCommand::Runs { .. } | GatewayCommand::Mcp { .. } => {
             return Ok(true);
         }
@@ -405,6 +437,7 @@ pub(crate) fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<G
         unkeyed.may_create_digest(),
     )?;
     let store = unkeyed.unlock(&master, &key)?;
+    let own = own_paths(paths, &servers, vault.varlock())?;
     Ok(Gateway::new(
         store,
         servers,
@@ -412,10 +445,7 @@ pub(crate) fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<G
         key,
         vault,
         Box::new(TerminalApprover { preapproved }),
-        OwnPaths {
-            directories: vec![paths.config.clone(), paths.data.clone()],
-            files: vec![std::env::current_exe().context("cannot tell where tw itself is")?],
-        },
+        own,
     )?)
 }
 
@@ -541,6 +571,15 @@ async fn call(
             let held = holder.as_ref().map_or_else(String::new, |row| {
                 format!(" holder_run={} holder_call={}", row.run, row.call)
             });
+            if let Some(row) = holder
+                .as_ref()
+                .filter(|row| row.state == EffectState::Unknown)
+            {
+                note(&format!(
+                    "That call may have been applied. Check it, then run: tw resolve {} {} done|not-done",
+                    row.run, row.call
+                ));
+            }
             (
                 format!("duplicate_blocked run={run_id}{held}"),
                 None,
@@ -555,6 +594,42 @@ async fn call(
     Ok(exit)
 }
 
+/// Stores the signal; whoever drives or wakes the run delivers it.
+fn signal(
+    gateway: &Gateway,
+    run: &RunId,
+    name: &SignalName,
+    payload: &str,
+    id: Option<SignalId>,
+) -> anyhow::Result<ExitCode> {
+    let payload: Value = serde_json::from_str(payload)
+        .map_err(|err| anyhow::anyhow!("the payload is not valid JSON: {err}"))?;
+    refuse_plaintext_secrets(gateway, "contents of the payload", &payload)?;
+    // Both are logged as they are, and no handle can stand in for them.
+    let words = [
+        ("signal name", Some(name.as_str())),
+        ("signal id", id.as_ref().map(SignalId::as_str)),
+    ];
+    for (what, word) in words {
+        let Some(word) = word else { continue };
+        if let Some(secret) = held_secret(gateway, what, &Value::from(word))? {
+            bail!("the {what} holds the value of secret {secret}; use another");
+        }
+    }
+    let (id, queued) = gateway.signal(run, name, &payload, id)?;
+    let sent = match queued {
+        Queued::New => "signaled",
+        Queued::Duplicate => "duplicate_signal",
+    };
+    println!("{sent} run={run} signal={name} id={id}");
+    if !gateway.scheduler_runs()? {
+        note(&format!(
+            "No tw mcp runs that would wake the run. It goes on when one starts, or now with: tw resume {run}"
+        ));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn rollback(gateway: &Gateway, request: &RollbackRequest<'_>) -> anyhow::Result<ExitCode> {
     let run = request.run;
     let done = gateway.rollback(request).await?;
@@ -563,6 +638,7 @@ async fn rollback(gateway: &Gateway, request: &RollbackRequest<'_>) -> anyhow::R
     }
     let by = done
         .run
+        .as_ref()
         .map_or_else(String::new, |by| format!(" rollback={by}"));
     for call in &done.compensated {
         println!("compensated run={run} call={call}");
@@ -575,9 +651,10 @@ async fn rollback(gateway: &Gateway, request: &RollbackRequest<'_>) -> anyhow::R
     let outcome = outcome_text(&stuck.outcome);
     println!("compensation_stuck run={run} call={call}{by} outcome={outcome}");
     if let Delivered::Unknown { call: sent_as, .. } = &stuck.outcome {
+        // Only a compensator of this rollback can be stuck, so there is a run to name.
+        let sent_in = done.run.as_ref().unwrap_or(run);
         note(&format!(
-            "The upstream may have applied the compensator. Check it, run: tw resolve{} {sent_as} done|not-done, then roll back again.",
-            by.replace(" rollback=", " ")
+            "The upstream may have applied the compensator. Check it, run: tw resolve {sent_in} {sent_as} done|not-done, then roll back again."
         ));
         return Ok(ExitCode::from(EXIT_UNKNOWN));
     }
@@ -632,6 +709,16 @@ pub(crate) fn refuse_plaintext_secrets(
     what: &str,
     input: &Value,
 ) -> anyhow::Result<()> {
+    if let Some(name) = held_secret(gateway, what, input)? {
+        bail!(
+            "the {what} hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"
+        );
+    }
+    Ok(())
+}
+
+/// The first known secret whose value `input` holds.
+fn held_secret(gateway: &Gateway, what: &str, input: &Value) -> anyhow::Result<Option<SecretName>> {
     let mut names = gateway.policy().secret_names();
     names.extend(gateway.vault().configured_names());
     let known = gateway
@@ -640,14 +727,9 @@ pub(crate) fn refuse_plaintext_secrets(
         .map_err(|(name, err)| {
             anyhow::anyhow!("cannot check the {what} against secret {name}: {err}")
         })?;
-    for (name, value) in known {
-        if Scrubber::new([value.expose()]).found_in_json(input) {
-            bail!(
-                "the {what} hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"
-            );
-        }
-    }
-    Ok(())
+    let mut known = known.into_iter();
+    let held = known.find(|(_, value)| Scrubber::new([value.expose()]).found_in_json(input));
+    Ok(held.map(|(name, _)| name))
 }
 
 fn secret_set(vault: &Vault, name: &SecretName) -> anyhow::Result<ExitCode> {

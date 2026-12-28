@@ -229,6 +229,11 @@ impl Vault {
         }
     }
 
+    /// The varlock that some secrets come from.
+    pub fn varlock(&self) -> Option<&VarlockSource> {
+        self.sources.varlock.as_ref()
+    }
+
     /// The master key of store `store`. Created only when `may_create` (the store holds
     /// no sealed data); otherwise a missing entry is [`VaultError::KeyLost`].
     pub fn master_key(&self, store: &str, may_create: bool) -> Result<MasterKey, VaultError> {

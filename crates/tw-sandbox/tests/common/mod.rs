@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tw_gateway::{ApprovalRequest, Approver, Gateway, OwnPaths, ServersFile};
-use tw_model::{Body, CallId, DigestKey, EffectEvent, MasterKey, RunId, SchemaHash};
+use tw_model::{Body, CallId, DigestKey, EffectEvent, MasterKey, RunId, SchemaHash, WaitEvent};
 use tw_policy::Policy;
 use tw_sandbox::Sandbox;
 use tw_secrets::{Keyring, SecretsFile, Vault};
@@ -87,6 +87,7 @@ impl Fixture {
             OwnPaths {
                 directories: vec![self.dir.clone()],
                 files: vec![self.dir.with_extension("bin")],
+                ..OwnPaths::default()
             },
         )
         .unwrap()
@@ -100,6 +101,10 @@ impl Fixture {
             &DigestKey::from_bytes([9; 32]),
         )
         .unwrap()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
     }
 
     /// One line per call an upstream received: `<tool> <args>`.
@@ -160,6 +165,15 @@ fn describe(body: &Body) -> String {
         Body::Resumed => return "resumed".to_owned(),
         Body::Finished { .. } => return "finished".to_owned(),
         Body::Effect(effect) => effect,
+        Body::Wait(wait) => {
+            let kind = match wait {
+                WaitEvent::TimerSet { .. } => "timer_set",
+                WaitEvent::TimerFired { .. } => "timer_fired",
+                WaitEvent::SignalAwaited { .. } => "signal_awaited",
+                WaitEvent::SignalReceived { .. } => "signal_received",
+            };
+            return format!("{kind} {}", wait.call());
+        }
     };
     let kind = match effect {
         EffectEvent::Denied { .. } => "denied",

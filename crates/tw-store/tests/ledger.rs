@@ -328,6 +328,51 @@ fn send_of_content_another_run_sent_is_held_back_until_accepted() {
 }
 
 #[test]
+fn accepted_send_counts_again_once_its_row_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let lin = lineage("lin1");
+    let first = run_id("r1");
+    let (mut store, epoch) = start_run(&path, &first, "owner", &lin);
+    let intended = intended_write("c1", effect_key(&lin, 0));
+    recorded(store.append(&first, epoch, intended).unwrap());
+    let lost = recorded(store.append(&first, epoch, unknown("c1")).unwrap());
+    let shown = EarlierSend {
+        run: first.clone(),
+        call: call_id("c1"),
+        at: lost.at,
+    };
+    let check = RepeatCheck {
+        since: WallMs::new(0),
+        accepted: Some(&shown),
+    };
+    let other = run_id("r2");
+
+    let before = store.earlier_send(&content_key(), &other, check).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let resolved = Body::Effect(EffectEvent::Resolved {
+        call: call_id("c1"),
+        to: tw_model::Resolution::Done(tw_model::BlobRef::new(0)),
+        by: tw_model::Resolver::User,
+        next_attempt: None,
+    });
+    let settled = recorded(store.append(&first, epoch, resolved).unwrap());
+    let after = store.earlier_send(&content_key(), &other, check).unwrap();
+
+    assert_eq!(
+        (before, after),
+        (
+            None,
+            Some(EarlierSend {
+                run: first,
+                call: call_id("c1"),
+                at: settled.at,
+            })
+        )
+    );
+}
+
+#[test]
 fn compensation_moves_only_an_applied_write_and_its_success_is_final() {
     let dir = tempfile::tempdir().unwrap();
     let lin = lineage("lin1");

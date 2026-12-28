@@ -8,6 +8,7 @@ mod ledger;
 mod limits;
 mod log;
 mod modules;
+mod waits;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,11 +22,13 @@ pub use lease::Epoch;
 pub use ledger::{EffectRow, EffectState, RepeatCheck};
 pub use limits::CircuitBreakerConfig;
 pub use log::{Appended, RunSummary};
+pub use waits::{Queued, Signal};
 
 /// Stamped into `PRAGMA user_version`; a database stamped higher is refused. Version 1
 /// held plaintext blobs; opening one seals them (version 2). Version 3 adds the
-/// suspended and approval states to the projections, version 4 `superseded` and `dry_run`.
-const SCHEMA_VERSION: i64 = 4;
+/// suspended and approval states to the projections, version 4 `superseded` and `dry_run`,
+/// version 5 `sleeping` and `awaiting_signal`.
+const SCHEMA_VERSION: i64 = 5;
 /// First version whose blobs are sealed and whose digest key check precedes the log.
 const SEALED_VERSION: i64 = 2;
 /// Stamped into `PRAGMA application_id` ("TWE1"). The legacy toolweir database also
@@ -66,6 +69,8 @@ pub enum StoreError {
     RunExists(RunId),
     #[error("run {0} has not started")]
     UnknownRun(RunId),
+    #[error("run {0} has already ended")]
+    RunEnded(RunId),
     #[error("run {run} call {call}: no {from} record to move to {to}")]
     InvalidTransition {
         run: RunId,
@@ -309,7 +314,8 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          script TEXT NOT NULL,
          policy TEXT NOT NULL,
          state TEXT NOT NULL CHECK (state IN
-             ('running','suspended','completed','failed','diverged','superseded')),
+             ('running','suspended','sleeping','awaiting_signal',
+              'completed','failed','diverged','superseded')),
          started_at INTEGER NOT NULL,
          ended_at INTEGER
      );
@@ -346,6 +352,24 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          owner TEXT NOT NULL,
          epoch INTEGER NOT NULL,
          expires_at INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS waits (
+         run TEXT NOT NULL,
+         call TEXT NOT NULL,
+         signal TEXT,
+         wake_at INTEGER,
+         PRIMARY KEY (run, call),
+         CHECK (signal IS NOT NULL OR wake_at IS NOT NULL)
+     );
+     CREATE TABLE IF NOT EXISTS signals (
+         seq INTEGER PRIMARY KEY,
+         run TEXT NOT NULL,
+         id TEXT NOT NULL,
+         name TEXT NOT NULL,
+         payload INTEGER NOT NULL,
+         at INTEGER NOT NULL,
+         call TEXT,
+         UNIQUE (run, id)
      );
      CREATE TABLE IF NOT EXISTS run_keys (
          run TEXT PRIMARY KEY,

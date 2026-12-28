@@ -54,7 +54,7 @@ pub enum End {
     Completed(serde_json::Value),
     /// The script threw, or was stopped at a limit.
     Failed(String),
-    /// Every call in flight has ended and the run waits for the user.
+    /// Every call in flight has ended and the run waits for the user, a timer, or a signal.
     Suspended(Waiting),
     /// On resume the script did not repeat the calls in its log. Nothing was sent.
     Diverged,

@@ -19,11 +19,12 @@
     }
   };
 
-  const effect = (request) =>
+  // `read` turns what the host settles the request with into what the script gets.
+  const effect = (request, read = (ok) => ok) =>
     new Promise((resolve, reject) => {
       const op = submit(stringify(request));
       if (op < 0) throw new TypeError(`invalid tw.${request.op} request: check the names, step label and arguments`);
-      pending[op] = { resolve, reject };
+      pending[op] = { resolve: (ok) => resolve(read(ok)), reject };
     });
 
   const define = (target, name, value) =>
@@ -37,6 +38,8 @@
       read: (root, path) => effect({ op: "fs.read", root, path }),
       write: (root, path, contents, opts = {}) => effect({ op: "fs.write", root, path, contents, step: opts.step }),
     }),
+    sleep: (ms) => effect({ op: "sleep", ms }, () => undefined),
+    signal: (name, opts = {}) => effect({ op: "signal", name, timeoutMs: opts.timeoutMs }, (received) => received[0]),
     // No prototype, so string conversion throws; the vault value never enters the guest.
     secret: (name) => freeze(Object.assign(create(null), { $secret: `${name}` })),
   }));

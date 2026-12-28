@@ -18,6 +18,7 @@ async fn race_and_clock_replay() {
         const seen = {
             winner,
             now: Date.now(),
+            performance: [performance.timeOrigin, performance.now()],
             random: [Math.random(), Math.random()],
             bytes: Array.from(crypto.getRandomValues(new Uint8Array(4))),
         };

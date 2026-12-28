@@ -11,12 +11,13 @@ pub mod secret;
 pub use class::{Class, Decision, Outcome, UnknownCause};
 pub use event::{
     ApprovalReason, Body, ChangedWrite, Compensation, EarlierSend, EffectEvent, Event, Issued,
-    MODEL_VERSION, Mode, Replaced, Resolution, Resolver, RunEnd, SentKey, Waiting,
+    MODEL_VERSION, Mode, Replaced, Resolution, Resolver, RunEnd, SentKey, WaitEvent, Waiting,
 };
 pub use fork::{Disposition, ForkOrigin};
 pub use ids::{
     BlobRef, CallId, FilePath, IdentifierError, LineageId, PromptName, ResourceUri, RootName,
-    RuleId, RunId, SecretName, Seq, ServerName, StepLabel, Target, ToolName, WallMs,
+    RuleId, RunId, SecretName, Seq, ServerName, SignalId, SignalName, StepLabel, Target, ToolName,
+    WallMs,
 };
 pub use keys::{
     ArgsDigest, ContentKey, DigestKey, EffectKey, HashParseError, MasterKey, ModuleHash,

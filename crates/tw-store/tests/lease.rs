@@ -194,14 +194,14 @@ fn superseding_run_starts_only_while_it_holds_its_parent() {
     let started = || run_started(&lineage("l"));
 
     let refused = store
-        .append_superseding(&child, epoch, started(), (&parent, stale))
+        .append_superseding(&child, epoch, started(), (&parent, stale), |_| false)
         .unwrap_err();
     let after_refusal = (
         store.read_run(&child).unwrap().len(),
         store.read_run(&parent).unwrap().len(),
     );
     store
-        .append_superseding(&child, epoch, started(), (&parent, held))
+        .append_superseding(&child, epoch, started(), (&parent, held), |_| false)
         .unwrap();
 
     let ended = store.read_run(&parent).unwrap().pop().unwrap().body;

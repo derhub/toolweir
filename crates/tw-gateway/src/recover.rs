@@ -166,9 +166,7 @@ impl Gateway {
                 Ok(Some(listed)) => listed,
                 _ => return Ok(None),
             },
-            Target::Resource { .. } | Target::Prompt { .. } | Target::Fs { .. } => {
-                (intent.schema, Annotations::default())
-            }
+            _ => (intent.schema, Annotations::default()),
         };
         let now_classified = classify(&self.policy, &intent.target, &schema, &annotations);
         let args = serde_json::Value::Object(intent.args.clone());
@@ -189,7 +187,14 @@ impl Gateway {
             return Ok(None);
         }
         let settled = self
-            .send_attempts(run, epoch, &intent, &config, &mut Some(conn), false)
+            .send_attempts(
+                run,
+                epoch,
+                &intent,
+                (&server, &config),
+                &mut Some(conn),
+                false,
+            )
             .await?;
         Ok(match settled {
             Sent::Settled(settled) => Some(settled.delivered),
@@ -251,7 +256,7 @@ impl Gateway {
 /// True when `owner` names another process of this host that has exited. An owner in
 /// another form, this process, or a live (or unprobeable) pid counts as present, so the
 /// lease then waits for expiry.
-fn holder_gone(owner: &str) -> bool {
+pub(crate) fn holder_gone(owner: &str) -> bool {
     let mut parts = owner.split(':');
     let pid = match (parts.next(), parts.next().map(str::parse::<u32>)) {
         (Some("tw"), Some(Ok(pid))) => pid,

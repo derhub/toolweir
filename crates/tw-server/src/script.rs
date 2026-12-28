@@ -2,11 +2,11 @@
 
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::Value;
-use tw_gateway::Gateway;
-use tw_model::{RunId, Waiting};
+use tw_gateway::{Gateway, GatewayError, Standing};
+use tw_model::{Body, Mode, RunId, Waiting, WallMs};
 use tw_sandbox::{End, Report, Sandbox, SandboxError};
 
 use crate::cli::{EXIT_UNKNOWN, escape_control, escape_keeping_layout, note};
@@ -24,7 +24,7 @@ pub(crate) struct ExecuteResult {
     error: Option<String>,
     #[serde(rename = "waitingFor", skip_serializing_if = "Option::is_none")]
     waiting_for: Option<WaitingFor>,
-    /// How an interrupted run is continued.
+    /// How an interrupted or running run is gone on with.
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<String>,
     /// Every write the run touched, sent or not. Absent when the log could not be read.
@@ -35,9 +35,42 @@ pub(crate) struct ExecuteResult {
     dry_run: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct WaitingFor {
-    call: String,
+    /// The call the user has to decide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signal: Option<String>,
+    /// When the run goes on by itself.
+    #[serde(rename = "wakeAt", skip_serializing_if = "Option::is_none")]
+    wake_at: Option<String>,
+}
+
+impl From<Waiting> for WaitingFor {
+    fn from(waiting: Waiting) -> Self {
+        match waiting {
+            Waiting::Approval(call) | Waiting::Resolution(call) => Self {
+                call: Some(call.to_string()),
+                ..Self::default()
+            },
+            Waiting::Timer { wake_at, .. } => Self {
+                wake_at: Some(rfc3339(wake_at)),
+                ..Self::default()
+            },
+            Waiting::Signal { name, wake_at, .. } => Self {
+                signal: Some(name.to_string()),
+                wake_at: wake_at.map(rfc3339),
+                ..Self::default()
+            },
+        }
+    }
+}
+
+/// UTC, such as `2030-01-31T08:00:00.5Z`; the bare number when no calendar reaches it.
+pub(crate) fn rfc3339(at: WallMs) -> String {
+    jiff::Timestamp::from_millisecond(at.get())
+        .map_or_else(|_| at.get().to_string(), |at| at.to_string())
 }
 
 /// `console` output goes to stderr: stdout carries MCP messages or command results.
@@ -73,18 +106,55 @@ pub(crate) async fn execute(
         }
         Err(err) => return Err(err.into()),
     };
+    Ok(answer(gateway, run, end, dry_run))
+}
+
+/// Goes on with a script run as far as that changes anything, and answers where it stands.
+/// A run that waits for something that has not come is left as it is.
+pub(crate) async fn go_on(
+    sandbox: &Sandbox,
+    gateway: &Gateway,
+    run: &RunId,
+) -> Result<ExecuteResult> {
+    let standing = gateway.standing(run)?;
+    let events = gateway.store().read_run(run)?;
+    let dry_run = matches!(
+        events.first().map(|event| &event.body),
+        Some(Body::RunStarted {
+            mode: Mode::DryRun,
+            ..
+        })
+    );
+    let end = match standing {
+        Standing::Completed(result) => End::Completed(result),
+        Standing::Failed(message) => End::Failed(message),
+        Standing::Diverged => End::Diverged,
+        Standing::SupersededBy(by) => {
+            bail!("run {run} was superseded by run {by}; go on with that one")
+        }
+        Standing::Running => return Ok(running(gateway, run, dry_run)),
+        Standing::Waits(waiting) => End::Suspended(waiting),
+        Standing::Ready => match sandbox.resume(gateway, run).await {
+            Ok(report) => report.end,
+            Err(SandboxError::Gateway(GatewayError::RunBusy(_))) => {
+                return Ok(running(gateway, run, dry_run));
+            }
+            Err(err) => return Ok(interrupted(gateway, run.clone(), &err, dry_run)),
+        },
+    };
+    Ok(answer(gateway, run.clone(), end, dry_run))
+}
+
+fn answer(gateway: &Gateway, run: RunId, end: End, dry_run: bool) -> ExecuteResult {
     let writes = writes_so_far(gateway, &run);
     let status = status(&end);
     let (result, error, waiting_for) = match end {
         End::Completed(result) => (Some(result), None, None),
         End::Failed(message) => (None, Some(message), None),
         End::Diverged => (None, None, None),
-        End::Suspended(waiting) => {
-            let call = waiting.call().to_string();
-            (None, None, Some(WaitingFor { call }))
-        }
+        End::Suspended(waiting) => (None, None, Some(waiting.into())),
     };
-    Ok(ExecuteResult {
+    ExecuteResult {
         run,
         status,
         result,
@@ -93,7 +163,20 @@ pub(crate) async fn execute(
         next: None,
         writes,
         dry_run,
-    })
+    }
+}
+
+fn running(gateway: &Gateway, run: &RunId, dry_run: bool) -> ExecuteResult {
+    ExecuteResult {
+        run: run.clone(),
+        status: "running",
+        result: None,
+        error: None,
+        waiting_for: None,
+        next: Some("A tw process is running it now. Ask again later with the same run.".to_owned()),
+        writes: writes_so_far(gateway, run),
+        dry_run,
+    }
 }
 
 fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError, dry_run: bool) -> ExecuteResult {
@@ -122,19 +205,40 @@ fn writes_so_far(gateway: &Gateway, run: &RunId) -> Option<Vec<Write>> {
     }
 }
 
-const fn status(end: &End) -> &'static str {
+pub(crate) const fn status(end: &End) -> &'static str {
     match end {
         End::Completed(_) => "completed",
         End::Failed(_) => "failed",
         End::Diverged => "diverged",
         End::Suspended(Waiting::Approval(_)) => "awaiting_approval",
         End::Suspended(Waiting::Resolution(_)) => "needs_resolution",
+        End::Suspended(Waiting::Timer { .. }) => "sleeping",
+        End::Suspended(Waiting::Signal { .. }) => "awaiting_signal",
     }
 }
 
-/// Prints how a fork left this process and what became of each write it issued.
-pub(crate) fn print_fork(gateway: &Gateway, report: &Report) -> ExitCode {
+/// Tells which signals the user has to send again to `fork`, if it is to have them.
+pub(crate) fn note_signals_left(gateway: &Gateway, parent: &RunId, fork: &RunId) {
+    let left = match gateway.signals_left(fork) {
+        Ok(left) => left,
+        Err(err) => {
+            return note(&format!(
+                "tw: cannot read the signals run {parent} did not take: {err}"
+            ));
+        }
+    };
+    for (id, name) in left {
+        note(&format!(
+            "Signal {id} ({name}) was sent to {parent}, which did not take it, and does not go to the fork. Send it again with: tw signal {fork} {name} <json>"
+        ));
+    }
+}
+
+/// Prints how a fork left this process, what became of each write it issued, and which
+/// signals of its parent it did not get.
+pub(crate) fn print_fork(gateway: &Gateway, parent: &RunId, report: &Report) -> ExitCode {
     let exit = print(report);
+    note_signals_left(gateway, parent, &report.run);
     for write in writes_so_far(gateway, &report.run).unwrap_or_default() {
         println!("{}", escape_control(&write.to_string()));
     }
@@ -172,5 +276,36 @@ pub(crate) fn print(report: &Report) -> ExitCode {
             );
             ExitCode::from(EXIT_UNKNOWN)
         }
+        End::Suspended(Waiting::Timer { wake_at, .. }) => {
+            println!("{status} run={run} wake_at={}", rfc3339(*wake_at));
+            eprintln!("It goes on by itself while a tw mcp runs, or then with: tw resume {run}");
+            ExitCode::SUCCESS
+        }
+        End::Suspended(Waiting::Signal { name, wake_at, .. }) => {
+            let until = wake_at.map_or_else(String::new, |at| format!(" wake_at={}", rfc3339(at)));
+            println!("{status} run={run} signal={name}{until}");
+            eprintln!("Send it with: tw signal {run} {name} <json>");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_utc_calendar_times() {
+        let times = [0, 1_700_000_000_500, i64::MAX].map(|at| rfc3339(WallMs::new(at)));
+
+        assert_eq!(
+            times,
+            [
+                "1970-01-01T00:00:00Z",
+                "2023-11-14T22:13:20.5Z",
+                "9223372036854775807"
+            ]
+        );
     }
 }

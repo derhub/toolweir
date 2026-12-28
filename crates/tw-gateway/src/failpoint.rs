@@ -9,6 +9,8 @@ pub(crate) enum Failpoint {
     SendReturned,
     /// The reply is in hand and its blob stored; `Completed` is not committed.
     ResponseUncommitted,
+    /// `TimerFired` is committed; the script has not gone on.
+    TimerFired,
 }
 
 #[cfg(feature = "failpoints")]
@@ -18,6 +20,7 @@ impl Failpoint {
             Self::IntentCommitted => "after_intent_commit",
             Self::SendReturned => "after_send",
             Self::ResponseUncommitted => "after_response_before_commit",
+            Self::TimerFired => "after_timer_fired",
         }
     }
 }

@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tw_model::{Body, EffectEvent, Outcome, RunId};
@@ -368,6 +369,15 @@ impl Mcp {
         stderr.read_to_string(&mut text).unwrap();
         self.child.wait().unwrap();
         text
+    }
+}
+
+/// Polls `done` for up to 20 seconds.
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

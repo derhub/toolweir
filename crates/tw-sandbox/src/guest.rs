@@ -4,18 +4,17 @@
 use std::sync::mpsc;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tw_gateway::CallRequest;
 use wasmtime::{
     Caller, Engine, Extern, Instance, Linker, Memory, Module, Store, StoreLimits, Trap, TypedFunc,
 };
 
 use crate::determinism::{DEADLINE_TICKS, FUEL_BUDGET, SCRIPT_MEMORY, THREAD_STACK, memory_limits};
-use crate::host_api::parse_request;
+use crate::host_api::{HostRequest, parse_request};
 use crate::{SandboxError, Usage};
 
 /// Requests and log lines one stretch may hand over, and the size of a result.
 const MAX_PAYLOAD: usize = 8 << 20;
-/// Calls one run may issue; each adds at least two events to its log.
+/// Calls and waits one run may issue; each adds at least two events to its log.
 const MAX_CALLS: u32 = 5_000;
 
 /// What the script does next.
@@ -35,7 +34,7 @@ struct Command {
 #[derive(Debug)]
 pub(crate) struct Turn {
     /// In issue order; the n-th request of a run has op id n.
-    pub(crate) requests: Vec<CallRequest>,
+    pub(crate) requests: Vec<HostRequest>,
     pub(crate) logs: Vec<String>,
     pub(crate) state: State,
     pub(crate) usage: Usage,
@@ -97,7 +96,7 @@ struct Host {
     clock_ms: i64,
     issued: u32,
     payload: usize,
-    requests: Vec<CallRequest>,
+    requests: Vec<HostRequest>,
     logs: Vec<String>,
 }
 
@@ -106,7 +105,7 @@ struct Host {
 enum Refused {
     #[error("the script handed over more than 8 MiB of requests and log lines at once")]
     Payload,
-    #[error("the script issued more than 5000 calls")]
+    #[error("the script issued more than 5000 calls and waits")]
     Calls,
     #[error("the guest passed memory it does not own")]
     Bounds,
@@ -258,7 +257,7 @@ fn linker(engine: &Engine) -> Result<Linker<Host>, wasmtime::Error> {
     Ok(linker)
 }
 
-/// Takes one effect request; returns its op id, or -1 when it is malformed.
+/// Takes one request; returns its op id, or -1 when it is malformed.
 fn submit(mut caller: Caller<'_, Host>, at: u32, len: u32) -> Result<i32, wasmtime::Error> {
     let bytes = received(&mut caller, at, len)?;
     let Some(request) = parse_request(&bytes) else {

@@ -29,39 +29,14 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let dek = run_key(&tx, &self.master, run, true)?.ok_or_else(|| shredded(run))?;
-        // The id is fixed before sealing so the ciphertext binds to its own row.
-        let id: i64 = tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM blobs", [], |row| {
-            row.get(0)
-        })?;
-        tx.execute(
-            "INSERT INTO blobs (id, run, data) VALUES (?1, ?2, ?3)",
-            params![id, run.as_str(), seal(&dek, &blob_aad(run, id), data)?],
-        )?;
-        let blob = BlobRef::new(id);
+        let blob = insert_blob(&tx, &self.master, run, data)?;
         tx.commit()?;
         Ok(blob)
     }
 
     /// `None` when `blob` does not exist or belongs to another run.
     pub fn get_blob(&self, run: &RunId, blob: BlobRef) -> Result<Option<Blob>, StoreError> {
-        let sealed: Option<Vec<u8>> = self
-            .conn
-            .query_row(
-                "SELECT data FROM blobs WHERE id = ?1 AND run = ?2",
-                params![blob.get(), run.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(sealed) = sealed else {
-            return Ok(None);
-        };
-        let Some(dek) = run_key(&self.conn, &self.master, run, false)? else {
-            return Ok(Some(Blob::Shredded));
-        };
-        let data = open(&dek, &blob_aad(run, blob.get()), &sealed)
-            .ok_or_else(|| corrupt("blob", blob.get()))?;
-        Ok(Some(Blob::Data(data)))
+        read_blob(&self.conn, &self.master, run, blob)
     }
 
     /// Deletes `run`'s data key, so none of its blobs can be read again; events and
@@ -77,6 +52,50 @@ impl Store {
         }
         Ok(deleted > 0)
     }
+}
+
+/// [`Store::get_blob`] in the caller's transaction.
+pub(crate) fn read_blob(
+    conn: &Connection,
+    master: &MasterKey,
+    run: &RunId,
+    blob: BlobRef,
+) -> Result<Option<Blob>, StoreError> {
+    let sealed: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT data FROM blobs WHERE id = ?1 AND run = ?2",
+            params![blob.get(), run.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(sealed) = sealed else {
+        return Ok(None);
+    };
+    let Some(dek) = run_key(conn, master, run, false)? else {
+        return Ok(Some(Blob::Shredded));
+    };
+    let data = open(&dek, &blob_aad(run, blob.get()), &sealed)
+        .ok_or_else(|| corrupt("blob", blob.get()))?;
+    Ok(Some(Blob::Data(data)))
+}
+
+/// The work of [`Store::put_blob`] in the caller's transaction.
+pub(crate) fn insert_blob(
+    conn: &Connection,
+    master: &MasterKey,
+    run: &RunId,
+    data: &[u8],
+) -> Result<BlobRef, StoreError> {
+    let dek = run_key(conn, master, run, true)?.ok_or_else(|| shredded(run))?;
+    // The id is fixed before sealing so the ciphertext binds to its own row.
+    let id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM blobs", [], |row| {
+        row.get(0)
+    })?;
+    conn.execute(
+        "INSERT INTO blobs (id, run, data) VALUES (?1, ?2, ?3)",
+        params![id, run.as_str(), seal(&dek, &blob_aad(run, id), data)?],
+    )?;
+    Ok(BlobRef::new(id))
 }
 
 /// The run's data key. With `create`, a run that has no key and no blobs gets a new

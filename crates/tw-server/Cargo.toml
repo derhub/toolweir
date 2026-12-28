@@ -23,6 +23,7 @@ http = "1.6"
 http-body-util = "0.1"
 hyper = { version = "1.13", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 # Server side only; `tw-upstream` is the one crate with an MCP client.
 rmcp = { version = "3.16", default-features = false, features = [
     "server",

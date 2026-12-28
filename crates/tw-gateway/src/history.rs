@@ -1,4 +1,4 @@
-//! What a run's log holds for each call, for a resume to match the replayed script
+//! What a run's log holds for each call and wait, for a resume to match the replayed script
 //! against. A call is identified by its issue position, which its id carries, and must
 //! have the same step and content there.
 
@@ -7,9 +7,10 @@ use std::path::PathBuf;
 
 use tw_model::{
     ApprovalReason, Body, CallId, Class, ContentKey, EarlierSend, EffectEvent, Event, Issued,
-    Outcome, Resolution, RuleId, RunId, SchemaHash, Seq, StepKey, UnknownCause, WallMs,
+    Outcome, Resolution, RuleId, RunId, SchemaHash, Seq, StepKey, UnknownCause, WaitEvent, WallMs,
 };
 
+use crate::waits::{PastWait, WaitRequest, requested, slept};
 use crate::{Delivered, Gateway, GatewayError, Settlement};
 
 /// The rule a declined approval is delivered with.
@@ -18,6 +19,7 @@ pub(crate) const DECLINED: &str = "approval:declined";
 #[derive(Debug, Default)]
 pub(crate) struct History {
     calls: BTreeMap<u32, PastCall>,
+    waits: BTreeMap<u32, PastWait>,
     /// Outcomes not yet delivered again, in the order their events were committed.
     settled: VecDeque<(u32, Settlement)>,
     asked: HashMap<ContentKey, Asked>,
@@ -59,8 +61,11 @@ pub(crate) enum PastState {
     Sendable,
 }
 
-/// The outcome event of one call before its payload is read.
+/// The outcome event of one call or wait before its payload is read.
 enum Ending {
+    Slept,
+    /// `None` when the signal did not come in time.
+    Signal(Option<tw_model::BlobRef>),
     Outcome(Outcome, Option<tw_model::BlobRef>),
     ResolvedDone(tw_model::BlobRef),
     Denied(RuleId),
@@ -74,6 +79,10 @@ pub(crate) fn position(call: &CallId) -> Option<u32> {
 impl History {
     pub(crate) fn call(&self, position: u32) -> Option<&PastCall> {
         self.calls.get(&position)
+    }
+
+    pub(crate) fn wait(&self, position: u32) -> Option<&PastWait> {
+        self.waits.get(&position)
     }
 
     pub(crate) fn next_settled(&mut self) -> Option<(u32, Settlement)> {
@@ -94,8 +103,42 @@ impl History {
             ApprovalReason::Repeats(from) | ApprovalReason::CarriedOver { from, .. } => {
                 asked.repeats = Some(from.clone());
             }
-            ApprovalReason::Policy | ApprovalReason::Changed(_) => {}
+            ApprovalReason::Policy | ApprovalReason::Changed(_) | ApprovalReason::NotInParent => {}
         }
+    }
+
+    /// Takes in one event of the wait at `position`; how and when it ended, if it did.
+    fn fold_wait(
+        &mut self,
+        position: u32,
+        at: WallMs,
+        event: &WaitEvent,
+    ) -> Option<(WallMs, Ending)> {
+        if let Some(request) = requested(event) {
+            let wake_at = match event {
+                WaitEvent::TimerSet { wake_at, .. } => Some(*wake_at),
+                WaitEvent::SignalAwaited { wake_at, .. } => *wake_at,
+                WaitEvent::TimerFired { .. } | WaitEvent::SignalReceived { .. } => None,
+            };
+            let wait = PastWait {
+                request,
+                wake_at,
+                ended: false,
+            };
+            self.waits.insert(position, wait);
+            return None;
+        }
+        // The store ends only a wait it has open.
+        let wait = self.waits.get_mut(&position)?;
+        wait.ended = true;
+        if let WaitEvent::SignalReceived { payload, .. } = event {
+            return Some((at, Ending::Signal(Some(*payload))));
+        }
+        let ending = match wait.request {
+            WaitRequest::Sleep { .. } => Ending::Slept,
+            WaitRequest::Signal { .. } => Ending::Signal(None),
+        };
+        Some((wait.wake_at.map_or(at, |due| due.max(at)), ending))
     }
 
     /// `None` when the run never asked about `content`.
@@ -103,9 +146,11 @@ impl History {
         self.asked.get(content)
     }
 
-    /// The highest issue position the log holds, 0 when it holds no call.
+    /// The highest issue position the log holds, 0 when it holds none.
     pub(crate) fn last_position(&self) -> u32 {
-        self.calls.last_key_value().map_or(0, |(last, _)| *last)
+        let call = self.calls.last_key_value().map(|(last, _)| *last);
+        let wait = self.waits.last_key_value().map(|(last, _)| *last);
+        call.max(wait).unwrap_or(0)
     }
 }
 
@@ -121,8 +166,16 @@ impl Gateway {
         let mut history = History::default();
         let mut endings: BTreeMap<u32, (Seq, WallMs, CallId, Ending)> = BTreeMap::new();
         for event in events {
-            let Body::Effect(effect) = &event.body else {
-                continue;
+            let effect = match &event.body {
+                Body::Effect(effect) => effect,
+                Body::Wait(wait) => {
+                    let id = position(wait.call()).ok_or_else(corrupt)?;
+                    if let Some((at, ending)) = history.fold_wait(id, event.at, wait) {
+                        endings.insert(id, (event.seq, at, wait.call().clone(), ending));
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             let id = position(effect.call()).ok_or_else(corrupt)?;
             if let Some((step, content)) = self.identity(effect) {
@@ -159,7 +212,7 @@ impl Gateway {
                     call.asked = Some((*class, *schema));
                     history.ask(call.content, reason);
                     match reason {
-                        ApprovalReason::Policy => {}
+                        ApprovalReason::Policy | ApprovalReason::NotInParent => {}
                         ApprovalReason::Repeats(earlier) => call.repeats = Some(earlier.clone()),
                         ApprovalReason::Changed(changed) => call.attempt = Some(changed.attempt),
                         ApprovalReason::CarriedOver { from, attempt } => {
@@ -250,6 +303,8 @@ impl Gateway {
         ending: Ending,
     ) -> Result<Delivered, GatewayError> {
         Ok(match ending {
+            Ending::Slept => slept(call),
+            Ending::Signal(payload) => self.received(run, call, payload)?,
             Ending::Outcome(Outcome::Ok(blob) | Outcome::DryRun(blob), _)
             | Ending::ResolvedDone(blob) => Delivered::Ok {
                 call,
