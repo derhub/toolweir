@@ -1,7 +1,7 @@
-//! Connect, list, and call one stdio server. Adapted from the legacy pool's connect and
-//! call (`src/upstream/mod.rs` `connect_stdio`, `invoke_client_tool`), with errors typed
-//! by phase: only spawn and connect fail as `NotSent`.
+//! Connect to, list, and call one server, with errors typed by phase: only what happens
+//! before the `tools/call` request is written fails as `NotSent` or `NeedsAuth`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use rmcp::ServiceExt;
@@ -9,15 +9,21 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, GetPromptRequestParams, GetPromptResponse,
     ReadResourceRequestParams, ReadResourceResponse,
 };
-use rmcp::service::{RoleClient, RunningService, ServiceError};
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError};
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tw_model::{SchemaHash, ServerName, Target, UnknownCause};
+use tw_secrets::{Scrubber, Vault};
 
-use crate::config::ServerConfig;
+use crate::config::{Endpoint, HttpServer, ServerConfig, StdioServer};
+use crate::http::{self, Refused};
+use crate::oauth::{self, Login, Logins};
 use crate::transport::{ListError, SendError, child_command, scrub};
+
+/// Said instead of asking for a login, which such a server does not use.
+const HEADER_REFUSED: &str = "it refused the authorization its headers set in servers.toml";
 
 /// The configured upstream servers.
 #[derive(Debug, Clone, Default)]
@@ -38,33 +44,161 @@ impl Upstream {
         self.servers.get(name)
     }
 
-    /// Spawns the server and runs the MCP handshake, bounded by its call timeout. Every
-    /// failure here happens before any `tools/call` is written, so it is `NotSent`.
-    pub async fn connect(&self, name: &ServerName) -> Result<Connection, SendError> {
+    /// Reaches the server and runs the MCP handshake, bounded by its call timeout. Every
+    /// failure here happens before any `tools/call` is written, so it is `NotSent`, or
+    /// `NeedsAuth` when only a login helps. Credentials used on the way are in `scrubber`
+    /// before the server sees them.
+    pub async fn connect(
+        &self,
+        name: &ServerName,
+        vault: &Vault,
+        scrubber: &RefCell<Scrubber>,
+    ) -> Result<Connection, SendError> {
         let config = self
             .servers
             .get(name)
             .ok_or_else(|| SendError::NotSent(format!("unknown upstream server {name}")))?;
-        let not_sent = |reason: String| {
-            SendError::NotSent(format!(
-                "failed to connect to upstream server {name}: {}",
-                scrub(config, &reason)
-            ))
+        let link = Link { name, config };
+        match &config.endpoint {
+            Endpoint::Stdio(server) => {
+                let service = link.spawn(server).await?;
+                Ok(link.connection(service, None))
+            }
+            Endpoint::Http(server) => link.log_in(server, vault, scrubber).await,
+        }
+    }
+
+    /// What a request to `name` reaches, to be compared before it is sent again: over
+    /// `conn` when it is open, else over a connection made now. `None` when unknown. Holds
+    /// credentials.
+    pub fn identity(
+        &self,
+        name: &ServerName,
+        vault: &Vault,
+        conn: Option<&Connection>,
+    ) -> Option<Value> {
+        let config = self.server(name)?;
+        let login = match (conn.filter(|conn| !conn.is_closed()), &config.endpoint) {
+            (_, Endpoint::Stdio(_)) => None,
+            (Some(open), _) => open.login.as_ref().map(|login| login.id.clone()),
+            (None, Endpoint::Http(_)) => self.login_id(name, vault).ok()?,
         };
+        config.identity(login.as_deref())
+    }
+
+    /// The id of the stored login a connection to `name` uses: another one after each `tw
+    /// oauth login`, the same after a refresh. `None` when its headers take the place of one.
+    pub fn login_id(&self, name: &ServerName, vault: &Vault) -> Result<Option<String>, String> {
+        let Some(Endpoint::Http(server)) = self.server(name).map(|config| &config.endpoint) else {
+            return Ok(None);
+        };
+        if server.sets_authorization() {
+            return Ok(None);
+        }
+        let login = oauth::stored(vault, name)?.filter(|login| login.is_for(server));
+        Ok(login.map(|login| login.id))
+    }
+}
+
+/// One server being connected to.
+struct Link<'a> {
+    name: &'a ServerName,
+    config: &'a ServerConfig,
+}
+
+impl Link<'_> {
+    async fn spawn(&self, server: &StdioServer) -> Result<Session, SendError> {
         // stderr goes nowhere: an upstream could otherwise write terminal escapes or a
         // fake approval prompt into tw's terminal. Null cannot fill and block the child.
-        let (transport, _) = TokioChildProcess::builder(session_command(config))
+        let (transport, _) = TokioChildProcess::builder(session_command(server))
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|err| not_sent(err.to_string()))?;
-        let service = tokio::time::timeout(config.call_timeout(), ().serve(transport))
+            .map_err(|err| self.not_sent(&err.to_string()))?;
+        self.handshake(().serve(transport)).await
+    }
+
+    /// Connects with the stored login, if any. A server that refuses one that looked good
+    /// gets a refreshed one, once.
+    async fn log_in(
+        &self,
+        server: &HttpServer,
+        vault: &Vault,
+        scrubber: &RefCell<Scrubber>,
+    ) -> Result<Connection, SendError> {
+        for value in server.headers.values() {
+            // The token of `Bearer <token>` may come back alone.
+            let last = value.rsplit(' ').next().unwrap_or(value);
+            let mut scrubber = scrubber.borrow_mut();
+            scrubber.add(value);
+            scrubber.add(last);
+        }
+        let logins = Logins {
+            server: self.name,
+            config: server,
+            vault,
+            scrubber,
+            timeout: self.config.call_timeout(),
+        };
+        let mut refused = None;
+        loop {
+            let login = if server.sets_authorization() {
+                None
+            } else {
+                logins.current(refused.as_ref()).await?
+            };
+            let token = login.as_ref().map(|login| login.tokens.access.as_str());
+            let (transport, wants_login) =
+                http::transport(server, token, self.config.call_timeout())
+                    .map_err(|reason| self.not_sent(&reason))?;
+            match self.handshake(().serve(transport)).await {
+                Ok(service) => {
+                    let mut conn = self.connection(service, login);
+                    conn.refused = wants_login;
+                    return Ok(conn);
+                }
+                Err(_) if wants_login.get() && login.is_some() && refused.is_none() => {
+                    refused = login;
+                }
+                Err(_) if wants_login.get() && server.sets_authorization() => {
+                    return Err(self.not_sent(HEADER_REFUSED));
+                }
+                Err(_) if wants_login.get() => return Err(logins.needs_auth()),
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn handshake(
+        &self,
+        serving: impl Future<Output = Result<Session, ClientInitializeError>>,
+    ) -> Result<Session, SendError> {
+        tokio::time::timeout(self.config.call_timeout(), serving)
             .await
-            .map_err(|_| not_sent(format!("timed out after {}ms", config.call_timeout_ms)))?
-            .map_err(|err| not_sent(err.to_string()))?;
-        Ok(Connection {
+            .map_err(|_| {
+                self.not_sent(&format!(
+                    "timed out after {}ms",
+                    self.config.call_timeout_ms
+                ))
+            })?
+            .map_err(|err| self.not_sent(&err.to_string()))
+    }
+
+    fn connection(&self, service: Session, login: Option<Login>) -> Connection {
+        Connection {
             service,
-            config: config.clone(),
-        })
+            name: self.name.clone(),
+            config: self.config.clone(),
+            login,
+            refused: Refused::default(),
+        }
+    }
+
+    fn not_sent(&self, reason: &str) -> SendError {
+        SendError::NotSent(format!(
+            "failed to connect to upstream server {}: {}",
+            self.name,
+            scrub(self.config, reason)
+        ))
     }
 }
 
@@ -82,21 +216,30 @@ pub struct ToolInfo {
 /// What the server answered to one request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallReply {
-    /// `isError`, a JSON-RPC error, or a reply shape this client does not drive; the
-    /// server answered, so the call may still have changed state.
+    /// `isError`, a JSON-RPC error, or a request for input, which this client does not
+    /// drive; the server answered, so the call may still have changed state.
     pub is_error: bool,
     pub result: Value,
 }
 
-/// One live session with a server; dropping it stops the child.
+type Session = RunningService<RoleClient, ()>;
+
+/// One live session with a server; dropping it ends the session and stops a child.
 pub struct Connection {
-    service: RunningService<RoleClient, ()>,
+    service: Session,
+    name: ServerName,
     config: ServerConfig,
+    login: Option<Login>,
+    refused: Refused,
 }
 
 impl Connection {
+    /// Also once its token is stale: a call would be refused, and then has no known
+    /// outcome. A new connection refreshes it first.
     pub fn is_closed(&self) -> bool {
-        self.service.is_closed() || self.service.is_transport_closed()
+        self.service.is_closed()
+            || self.service.is_transport_closed()
+            || self.login.as_ref().is_some_and(|l| l.tokens.are_stale())
     }
 
     pub async fn list_tools(&self) -> Result<Vec<ToolInfo>, ListError> {
@@ -104,9 +247,18 @@ impl Connection {
             tokio::time::timeout(self.config.call_timeout(), self.service.list_all_tools())
                 .await
                 .map_err(|_| {
-                    ListError(format!("timed out after {}ms", self.config.call_timeout_ms))
+                    ListError::Failed(format!("timed out after {}ms", self.config.call_timeout_ms))
                 })?
-                .map_err(|err| ListError(scrub(&self.config, &err.to_string())))?;
+                .map_err(|err| match &self.config.endpoint {
+                    Endpoint::Http(server) if self.refused.get() => {
+                        if server.sets_authorization() {
+                            ListError::Failed(HEADER_REFUSED.to_owned())
+                        } else {
+                            ListError::NeedsAuth(self.name.clone())
+                        }
+                    }
+                    _ => ListError::Failed(self.scrubbed(&err.to_string())),
+                })?;
         Ok(listed
             .into_iter()
             .map(|tool| {
@@ -135,7 +287,7 @@ impl Connection {
             // Nothing is written to a transport already known to be closed.
             return Err(SendError::NotSent(format!(
                 "connection to {} closed before the call",
-                self.config.command
+                self.name
             )));
         }
         let answered = tokio::time::timeout(self.config.call_timeout(), self.request(target, args))
@@ -146,6 +298,9 @@ impl Connection {
             })?;
         match answered {
             Ok(reply) => reply,
+            // Only ever the server's own words: `http.rs` stops the one error rmcp makes up
+            // for a request it sent and that looks like this one, and for a `tools/call`
+            // also what came with a failed HTTP status.
             Err(ServiceError::McpError(error)) => Ok(CallReply {
                 is_error: true,
                 result: json!({ "error": error }),
@@ -154,9 +309,15 @@ impl Connection {
             // nothing about whether the server applied it.
             Err(other) => Err(SendError::Unknown {
                 cause: UnknownCause::TransportLost,
-                detail: scrub(&self.config, &other.to_string()),
+                detail: self.scrubbed(&other.to_string()),
             }),
         }
+    }
+
+    /// Error text without the configured values and the token of this connection.
+    fn scrubbed(&self, text: &str) -> String {
+        let tokens = self.login.iter().map(|login| login.tokens.access.as_str());
+        scrub(&self.config, &Scrubber::new(tokens).scrub_str(text))
     }
 
     async fn request(
@@ -173,16 +334,17 @@ impl Connection {
                     CallToolResponse::Complete(result) => {
                         reply(result.is_error == Some(true), &result)
                     }
-                    CallToolResponse::InputRequired(_) => Ok(unsupported("input_required")),
-                    CallToolResponse::Task(_) => Ok(unsupported("task")),
-                    _ => Ok(unsupported("non-final")),
+                    CallToolResponse::InputRequired(_) => Ok(input_required()),
+                    // The server took the call and goes on with it.
+                    CallToolResponse::Task(_) => Err(unfinished("task")),
+                    _ => Err(unfinished("non-final")),
                 }
             }
             Target::Resource { uri, .. } => {
                 let params = ReadResourceRequestParams::new(uri.as_str());
                 match self.service.read_resource_once(params).await? {
                     ReadResourceResponse::Complete(result) => reply(false, &result),
-                    _ => Ok(unsupported("input_required")),
+                    _ => Ok(input_required()),
                 }
             }
             Target::Prompt { prompt, .. } => {
@@ -190,7 +352,7 @@ impl Connection {
                     GetPromptRequestParams::new(prompt.as_str()).with_arguments(args.clone());
                 match self.service.get_prompt_once(params).await? {
                     GetPromptResponse::Complete(result) => reply(false, &result),
-                    _ => Ok(unsupported("input_required")),
+                    _ => Ok(input_required()),
                 }
             }
         })
@@ -205,18 +367,25 @@ fn reply(is_error: bool, result: &impl Serialize) -> Result<CallReply, SendError
     Ok(CallReply { is_error, result })
 }
 
-fn unsupported(kind: &str) -> CallReply {
+fn input_required() -> CallReply {
     CallReply {
         is_error: true,
-        result: json!({ "error": format!("upstream replied with a {kind} result, which tw does not drive") }),
+        result: json!({ "error": "upstream replied with an input_required result, which tw does not drive" }),
+    }
+}
+
+fn unfinished(kind: &str) -> SendError {
+    SendError::Unknown {
+        cause: UnknownCause::TransportLost,
+        detail: format!("upstream replied with a {kind} result, which tw does not drive"),
     }
 }
 
 /// The child runs in a session of its own, so it has no controlling terminal and
 /// cannot open `/dev/tty` to fake a prompt or read keystrokes. The session leader also
 /// leads its process group, which rmcp's kill on drop still stops as a whole.
-fn session_command(config: &ServerConfig) -> CommandWrap {
-    let mut command = CommandWrap::from(child_command(config));
+fn session_command(server: &StdioServer) -> CommandWrap {
+    let mut command = CommandWrap::from(child_command(server));
     #[cfg(unix)]
     command.wrap(rmcp::transport::child_process::process_wrap::tokio::ProcessSession);
     command
@@ -228,17 +397,17 @@ mod tests {
     use tokio::io::AsyncReadExt;
 
     use super::*;
-    use crate::config::ServersFile;
 
     #[tokio::test]
     async fn child_leads_its_own_session() {
-        let mut file = ServersFile::parse(
-            "[servers.s]\ntransport = \"stdio\"\ncommand = \"python3\"\n\
-             args = [\"-c\", \"import os; print(os.getsid(0) == os.getpid())\"]\n",
-        )
-        .unwrap();
-        let config = file.servers.pop_first().unwrap().1;
-        let mut command = session_command(&config);
+        let server = StdioServer {
+            command: "python3".to_owned(),
+            args: ["-c", "import os; print(os.getsid(0) == os.getpid())"]
+                .map(str::to_owned)
+                .to_vec(),
+            env: BTreeMap::new(),
+        };
+        let mut command = session_command(&server);
         command.command_mut().stdout(std::process::Stdio::piped());
 
         let mut child = command.spawn().unwrap();

@@ -16,7 +16,7 @@ use tw_model::{
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
 use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
-use tw_upstream::{CallReply, Connection, SendError, ServerConfig};
+use tw_upstream::{CallReply, Connection, Endpoint, ListError, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
 use crate::fork::{EndedAt, ForkMatch};
@@ -32,6 +32,8 @@ use crate::{
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// Refuses a tool whose server could not be reached or listed.
 pub(crate) const UNLISTED_RULE: &str = "upstream:unlisted";
+/// Refuses a call to a server that wants a login; a run that suspends waits for one instead.
+pub const NEEDS_AUTH_RULE: &str = "upstream:needs_auth";
 /// How long a write of another run with the same content needs approval to be sent again.
 const REPEAT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -184,7 +186,19 @@ enum Failure {
 }
 
 /// What the server lists for a target before a call to it is decided.
-pub(crate) type Listing = (Option<Connection>, SchemaHash, Annotations);
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matched once per call and never collected"
+)]
+pub(crate) enum Listing {
+    /// Over this connection, if there is one yet.
+    Found(Option<Connection>, SchemaHash, Annotations),
+    /// The server answered and has no such tool.
+    Absent,
+    /// The server could not be reached or listed.
+    Unlisted,
+    NeedsAuth,
+}
 
 impl From<SendError> for Failure {
     fn from(err: SendError) -> Self {
@@ -368,7 +382,13 @@ impl Gateway {
             slot,
         } = match self.admit(&issued.target, &issued.args).await? {
             Ok(admitted) => admitted,
-            Err(rule) => return self.deny(run, &issued, rule),
+            Err(rule) => {
+                let waits = run.suspends && rule == NEEDS_AUTH_RULE;
+                return match issued.target.server().filter(|_| waits) {
+                    Some(server) => Ok(self.needs_auth(&issued, server)),
+                    None => self.deny(run, &issued, rule),
+                };
+            }
         };
         let by = issued.by.as_deref();
         let asked_by_policy = decision == Decision::Approve;
@@ -585,13 +605,24 @@ impl Gateway {
         let Some(config) = self.upstream.server(server).cloned() else {
             return Ok(Err("upstream:unknown_server"));
         };
-        let Some((conn, schema, annotations)) = self.listing(target).await else {
-            return Ok(Err("upstream:unknown_tool"));
+        let unlisted = || (None, SchemaHash::UNLISTED, Annotations::default());
+        let ((conn, schema, annotations), refusal) = match self.listing(target).await {
+            Listing::Found(conn, schema, annotations) => ((conn, schema, annotations), None),
+            Listing::Absent => return Ok(Err("upstream:unknown_tool")),
+            Listing::Unlisted => (unlisted(), Some(UNLISTED_RULE)),
+            Listing::NeedsAuth => (unlisted(), Some(NEEDS_AUTH_RULE)),
         };
         let Classification { class, decision } =
             classify(&self.policy, target, &schema, &annotations);
         if decision == Decision::Deny {
             return Ok(Err("policy:deny"));
+        }
+        // A send needs a fresh listing equal to the one decided on, so a tool that could
+        // not be listed can never be sent. A denial holds for every schema; what follows
+        // depends on the real one and would refuse for good a call that can be sent once
+        // the server lists it.
+        if let Some(rule) = refusal {
+            return Ok(Err(rule));
         }
         // Checked before `Intended`: a refusal after the commit would leave a reserved
         // row and an intent recovery marks `Unknown` for a call never sent.
@@ -600,11 +631,6 @@ impl Gateway {
         };
         if disallowed_secret(&self.policy, target, &schema, &secrets).is_some() {
             return Ok(Err("secret:not_allowed"));
-        }
-        // A send needs a fresh listing equal to the one decided on, so a tool that could
-        // not be listed can never be sent; refuse it before anyone is asked.
-        if matches!(target, Target::Tool { .. }) && schema == SchemaHash::UNLISTED {
-            return Ok(Err(UNLISTED_RULE));
         }
         let slot = self
             .policy
@@ -700,19 +726,61 @@ impl Gateway {
 
     /// Lists the server to classify a tool. A server that cannot be reached or listed
     /// leaves the tool unlisted, which `settle` refuses. Resources and prompts have no
-    /// schema to classify by. `None`: the server answered and has no such tool.
-    pub(crate) async fn listing(&self, target: &Target) -> Option<Listing> {
-        let unlisted = Some((None, SchemaHash::UNLISTED, Annotations::default()));
-        let Target::Tool { server, tool } = target else {
-            return unlisted;
+    /// schema to classify by; of a server that may want a login that is found out here, so
+    /// the call can wait for it.
+    pub(crate) async fn listing(&self, target: &Target) -> Listing {
+        let (server, tool) = match target {
+            Target::Tool { server, tool } => (server, tool),
+            Target::Fs { .. } => return Listing::Unlisted,
+            Target::Resource { server, .. } | Target::Prompt { server, .. } => {
+                let config = self.upstream.server(server);
+                let is_http = config.is_some_and(|it| matches!(it.endpoint, Endpoint::Http(_)));
+                let conn = if is_http {
+                    match self.connect(server).await {
+                        Err(SendError::NeedsAuth(_)) => return Listing::NeedsAuth,
+                        // The send tries again, and logs why it cannot connect.
+                        conn => conn.ok(),
+                    }
+                } else {
+                    None
+                };
+                return Listing::Found(conn, SchemaHash::UNLISTED, Annotations::default());
+            }
         };
-        let Ok(conn) = self.upstream.connect(server).await else {
-            return unlisted;
+        let conn = match self.connect(server).await {
+            Ok(conn) => conn,
+            Err(SendError::NeedsAuth(_)) => return Listing::NeedsAuth,
+            Err(_) => return Listing::Unlisted,
         };
         match listed(&conn, tool).await {
-            Ok(Some((schema, annotations))) => Some((Some(conn), schema, annotations)),
-            Ok(None) => None,
-            Err(_) => unlisted,
+            Ok(Some((schema, annotations))) => Listing::Found(Some(conn), schema, annotations),
+            Ok(None) => Listing::Absent,
+            Err(ListError::NeedsAuth(_)) => Listing::NeedsAuth,
+            Err(ListError::Failed(_)) => Listing::Unlisted,
+        }
+    }
+
+    pub(crate) async fn connect(&self, server: &ServerName) -> Result<Connection, SendError> {
+        self.upstream
+            .connect(server, &self.vault, &self.scrubber)
+            .await
+    }
+
+    /// The id of the stored login to `server`; `None` also when the vault cannot be read.
+    pub(crate) fn login_id(&self, server: &ServerName) -> Option<String> {
+        self.upstream.login_id(server, &self.vault).ok().flatten()
+    }
+
+    /// The call waits for a login. Nothing is logged, so a resume issues it anew.
+    fn needs_auth(&self, issued: &IssuedCall, server: &ServerName) -> Settlement {
+        let delivered = Delivered::NeedsAuth {
+            call: issued.call.clone(),
+            server: server.clone(),
+            login: self.login_id(server),
+        };
+        Settlement {
+            at: now(),
+            delivered,
         }
     }
 
@@ -849,7 +917,7 @@ impl Gateway {
                     .borrow_mut()
                     .heartbeat(run, &self.owner, epoch, now(), ttl)?;
             }
-            let binding = self.bind(intent, config);
+            let binding = self.bind(intent, conn.as_ref());
             let digest = match &binding {
                 Binding::Bound { digest, .. } => *digest,
                 Binding::Failed(_) => None,
@@ -896,6 +964,14 @@ impl Gateway {
                     }
                     last = Some(settled);
                     break;
+                }
+                // Not a breaker failure, and a retry finds no login either.
+                Err(Failure::Send(err @ SendError::NeedsAuth(_))) => {
+                    *conn = None;
+                    let reason = err.to_string();
+                    return self
+                        .not_sent(run, epoch, intent, reason, false)
+                        .map(Sent::Settled);
                 }
                 Err(Failure::Send(SendError::NotSent(reason))) => {
                     *conn = None;
@@ -963,9 +1039,10 @@ impl Gateway {
     }
 
     /// Resolves every handle in `args`. The values join the scrubber before anything
-    /// can come back carrying them. The upstream key goes in last, so it is never logged as
+    /// can come back carrying them. The digest is of what a send over `conn`, or over a new
+    /// connection, reaches. The upstream key goes in last, so it is never logged as
     /// an argument.
-    pub(crate) fn bind(&self, intent: &Intent, config: &ServerConfig) -> Binding {
+    pub(crate) fn bind(&self, intent: &Intent, conn: Option<&Connection>) -> Binding {
         match self.vault.bind(&intent.args) {
             Ok(mut bound) => {
                 for value in &bound.values {
@@ -983,7 +1060,10 @@ impl Gateway {
                     }
                 }
                 let digest = (intent.upstream_key.is_some() && !bound.has_placeholder)
-                    .then(|| config.identity())
+                    .then(|| {
+                        let server = intent.target.server()?;
+                        self.upstream.identity(server, &self.vault, conn)
+                    })
                     .flatten()
                     .map(|server| SendDigest::compute(&self.key, &server, &bound.args));
                 Binding::Bound {
@@ -1018,7 +1098,7 @@ impl Gateway {
             let reason = format!("{} is on no server", intent.target);
             return Err(SendError::NotSent(reason).into());
         };
-        let fresh = self.upstream.connect(server).await?;
+        let fresh = self.connect(server).await?;
         let Target::Tool { tool, .. } = &intent.target else {
             return Ok(fresh);
         };
@@ -1028,6 +1108,7 @@ impl Gateway {
                 "{} changed since it was classified; nothing was sent",
                 intent.target
             ))),
+            Err(ListError::NeedsAuth(server)) => Err(SendError::NeedsAuth(server).into()),
             Err(err) => Err(Failure::Changed(format!(
                 "{} could not be re-listed after reconnect ({err}); nothing was sent",
                 intent.target
@@ -1098,7 +1179,7 @@ fn backoff(config: &ServerConfig, attempt: u32) -> Duration {
 pub(crate) async fn listed(
     conn: &Connection,
     tool: &ToolName,
-) -> Result<Option<(SchemaHash, Annotations)>, tw_upstream::ListError> {
+) -> Result<Option<(SchemaHash, Annotations)>, ListError> {
     Ok(conn
         .list_tools()
         .await?

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::class::{Class, Outcome, UnknownCause};
 use crate::fork::ForkOrigin;
 use crate::ids::{
-    BlobRef, CallId, LineageId, RuleId, RunId, ScriptName, Seq, SignalId, SignalName, Target,
-    WallMs,
+    BlobRef, CallId, LineageId, RuleId, RunId, ScriptName, Seq, ServerName, SignalId, SignalName,
+    Target, WallMs,
 };
 use crate::keys::{
     ArgsDigest, ContentKey, EffectKey, ModuleHash, PolicyHash, ReviewHash, SchemaHash, ScriptHash,
@@ -88,6 +88,14 @@ pub enum Waiting {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake_at: Option<WallMs>,
     },
+    /// `tw oauth login` to the server of this call, of which nothing is logged.
+    Auth {
+        call: CallId,
+        server: ServerName,
+        /// The id of the login the server refused; `None` when there was none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+    },
 }
 
 impl Waiting {
@@ -96,7 +104,8 @@ impl Waiting {
             Self::Approval(call)
             | Self::Resolution(call)
             | Self::Timer { call, .. }
-            | Self::Signal { call, .. } => call,
+            | Self::Signal { call, .. }
+            | Self::Auth { call, .. } => call,
         }
     }
 }

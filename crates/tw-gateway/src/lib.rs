@@ -32,8 +32,8 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
     BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode,
-    ReviewHash, RuleId, RunId, ScriptName, Seed, SignalName, StepAssigner, StepLabel, Target,
-    UnknownCause, WallMs,
+    ReviewHash, RuleId, RunId, ScriptName, Seed, ServerName, SignalName, StepAssigner, StepLabel,
+    Target, UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
@@ -44,15 +44,15 @@ pub use approval::PendingApproval;
 pub use catalog::{Catalog, CatalogTool};
 pub use fork::{Choice, EndedAt, ForkRequest, ForkedRun};
 pub use fs::OwnPaths;
-pub use invoke::{Issue, IssuedCall};
+pub use invoke::{Issue, IssuedCall, NEEDS_AUTH_RULE};
 pub use recover::Recovered;
 pub use resolve::{Unchecked, Verdict};
 pub use review::{IssuedScript, Reviewed, RunningScript, ScriptRequest, StartedScript};
 pub use saga::{Left, Rollback, RollbackRequest, Stuck};
 pub use scheduler::Standing;
 pub use script::ResumedRun;
-pub use tw_store::Queued;
-pub use tw_upstream::{ConfigError, ServerConfig, ServersFile};
+pub use tw_store::{Purged, Queued};
+pub use tw_upstream::{ConfigError, Endpoint, LoginError, ServerConfig, ServersFile};
 pub use waits::{IssuedWait, OpenWait, WaitRequest, waiting_for};
 
 /// Lease time past the call timeout, so a live holder never loses its run mid-call.
@@ -76,7 +76,7 @@ pub enum GatewayError {
     RunBusy(RunId),
     #[error("run {run}: blob {blob} is missing")]
     MissingBlob { run: RunId, blob: i64 },
-    #[error("run {run}: blob {blob} was shredded")]
+    #[error("retention deleted the payloads of run {run}")]
     ShreddedBlob { run: RunId, blob: i64 },
     #[error("run {run} cannot be replayed: {reason}")]
     NotReplayable { run: RunId, reason: &'static str },
@@ -187,6 +187,14 @@ pub enum Delivered {
     /// A script run needs the user's decision before this call may be sent.
     AwaitingApproval {
         call: CallId,
+    },
+    /// A script run needs the user to log in to `server` before this call may be sent. Not
+    /// logged: a resume issues the call again.
+    NeedsAuth {
+        call: CallId,
+        server: ServerName,
+        /// The id of the login that was refused, if there was one.
+        login: Option<String>,
     },
     /// The lineage already holds this step's effect key; nothing was sent.
     DuplicateBlocked {
@@ -305,6 +313,11 @@ impl Gateway {
 
     pub fn vault(&self) -> &Vault {
         &self.vault
+    }
+
+    /// Deletes what the retention periods no longer keep, in every run.
+    pub fn purge(&self) -> Result<Purged, GatewayError> {
+        Ok(self.store.borrow_mut().purge(now())?)
     }
 
     /// Starts a run of the one-line script `tw.call(t, a)`. It records no guest module,
@@ -481,6 +494,18 @@ impl Gateway {
             None => Err(GatewayError::MissingBlob { run, blob: id }),
         }
     }
+}
+
+/// Logs in to `server` and stores the login in `vault`; `announce` gets the URL the user has
+/// to open. Reads and logs no run, so it needs no [`Gateway`].
+pub async fn login(
+    servers: ServersFile,
+    server: &ServerName,
+    vault: &Vault,
+    announce: impl FnOnce(&str),
+) -> Result<(), LoginError> {
+    let upstream = Upstream::new(servers.servers);
+    upstream.login(server, vault, announce).await
 }
 
 /// The script every `tw call` run records.

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tw_model::{DigestKey, HandleError, MasterKey, SecretName, map_handles};
+use tw_model::{DigestKey, HandleError, MasterKey, SecretName, ServerName, map_handles};
 use zeroize::Zeroizing;
 
 use crate::scrub::MIN_SECRET_LEN;
@@ -22,6 +22,8 @@ use crate::varlock::{VarlockSource, valid_var};
 const KEY_SERVICE: &str = "toolweir.tw";
 /// Keychain service of secret values; the account is the secret's name.
 const SECRET_SERVICE: &str = "toolweir.tw.secret";
+/// Keychain service of OAuth logins; the account is the upstream server's name.
+const LOGIN_SERVICE: &str = "toolweir.tw.oauth";
 /// Key entries are `<kind>:<store id>`: each store has its own keys, so two homes never
 /// share or overwrite one.
 const MASTER_KEY: &str = "master-key";
@@ -324,24 +326,40 @@ impl Vault {
     }
 
     fn lock_file(&self) -> Result<File, VaultError> {
-        let io = |source| VaultError::Io {
+        let file = open_lock(&self.lock)?;
+        file.lock().map_err(|source| VaultError::Io {
             path: self.lock.clone(),
             source,
-        };
-        if let Some(parent) = self.lock.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let mut dir = fs::DirBuilder::new();
-            dir.recursive(true);
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
-            dir.create(parent).map_err(io)?;
-        }
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let file = options.open(&self.lock).map_err(io)?;
-        file.lock().map_err(io)?;
+        })?;
         Ok(file)
+    }
+
+    /// What [`Self::set_login`] stored for `server`.
+    pub fn login(&self, server: &ServerName) -> Result<Option<SecretValue>, VaultError> {
+        let Some(bytes) = self.store.get(LOGIN_SERVICE, server.as_str())? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes.to_vec())
+            .map(|text| Some(SecretValue::new(text)))
+            .map_err(|_| VaultError::Keychain(format!("the login to {server} is not UTF-8")))
+    }
+
+    /// Replaces the login to `server`. The caller holds its lock.
+    pub fn set_login(&self, server: &ServerName, login: &SecretValue) -> Result<(), VaultError> {
+        self.store
+            .set(LOGIN_SERVICE, server.as_str(), login.expose().as_bytes())
+    }
+
+    /// The lock that serializes changes of the login to `server` across processes; `None`
+    /// while someone else holds it. Never waits: two tasks of one thread may want it.
+    pub fn try_lock_login(&self, server: &ServerName) -> Result<Option<File>, VaultError> {
+        let path = self.lock.with_file_name(format!("login-{server}.lock"));
+        let file = open_lock(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(source)) => Err(VaultError::Io { path, source }),
+        }
     }
 
     /// Stores `value` as secret `name` in the keychain.
@@ -435,6 +453,25 @@ impl Vault {
             has_placeholder,
         })
     }
+}
+
+fn open_lock(path: &Path) -> Result<File, VaultError> {
+    let io = |source| VaultError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut dir = fs::DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(parent).map_err(io)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map_err(io)
 }
 
 /// A value too short to scrub is never bound.

@@ -4056,13 +4056,24 @@ dependencies = [
 name = "tw-upstream"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.4.4",
+ "http",
+ "keyring-core",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "sse-stream",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml",
  "tw-model",
+ "tw-secrets",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,201 @@
+//! A server that wants a login, from `tw call`, `tw mcp`, `tw oauth login` and `tw resume`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+#[allow(dead_code)]
+#[path = "../../tw-upstream/tests/fixtures/mod.rs"]
+mod fixtures;
+
+use std::io::{BufRead, BufReader, Read};
+use std::process::Stdio;
+
+use common::*;
+use fixtures::{FakeHttp, browse};
+use serde_json::{Value, json};
+use tw_model::SchemaHash;
+
+const NOTE: &str = r#"
+    const { content } = await tw.call("notes.note", { text: "a" });
+    return content[0].text;
+"#;
+
+struct Notes {
+    home: Home,
+    fake: FakeHttp,
+    _dir: tempfile::TempDir,
+}
+
+impl Notes {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeHttp::start(dir.path(), "");
+        let home = Home::servers(&format!(
+            "[servers.notes]\ntransport = \"http\"\nurl = \"{}/mcp\"\n",
+            fake.url
+        ));
+        let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}});
+        let schema = SchemaHash::of_tool(None, &schema);
+        let policy = format!(
+            "[server.notes.tool.note]\nclass = \"write\"\ndecision = \"allow\"\nschema = \"{schema}\"\n"
+        );
+        std::fs::write(home.path().join("policy.toml"), policy).unwrap();
+        Self {
+            home,
+            fake,
+            _dir: dir,
+        }
+    }
+
+    /// What `tw oauth login notes` prints after the URL, which a browser opens.
+    fn login(&self) -> String {
+        let mut tw = self
+            .home
+            .command_for(&["oauth", "login", "notes"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(tw.stdout.take().unwrap());
+        let mut url = String::new();
+        out.read_line(&mut url).unwrap();
+        let opened = browse(url.trim()).wait().unwrap();
+        let mut rest = String::new();
+        out.read_to_string(&mut rest).unwrap();
+        assert!(opened.success() && tw.wait().unwrap().success(), "{url}");
+        rest
+    }
+}
+
+fn waiting(run: &Value) -> Value {
+    json!({
+        "run": run,
+        "status": "needs_auth",
+        "waitingFor": { "login": "notes" },
+        "writes": [],
+    })
+}
+
+fn bearer() -> Option<String> {
+    Some("Bearer access-token-1".to_owned())
+}
+
+#[test]
+fn a_script_goes_on_after_the_login_and_sends_its_write_once() {
+    let notes = Notes::new();
+    let mut mcp = notes.home.mcp(&[], &[]).initialize();
+    let asked = mcp.execute(NOTE);
+    let run = asked["run"].clone();
+    let again = mcp.call("execute", json!({ "run": run })).unwrap();
+    let shown = notes.home.tw(&["runs", "show", run.as_str().unwrap()]);
+
+    let said = notes.login();
+    let ended = mcp.call("execute", json!({ "run": run })).unwrap();
+    let ended: Value = serde_json::from_str(&ended).unwrap();
+
+    assert_eq!(
+        (
+            &asked,
+            serde_json::from_str::<Value>(&again).unwrap(),
+            field(&shown, "state"),
+            field(&shown, "server"),
+            said,
+        ),
+        (
+            &waiting(&run),
+            waiting(&run),
+            "needs_auth".to_owned(),
+            "notes".to_owned(),
+            "logged in to notes\n".to_owned(),
+        )
+    );
+    assert_eq!(
+        (ended, notes.fake.calls()),
+        (
+            json!({
+                "run": run,
+                "status": "completed",
+                "result": "a as [REDACTED] None",
+                "writes": [{ "step": "notes.note#0", "tool": "notes.note", "state": "done" }],
+            }),
+            vec![bearer()]
+        )
+    );
+}
+
+#[test]
+fn a_waiting_run_is_resumed_from_the_command_line() {
+    let notes = Notes::new();
+    let asked = notes.home.mcp(&[], &[]).initialize().execute(NOTE);
+    let run = asked["run"].as_str().unwrap();
+
+    let early = notes.home.tw(&["resume", run]);
+    notes.login();
+    let late = notes.home.tw(&["resume", run]);
+
+    assert_eq!(
+        (stdout(&early), stderr(&early), early.status.code()),
+        (
+            format!("needs_auth run={run} server=notes\n"),
+            format!("Log in with: tw oauth login notes, then run: tw resume {run}\n"),
+            Some(0),
+        )
+    );
+    assert_eq!(
+        (stdout(&late), notes.fake.calls()),
+        (
+            format!("completed run={run}\n\"a as [REDACTED] None\"\n"),
+            vec![bearer()]
+        )
+    );
+}
+
+#[test]
+fn a_single_call_is_denied_until_the_login() {
+    let notes = Notes::new();
+    let call = || notes.home.tw(&["call", "notes.note", r#"{"text":"a"}"#]);
+
+    let denied = call();
+    notes.login();
+    let sent = call();
+
+    assert_eq!(
+        (stdout(&denied), stderr(&denied), denied.status.code(),),
+        (
+            format!(
+                "denied run={} call=c-1 rule=upstream:needs_auth\n",
+                field(&denied, "run")
+            ),
+            "The server needs a login. Run: tw oauth login notes\n".to_owned(),
+            Some(1),
+        )
+    );
+    assert_eq!(
+        (sent.status.code(), notes.fake.calls()),
+        (Some(0), vec![bearer()])
+    );
+}
+
+#[test]
+fn a_login_that_cannot_be_made_is_an_error() {
+    let notes = Notes::new();
+    notes.fake.set_mode("no-pkce");
+
+    let unsafe_login = notes.home.tw(&["oauth", "login", "notes"]);
+    let unknown = notes.home.tw(&["oauth", "login", "other"]);
+
+    assert_eq!(
+        (
+            stderr(&unsafe_login),
+            unsafe_login.status.code(),
+            stderr(&unknown),
+            unknown.status.code()
+        ),
+        (
+            "tw: login to notes failed: the authorization server does not offer PKCE with S256\n"
+                .to_owned(),
+            Some(1),
+            "tw: login to other failed: no such server in servers.toml\n".to_owned(),
+            Some(1)
+        )
+    );
+}

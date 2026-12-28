@@ -8,6 +8,7 @@ mod ledger;
 mod limits;
 mod log;
 mod modules;
+mod retention;
 mod reviews;
 mod waits;
 
@@ -24,6 +25,7 @@ pub use lease::Epoch;
 pub use ledger::{EffectRow, EffectState, RepeatCheck};
 pub use limits::CircuitBreakerConfig;
 pub use log::{Appended, RunSummary};
+pub use retention::Purged;
 pub use reviews::StoredReview;
 pub use waits::{Queued, Signal};
 
@@ -32,8 +34,12 @@ pub use waits::{Queued, Signal};
 /// suspended and approval states to the projections, version 4 `superseded` and `dry_run`,
 /// version 5 `sleeping` and `awaiting_signal`. Version 6 adds reviewed scripts, whose events an
 /// older tw cannot read, and digests integers by all their digits; an older store that logged
-/// anything is refused.
-const SCHEMA_VERSION: i64 = 6;
+/// anything is refused. Version 7 adds runs that wait for a login and runs whose events retention
+/// deleted, which an older tw would take for runs that sent nothing; what version 6 logged
+/// means the same in it.
+const SCHEMA_VERSION: i64 = 7;
+/// First version whose log this tw reads.
+const LOG_VERSION: i64 = 6;
 /// First version whose blobs are sealed.
 const SEALED_VERSION: i64 = 2;
 /// Stamped into `PRAGMA application_id` ("TWE1"). The legacy toolweir database also
@@ -63,7 +69,7 @@ pub enum StoreError {
     )]
     SchemaTooNew { found: i64, supported: i64 },
     #[error(
-        "the store {path} was written by an older tw (schema {found}, this tw needs {SCHEMA_VERSION}) and holds runs. This tw compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the tw that wrote it, or move {path}, {path}-wal and {path}-shm away to start with an empty store, which does not know what was sent before"
+        "the store {path} was written by an older tw (schema {found}, this tw needs {LOG_VERSION}) and holds runs. This tw compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the tw that wrote it, or move {path}, {path}-wal and {path}-shm away to start with an empty store, which does not know what was sent before"
     )]
     Outdated { path: PathBuf, found: i64 },
     #[error("run {run} is leased by {owner} until {expires_at} ms")]
@@ -104,6 +110,10 @@ pub enum StoreError {
     },
     #[error("run {0} was shredded; its payloads cannot be read or added")]
     Shredded(RunId),
+    #[error(
+        "retention deleted the events of run {0}; it cannot be shown, resumed, forked, or rolled back"
+    )]
+    Purged(RunId),
     #[error("sealing a payload failed")]
     Seal,
     #[error("random source failed: {0}")]
@@ -267,8 +277,10 @@ impl Unkeyed {
                 [],
             )?;
         }
-        if version < SCHEMA_VERSION {
+        if version < LOG_VERSION {
             widen_states(&tx)?;
+        }
+        if version < SCHEMA_VERSION {
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -457,8 +469,8 @@ fn holds_log(conn: &Connection) -> Result<bool, rusqlite::Error> {
 }
 
 /// True for an empty database; refuses one stamped by another application (the legacy
-/// toolweir store included) or by a newer schema, and one of an older schema that logged
-/// anything.
+/// toolweir store included) or by a newer schema, and one of a schema before [`LOG_VERSION`] that
+/// logged anything.
 fn check_identity(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let application_id: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
@@ -477,7 +489,7 @@ fn check_identity(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
-    if !fresh && user_version < SCHEMA_VERSION && holds_log(conn)? {
+    if !fresh && user_version < LOG_VERSION && holds_log(conn)? {
         return Err(StoreError::Outdated {
             path: path.to_path_buf(),
             found: user_version,

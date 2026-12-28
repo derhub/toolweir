@@ -24,12 +24,12 @@ pub struct Catalog {
 }
 
 impl Gateway {
-    /// Lists every configured server. A denied tool is left out, so an agent never
-    /// learns of it.
+    /// Lists every configured server, with the secrets known by then scrubbed. A denied tool
+    /// is left out, so an agent never learns of it.
     pub async fn catalog(&self) -> Catalog {
         let mut catalog = Catalog::default();
         for server in self.upstream.names() {
-            let listed = match self.upstream.connect(server).await {
+            let listed = match self.connect(server).await {
                 Ok(conn) => conn.list_tools().await.map_err(|err| err.to_string()),
                 Err(err) => Err(err.to_string()),
             };
@@ -39,7 +39,9 @@ impl Gateway {
                         .into_iter()
                         .filter_map(|tool| self.visible(server, tool)),
                 ),
-                Err(reason) => catalog.unavailable.push((server.clone(), reason)),
+                Err(reason) => catalog
+                    .unavailable
+                    .push((server.clone(), self.scrubber.borrow().scrub_str(&reason))),
             }
         }
         catalog
@@ -57,11 +59,12 @@ impl Gateway {
             destructive_hint: info.destructive_hint,
         };
         let decision = classify(&self.policy, &target, &info.schema, &annotations).decision;
+        let scrubber = self.scrubber.borrow();
         (decision != Decision::Deny).then(|| CatalogTool {
             server: server.clone(),
             tool,
-            description: info.description,
-            input_schema: info.input_schema,
+            description: info.description.map(|text| scrubber.scrub_str(&text)),
+            input_schema: scrubber.scrub_json(&info.input_schema),
             decision,
         })
     }

@@ -13,7 +13,7 @@ use tw_policy::{
     Annotations, Probe, ToolPolicy, UpstreamKeySlot, classify, disallowed_secret, expand,
 };
 use tw_store::{Appended, CircuitBreakerConfig, Epoch, RepeatCheck, StoreError};
-use tw_upstream::{SendError, ServerConfig};
+use tw_upstream::{ListError, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
 use crate::invoke::{Binding, Intent, MAX_BACKOFF, UNLISTED_RULE, breaker_config, listed};
@@ -449,17 +449,30 @@ impl Gateway {
         // The upstream dedups per account: another server config or secret value may reach
         // one that never saw the key.
         let sent = intent.upstream_key.as_ref().and_then(|sent| sent.digest);
-        let args = match self.bind(intent, config) {
+        let args = match self.bind(intent, None) {
             Binding::Bound { args, digest } if digest.is_some() && digest == sent => args,
             Binding::Bound { .. } | Binding::Failed(_) => return Ok(Resend::NotResent),
         };
-        let Ok(conn) = self.upstream.connect(server).await else {
-            self.unanswered(server, config, silent)?;
-            return Ok(Resend::NotResent);
+        let conn = match self.connect(server).await {
+            Ok(conn) => conn,
+            Err(SendError::NeedsAuth(_)) => return Ok(Resend::NotResent),
+            Err(_) => {
+                self.unanswered(server, config, silent)?;
+                return Ok(Resend::NotResent);
+            }
         };
-        let Ok(tool) = listed(&conn, tool).await else {
-            self.unanswered(server, config, silent)?;
+        // The user may have logged in to another account while it was opened.
+        if !matches!(self.bind(intent, Some(&conn)), Binding::Bound { digest, .. } if digest == sent)
+        {
             return Ok(Resend::NotResent);
+        }
+        let tool = match listed(&conn, tool).await {
+            Ok(tool) => tool,
+            Err(ListError::NeedsAuth(_)) => return Ok(Resend::NotResent),
+            Err(ListError::Failed(_)) => {
+                self.unanswered(server, config, silent)?;
+                return Ok(Resend::NotResent);
+            }
         };
         let still_allowed = tool.is_some_and(|(schema, annotations)| {
             schema == intent.schema && self.still_agreed(events, intent, &annotations)
@@ -498,7 +511,7 @@ impl Gateway {
                 return Ok(Resend::Done(result));
             }
             Err(SendError::Unknown { cause, .. }) => cause,
-            Ok(_) | Err(SendError::NotSent(_)) => cause,
+            Ok(_) | Err(SendError::NotSent(_) | SendError::NeedsAuth(_)) => cause,
         };
         let unknown = EffectEvent::Unknown {
             call: intent.call.clone(),

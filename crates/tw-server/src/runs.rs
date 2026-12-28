@@ -101,6 +101,7 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
                     }
                     Waiting::Timer { .. } => "sleeping",
                     Waiting::Signal { .. } => "awaiting_signal",
+                    Waiting::Auth { .. } => "needs_auth",
                 }
             }
             Body::Effect(EffectEvent::Resolved { call, .. }) if unresolved == Some(call) => {
@@ -157,7 +158,7 @@ fn script_line(run: &ScriptRun) -> String {
     }
 }
 
-/// The signal and the time a suspended run waits for, as `runs show` prints them.
+/// The signal, time, or login a suspended run waits for, as `runs show` prints them.
 fn waits_until(waiting: &Waiting) -> String {
     match waiting {
         Waiting::Approval(_) | Waiting::Resolution(_) => String::new(),
@@ -166,6 +167,7 @@ fn waits_until(waiting: &Waiting) -> String {
             let until = wake_at.map_or_else(String::new, |at| format!(" wake_at={}", rfc3339(at)));
             format!(" signal={name}{until}")
         }
+        Waiting::Auth { server, .. } => format!(" server={server}"),
     }
 }
 

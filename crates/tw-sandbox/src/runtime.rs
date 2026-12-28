@@ -568,6 +568,15 @@ impl Driver<'_> {
         let waiting = match &settlement.delivered {
             Delivered::AwaitingApproval { call } => Waiting::Approval(call.clone()),
             Delivered::Unknown { call, .. } => Waiting::Resolution(call.clone()),
+            Delivered::NeedsAuth {
+                call,
+                server,
+                login,
+            } => Waiting::Auth {
+                call: call.clone(),
+                server: server.clone(),
+                login: login.clone(),
+            },
             _ => return self.ready.push_back((op, settlement)),
         };
         self.waiting.get_or_insert(waiting);

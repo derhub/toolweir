@@ -18,7 +18,7 @@ use tw_model::{
 use tw_policy::{Annotations, CallTemplate, Grant, Manifest, Review, ReviewKind, classify};
 use tw_store::StoredReview;
 
-use crate::invoke::Intent;
+use crate::invoke::{Intent, Listing};
 use crate::{Gateway, GatewayError, RunHandle};
 
 const NOT_REVIEWED: &str = "run:not_reviewed";
@@ -87,8 +87,10 @@ impl Gateway {
                 tool: tool.clone(),
             };
             let (schema, annotations) = match self.listing(&target).await {
-                Some((_, schema, annotations)) if schema != SchemaHash::UNLISTED => {
-                    (schema, annotations)
+                Listing::Found(_, schema, annotations) => (schema, annotations),
+                Listing::NeedsAuth => {
+                    let reason = format!("{server} needs a login; run tw oauth login {server}");
+                    return Err(refused(reason));
                 }
                 _ => return Err(refused(format!("{target} is not listed by its server"))),
             };

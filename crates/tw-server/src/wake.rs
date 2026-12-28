@@ -1,6 +1,7 @@
-//! Wakes sleeping runs while `tw mcp` serves. One thread holds the scheduler lease, renews
-//! it, and looks for runs that are due; every other server on the same store only tries to
-//! take the lease over. A due run is resumed like any other, under its own lease.
+//! Wakes sleeping runs, and purges old ones, while `tw mcp` serves. One thread holds the
+//! scheduler lease, renews it, and looks for runs that are due; every other server on the
+//! same store only tries to take the lease over. A due run is resumed like any other, under
+//! its own lease.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -14,6 +15,7 @@ use tw_gateway::{Gateway, HEARTBEAT};
 use tw_model::RunId;
 
 use crate::cli::{Paths, note, open_gateway};
+use crate::purge;
 
 /// How often the store is looked at for due runs.
 const POLL: Duration = Duration::from_secs(1);
@@ -123,6 +125,7 @@ fn serve(paths: &Paths, stopped: &mpsc::Receiver<()>, start: &impl Fn(RunId)) {
 fn tend(gateway: &Gateway, stopped: &mpsc::Receiver<()>, start: &impl Fn(RunId)) -> Result<()> {
     let mut lease = gateway.lead_scheduler()?;
     let mut renewed = Instant::now();
+    let mut purges = purge::Schedule::new();
     loop {
         if renewed.elapsed() >= HEARTBEAT {
             lease = gateway.lead_scheduler()?;
@@ -130,6 +133,7 @@ fn tend(gateway: &Gateway, stopped: &mpsc::Receiver<()>, start: &impl Fn(RunId))
         }
         if lease.is_some() {
             gateway.due_runs()?.into_iter().for_each(start);
+            purges.tend(gateway, Instant::now());
         }
         if ended(stopped, POLL) {
             break;

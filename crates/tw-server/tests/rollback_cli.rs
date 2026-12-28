@@ -82,6 +82,28 @@ fn rollback_reports_the_stuck_write_and_goes_on_when_told() {
 }
 
 #[test]
+fn purge_keeps_and_names_a_run_with_a_stuck_rollback() {
+    let (home, run) = two_things();
+    home.undo_fails("thing-2 error");
+    home.tw(&["rollback", &run]);
+    home.age(400);
+
+    let purge = home.tw(&["purge"]);
+
+    assert_eq!(
+        (stdout(&purge), stderr(&purge), purge.status.code()),
+        (
+            "purged shredded_runs=0 event_runs=0 ledger_rows=0\n".to_owned(),
+            format!(
+                "Run {run} and those it belongs with are kept: call c-2 is not settled. \
+                 Settle it with tw resolve {run} c-2 done|not-done, or tw rollback {run}.\n"
+            ),
+            Some(0)
+        )
+    );
+}
+
+#[test]
 fn rollback_with_an_unknown_compensator_waits_for_resolve() {
     let (home, run) = two_things();
     home.undo_fails("thing-2 die");

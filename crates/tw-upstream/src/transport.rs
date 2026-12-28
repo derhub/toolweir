@@ -1,18 +1,17 @@
 //! Send errors typed by the phase they happened in, the child environment filter, and
 //! scrubbing of configured values from error text.
 //!
-//! Over stdio a `tools/call` is written once. The streamable HTTP client (S9) re-POSTs
-//! a request once after a session-expired 404; the server answered that 404 without
-//! running the call, so it is not a second send of an applied write.
+//! A `tools/call` is written once: over stdio by the client, over HTTP because `http.rs`
+//! turns off every way the transport would POST it again.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use thiserror::Error;
 use tokio::process::Command;
-use tw_model::{HTTP_TOKEN_ENVS, UnknownCause};
+use tw_model::{HTTP_TOKEN_ENVS, ServerName, UnknownCause};
 
-use crate::config::ServerConfig;
+use crate::config::{ServerConfig, StdioServer};
 
 const REDACTED: &str = "[REDACTED]";
 /// Every shell sets these anew; they do not tell one account from another.
@@ -25,24 +24,32 @@ pub enum SendError {
     /// Spawn or connect failed before the `tools/call` request was written.
     #[error("not sent: {0}")]
     NotSent(String),
+    /// The server wants a login that is missing, expired, or refused; the `tools/call`
+    /// request was not written.
+    #[error("upstream server {0} needs a login; run tw oauth login {0}")]
+    NeedsAuth(ServerName),
     /// The request may have reached the server; its outcome is not known.
     #[error("outcome unknown ({cause:?}): {detail}")]
     Unknown { cause: UnknownCause, detail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("listing tools failed: {0}")]
-pub struct ListError(pub String);
+pub enum ListError {
+    #[error("listing tools failed: {0}")]
+    Failed(String),
+    #[error("upstream server {0} needs a login; run tw oauth login {0}")]
+    NeedsAuth(ServerName),
+}
 
 /// The child's command: configured args and env, without the bearer tokens of the HTTP
 /// servers unless the server's own `env` sets them.
-pub(crate) fn child_command(config: &ServerConfig) -> Command {
-    let mut cmd = Command::new(&config.command);
-    cmd.args(&config.args);
+pub(crate) fn child_command(server: &StdioServer) -> Command {
+    let mut cmd = Command::new(&server.command);
+    cmd.args(&server.args);
     for name in HTTP_TOKEN_ENVS {
         cmd.env_remove(name);
     }
-    for (key, value) in &config.env {
+    for (key, value) in &server.env {
         cmd.env(key, value);
     }
     cmd
@@ -50,13 +57,13 @@ pub(crate) fn child_command(config: &ServerConfig) -> Command {
 
 /// The environment [`child_command`] gives the server, without inherited shell
 /// bookkeeping. Holds credentials.
-pub(crate) fn child_env(config: &ServerConfig) -> BTreeMap<OsString, OsString> {
+pub(crate) fn child_env(server: &StdioServer) -> BTreeMap<OsString, OsString> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for name in HTTP_TOKEN_ENVS.into_iter().chain(SHELL_BOOKKEEPING) {
         env.remove(std::ffi::OsStr::new(name));
     }
     env.extend(
-        config
+        server
             .env
             .iter()
             .map(|(name, value)| (name.into(), value.into())),
@@ -80,20 +87,26 @@ pub(crate) fn scrub(config: &ServerConfig, text: &str) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
-    use crate::config::ServersFile;
+    use crate::config::{Endpoint, ServersFile};
+
+    fn stdio(env: &[(&str, &str)]) -> StdioServer {
+        StdioServer {
+            command: "/usr/bin/env".to_owned(),
+            args: Vec::new(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        }
+    }
 
     fn config(env: &[(&str, &str)]) -> ServerConfig {
         let mut file =
             ServersFile::parse("[servers.s]\ntransport = \"stdio\"\ncommand = \"/bin/sh\"\n")
                 .unwrap();
         let mut config = file.servers.pop_first().unwrap().1;
-        config.env = env
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect::<BTreeMap<_, _>>();
+        config.endpoint = Endpoint::Stdio(stdio(env));
         config
     }
 
@@ -113,10 +126,9 @@ mod tests {
             // SAFETY: no other thread of this test binary reads or writes these variables.
             unsafe { std::env::set_var(name, "do-not-leak") };
         }
-        let mut cmd = config(&[("KEEP", "kept")]);
-        cmd.command = "/usr/bin/env".to_owned();
+        let server = stdio(&[("KEEP", "kept")]);
 
-        let out = child_command(&cmd).output().await.unwrap();
+        let out = child_command(&server).output().await.unwrap();
         let env = String::from_utf8(out.stdout).unwrap();
 
         assert_eq!(

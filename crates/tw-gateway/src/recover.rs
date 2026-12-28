@@ -158,7 +158,7 @@ impl Gateway {
             return Ok(None);
         }
         // Resend only what current policy still allows as a Read of the same tool.
-        let Ok(conn) = self.upstream.connect(&server).await else {
+        let Ok(conn) = self.connect(&server).await else {
             return Ok(None);
         };
         let (schema, annotations) = match &intent.target {

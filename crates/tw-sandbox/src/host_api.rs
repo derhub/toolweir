@@ -184,7 +184,9 @@ pub(crate) fn outcome_json(delivered: Delivered) -> Option<Value> {
         Delivered::Denied { rule, .. } => refused(rule.as_str()),
         Delivered::DuplicateBlocked { .. } => refused("step:duplicate"),
         Delivered::LabelArgsChanged { .. } => refused("step:label_args_changed"),
-        Delivered::Unknown { .. } | Delivered::AwaitingApproval { .. } => return None,
+        Delivered::Unknown { .. }
+        | Delivered::AwaitingApproval { .. }
+        | Delivered::NeedsAuth { .. } => return None,
     })
 }
 

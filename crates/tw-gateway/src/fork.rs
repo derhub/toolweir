@@ -32,7 +32,7 @@ use tw_model::{
     ForkOrigin, LineageId, Mode, Outcome, Resolution, RunId, ScriptHash, ScriptVerdict, Seq,
     StepKey, Target,
 };
-use tw_store::{EffectState, Epoch};
+use tw_store::{EffectState, Epoch, StoreError};
 
 use crate::history::position;
 use crate::invoke::IssuedCall;
@@ -441,8 +441,9 @@ impl Gateway {
         calls: Vec<ParentCall>,
     ) -> Result<ForkPlan, GatewayError> {
         let (script, above) = match events.first().map(|event| &event.body) {
-            Some(Body::RunStarted { script, origin, .. }) => (Some(*script), origin.as_ref()),
-            _ => (None, None),
+            Some(Body::RunStarted { script, origin, .. }) => (*script, origin.as_ref()),
+            // Taken for a run that sent nothing, it would let the fork send its writes again.
+            _ => return Err(StoreError::UnknownRun(origin.parent.clone()).into()),
         };
         let (mut scripts, inherited) = match above {
             Some(above) => {
@@ -451,7 +452,7 @@ impl Gateway {
             }
             None => (Vec::new(), Vec::new()),
         };
-        scripts.extend(script);
+        scripts.push(script);
         scripts.extend(events.iter().filter_map(|event| match &event.body {
             Body::ScriptRun(run) => match run.verdict {
                 ScriptVerdict::Reviewed { script, .. } => Some(script),

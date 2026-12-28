@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use tw_gateway::{OwnPaths, ServersFile};
+use tw_gateway::{Endpoint, OwnPaths, ServersFile};
 use tw_secrets::VarlockSource;
 
 use crate::cli::Paths;
@@ -24,6 +24,9 @@ pub(crate) fn own_paths(
     }
     let mut programs = Vec::new();
     for server in servers.servers.values() {
+        let Endpoint::Stdio(server) = &server.endpoint else {
+            continue;
+        };
         let search = server
             .env
             .get("PATH")

@@ -42,6 +42,9 @@ struct WaitingFor {
     call: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     signal: Option<String>,
+    /// The server the user has to log in to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login: Option<String>,
     /// When the run goes on by itself.
     #[serde(rename = "wakeAt", skip_serializing_if = "Option::is_none")]
     wake_at: Option<String>,
@@ -61,6 +64,10 @@ impl From<Waiting> for WaitingFor {
             Waiting::Signal { name, wake_at, .. } => Self {
                 signal: Some(name.to_string()),
                 wake_at: wake_at.map(rfc3339),
+                ..Self::default()
+            },
+            Waiting::Auth { server, .. } => Self {
+                login: Some(server.to_string()),
                 ..Self::default()
             },
         }
@@ -214,6 +221,7 @@ pub(crate) const fn status(end: &End) -> &'static str {
         End::Suspended(Waiting::Resolution(_)) => "needs_resolution",
         End::Suspended(Waiting::Timer { .. }) => "sleeping",
         End::Suspended(Waiting::Signal { .. }) => "awaiting_signal",
+        End::Suspended(Waiting::Auth { .. }) => "needs_auth",
     }
 }
 
@@ -285,6 +293,11 @@ pub(crate) fn print(report: &Report) -> ExitCode {
             let until = wake_at.map_or_else(String::new, |at| format!(" wake_at={}", rfc3339(at)));
             println!("{status} run={run} signal={name}{until}");
             eprintln!("Send it with: tw signal {run} {name} <json>");
+            ExitCode::SUCCESS
+        }
+        End::Suspended(Waiting::Auth { server, .. }) => {
+            println!("{status} run={run} server={server}");
+            eprintln!("Log in with: tw oauth login {server}, then run: tw resume {run}");
             ExitCode::SUCCESS
         }
     }

@@ -60,7 +60,8 @@ text rounds it as in any JavaScript. Failed calls throw: \
 ToolError (.result holds the reply), ToolDenied, NotSent, DuplicateBlocked, and ScriptError when a \
 reviewed script threw. The answer has the run id and a status. For awaiting_approval ask the \
 user to run `tw approve <run> <call>`, for needs_resolution `tw resolve <run> <call> done|not-done`; \
-the script then continues where it stopped, so do not execute it again. For interrupted ask the \
+the script then continues where it stopped, so do not execute it again. For needs_auth ask the user to \
+run `tw oauth login <waitingFor.login>`, then pass { run }. For interrupted ask the \
 user to run the `tw resume <run>` it names; executing again would repeat the writes. \
 sleeping and awaiting_signal are not errors: the run goes on by itself at waitingFor.wakeAt or once the \
 signal is sent. Pass { script, input? } instead of { code } to run one reviewed script, or { run } to get what became of a run, or to continue one that can go on. \

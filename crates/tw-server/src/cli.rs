@@ -1,4 +1,4 @@
-//! The `tw` commands. Every command but `secret set` first recovers calls a crashed
+//! The `tw` commands. Every command but `secret set` and `oauth login` first recovers calls a crashed
 //! process left `Intended`. Those that neither send a call the user asked for, carry out
 //! the user's decision about a write, nor belong to a dry run then settle unknown writes as
 //! far as policy allows. Shown text has control and hidden characters escaped (behaviour of
@@ -14,8 +14,8 @@ use anyhow::{Context, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tw_gateway::{
-    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, Queued, Recovered,
-    RollbackRequest, ServersFile, Unchecked, Verdict,
+    CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, NEEDS_AUTH_RULE, Queued,
+    Recovered, RollbackRequest, ServersFile, Unchecked, Verdict,
 };
 use tw_model::{
     Body, CallId, LineageId, Mode, RunId, ScriptName, SecretName, ServerName, SignalId, SignalName,
@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use crate::approve::{self, TerminalApprover};
 use crate::own::own_paths;
 use crate::runs::cause_name;
-use crate::{mcp, runs, script, scripts};
+use crate::{mcp, oauth, purge, runs, script, scripts};
 
 /// Exit code when the outcome of a call is unknown and needs `tw resolve`.
 pub(crate) const EXIT_UNKNOWN: u8 = 3;
@@ -61,6 +61,11 @@ enum Command {
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+    /// Manage logins to upstream servers.
+    Oauth {
+        #[command(subcommand)]
+        command: OauthCommand,
     },
 }
 
@@ -163,6 +168,10 @@ enum GatewayCommand {
         #[arg(long)]
         approve: bool,
     },
+    /// Delete payloads 30 days after a run ended, its events after 180, and what blocks a
+    /// repeated write after 365. A run that is not over or holds an unsettled write is kept
+    /// whole. A serving `tw mcp` does this every day.
+    Purge,
     /// Review the scripts agents may run by name with `tw.run`, and skills.
     Scripts {
         #[command(subcommand)]
@@ -185,6 +194,13 @@ enum SecretCommand {
     /// Store a secret in the OS keychain. The value is read from stdin (not echoed on
     /// a terminal), never from the command line.
     Set { name: String },
+}
+
+#[derive(Subcommand)]
+enum OauthCommand {
+    /// Log in to a server with transport "http" in the browser, and keep the login in the
+    /// OS keychain. It replaces an earlier one.
+    Login { server: String },
 }
 
 #[derive(Subcommand)]
@@ -262,6 +278,13 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Secret {
             command: SecretCommand::Set { name },
         } => return secret_set(&open_vault(&paths)?, &SecretName::parse(&name)?),
+        Command::Oauth {
+            command: OauthCommand::Login { server },
+        } => {
+            let servers = read_servers(&paths)?;
+            let server = ServerName::parse(server)?;
+            return oauth::login(servers, &server, &open_vault(&paths)?).await;
+        }
         Command::Gateway(command) => command,
     };
     let preapproved = matches!(
@@ -394,6 +417,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             rollback(&gateway, &request).await
         }
+        GatewayCommand::Purge => purge::run(&gateway),
         GatewayCommand::Scripts { command } => match command {
             ScriptsCommand::Review { manifest } => scripts::review(&gateway, &manifest).await,
             ScriptsCommand::List => scripts::list(&gateway),
@@ -425,6 +449,7 @@ fn settles_unknowns(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Resu
         | GatewayCommand::Call { .. }
         | GatewayCommand::Deny { .. }
         | GatewayCommand::Fork { .. }
+        | GatewayCommand::Purge
         | GatewayCommand::Rollback { .. }
         | GatewayCommand::Scripts { .. }
         | GatewayCommand::Signal { .. } => return Ok(false),
@@ -444,6 +469,11 @@ fn settles_unknowns(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Resu
     Ok(!is_dry_run)
 }
 
+fn read_servers(paths: &Paths) -> anyhow::Result<ServersFile> {
+    let text = read_optional(&paths.config.join("servers.toml"))?;
+    Ok(ServersFile::parse(&text)?)
+}
+
 fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
     let sources = SecretsFile::parse(&read_optional(&paths.config.join("secrets.toml"))?)?;
     Ok(Vault::new(
@@ -456,7 +486,7 @@ fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
 /// Keys come from the vault; the digest key of the first release's `digest.key` file is
 /// imported once and the file removed.
 pub(crate) fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<Gateway> {
-    let servers = ServersFile::parse(&read_optional(&paths.config.join("servers.toml"))?)?;
+    let servers = read_servers(paths)?;
     let policy = Policy::parse(&read_optional(&paths.config.join("policy.toml"))?)?;
     let vault = open_vault(paths)?;
     // The store names its key entries and says whether new keys may be made; the
@@ -519,7 +549,10 @@ async fn call(
     let input = json!({ "t": format!("{server}.{tool}"), "a": args, "step": step });
     let run = gateway.start_run(lineage, &input)?;
     let request = CallRequest {
-        target: Target::Tool { server, tool },
+        target: Target::Tool {
+            server: server.clone(),
+            tool,
+        },
         args,
         label,
     };
@@ -579,6 +612,9 @@ async fn call(
         }
         Delivered::Denied { call, rule } => {
             gateway.finish(&run, Err(&format!("denied by {rule}")))?;
+            if rule.as_str() == NEEDS_AUTH_RULE {
+                eprintln!("The server needs a login. Run: tw oauth login {server}");
+            }
             (
                 format!("denied run={run_id} call={call} rule={rule}"),
                 None,
@@ -588,6 +624,10 @@ async fn call(
         // Only a script run suspends; `tw call` asks the terminal.
         Delivered::AwaitingApproval { call } => {
             let line = format!("awaiting_approval run={run_id} call={call}");
+            (line, None, ExitCode::FAILURE)
+        }
+        Delivered::NeedsAuth { call, .. } => {
+            let line = format!("needs_auth run={run_id} call={call}");
             (line, None, ExitCode::FAILURE)
         }
         Delivered::LabelArgsChanged { holder } => {
@@ -874,6 +914,7 @@ fn outcome_text(outcome: &Delivered) -> String {
         Delivered::NotSent { .. } => "not_sent".to_owned(),
         Delivered::Denied { rule, .. } => format!("denied rule={rule}"),
         Delivered::AwaitingApproval { .. } => "awaiting_approval".to_owned(),
+        Delivered::NeedsAuth { .. } => "needs_auth".to_owned(),
         Delivered::DuplicateBlocked { .. } => "duplicate_blocked".to_owned(),
         Delivered::LabelArgsChanged { .. } => "label_args_changed".to_owned(),
     }

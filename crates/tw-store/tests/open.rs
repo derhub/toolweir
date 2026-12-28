@@ -78,6 +78,32 @@ fn older_store_with_events_is_refused_and_left_untouched() {
     }
 }
 
+/// A tw that knows version 6 alone must not open the store once this one has.
+#[test]
+fn version_6_store_keeps_its_log_and_is_stamped_7() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tw.db");
+    let run = run_id("run1");
+    let (mut store, epoch) = start_run(&path, &run, "owner", &lineage("l"));
+    let write = intended_write("c1", effect_key(&lineage("l"), 0));
+    recorded(store.append(&run, epoch, write).unwrap());
+    let before = (store.read_run(&run).unwrap(), store.list_runs().unwrap());
+    drop(store);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.pragma_update(None, "user_version", 6).unwrap();
+    drop(raw);
+
+    let store = Store::open(&path, &master(), &key()).unwrap();
+
+    let after = (store.read_run(&run).unwrap(), store.list_runs().unwrap());
+    assert_eq!(after, before);
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 7);
+}
+
 /// A write is known by its ledger row alone.
 #[test]
 fn older_store_with_only_a_ledger_is_refused() {

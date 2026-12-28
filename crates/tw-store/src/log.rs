@@ -152,8 +152,25 @@ impl Store {
         Ok(event)
     }
 
-    /// Every event of `run` in `seq` order.
+    /// Every event of `run` in `seq` order; none for a run the store does not know. Fails with
+    /// [`StoreError::Purged`] when retention deleted them, so no caller takes such a run for one
+    /// that did nothing.
     pub fn read_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
+        let events = self.logged_events(run)?;
+        let purged = events.is_empty()
+            && self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE run = ?1)
+                    AND NOT EXISTS (SELECT 1 FROM events WHERE run = ?1)",
+                params![run.as_str()],
+                |row| row.get(0),
+            )?;
+        if purged {
+            return Err(StoreError::Purged(run.clone()));
+        }
+        Ok(events)
+    }
+
+    fn logged_events(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
         let mut stmt = self
             .conn
             .prepare("SELECT seq, at, v, body FROM events WHERE run = ?1 ORDER BY seq")?;
@@ -346,7 +363,7 @@ fn project(
         (Body::ScriptRun(_), Some(_)) => Ok(Reservation::Reserved),
         (Body::Suspended { waiting }, Some(_)) => {
             let state = match waiting {
-                Waiting::Approval(_) | Waiting::Resolution(_) => "suspended",
+                Waiting::Approval(_) | Waiting::Resolution(_) | Waiting::Auth { .. } => "suspended",
                 Waiting::Timer { .. } => "sleeping",
                 Waiting::Signal { .. } => "awaiting_signal",
             };

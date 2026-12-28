@@ -49,10 +49,15 @@ impl Home {
 
     /// `fake` runs `command`, which need not exist.
     pub fn command(command: &str, extra: &str) -> Self {
+        Self::servers(&format!(
+            "[servers.fake]\ntransport = \"stdio\"\ncommand = {command:?}\n{extra}"
+        ))
+    }
+
+    /// `servers` is the whole `servers.toml`.
+    pub fn servers(servers: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let call_log = dir.path().join("call.log");
-        let servers =
-            format!("[servers.fake]\ntransport = \"stdio\"\ncommand = {command:?}\n{extra}");
         std::fs::write(dir.path().join("servers.toml"), servers).unwrap();
         Self {
             dir,
@@ -256,6 +261,17 @@ impl Home {
             .lines()
             .map(ToOwned::to_owned)
             .collect()
+    }
+
+    /// Makes everything that has a time in retention `days` older.
+    pub fn age(&self, days: i64) {
+        let db = rusqlite::Connection::open(self.dir.path().join("tw.db")).unwrap();
+        db.execute_batch(&format!(
+            "UPDATE runs SET ended_at = ended_at - {days} * 86400000;
+             UPDATE calls SET at = at - {days} * 86400000;
+             UPDATE effects SET at = at - {days} * 86400000;"
+        ))
+        .unwrap();
     }
 
     /// The id of the only run `tw runs list` shows.

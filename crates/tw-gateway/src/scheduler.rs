@@ -82,6 +82,15 @@ impl Gateway {
         let Some(waiting) = unanswered(&events) else {
             return Ok(Standing::Ready);
         };
+        if let Waiting::Auth { server, login, .. } = waiting {
+            let now = self.login_id(server);
+            let config = self.upstream.server(server);
+            // Its headers may have taken the place of the login, which then never comes.
+            let needs_none = config.is_some_and(|config| !config.takes_login());
+            if needs_none || now.is_some() && now != *login {
+                return Ok(Standing::Ready);
+            }
+        }
         let by_itself = matches!(waiting, Waiting::Timer { .. } | Waiting::Signal { .. });
         if by_itself && self.due_runs()?.contains(run) {
             return Ok(Standing::Ready);
