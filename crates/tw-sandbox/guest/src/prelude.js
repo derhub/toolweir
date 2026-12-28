@@ -23,6 +23,7 @@
   const effect = (request, read = (ok) => ok) =>
     new Promise((resolve, reject) => {
       const op = submit(stringify(request));
+      if (op === -2) throw new RangeError("a number beyond 9007199254740991 may already be rounded; pass it as a string. Nothing was sent");
       if (op < 0) throw new TypeError(`invalid tw.${request.op} request: check the names, step label and arguments`);
       pending[op] = { resolve: (ok) => resolve(read(ok)), reject };
     });
@@ -40,6 +41,7 @@
     }),
     sleep: (ms) => effect({ op: "sleep", ms }, () => undefined),
     signal: (name, opts = {}) => effect({ op: "signal", name, timeoutMs: opts.timeoutMs }, (received) => received[0]),
+    run: (script, input = {}) => effect({ op: "run", script, input }),
     // No prototype, so string conversion throws; the vault value never enters the guest.
     secret: (name) => freeze(Object.assign(create(null), { $secret: `${name}` })),
   }));

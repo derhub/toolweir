@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use crate::class::{Class, Outcome, UnknownCause};
 use crate::fork::ForkOrigin;
 use crate::ids::{
-    BlobRef, CallId, LineageId, RuleId, RunId, Seq, SignalId, SignalName, Target, WallMs,
+    BlobRef, CallId, LineageId, RuleId, RunId, ScriptName, Seq, SignalId, SignalName, Target,
+    WallMs,
 };
 use crate::keys::{
-    ArgsDigest, ContentKey, EffectKey, ModuleHash, PolicyHash, SchemaHash, ScriptHash, Seed,
-    SendDigest, StepKey, UpstreamKey,
+    ArgsDigest, ContentKey, EffectKey, ModuleHash, PolicyHash, ReviewHash, SchemaHash, ScriptHash,
+    Seed, SendDigest, StepKey, UpstreamKey,
 };
 
 /// Model version stamped into every event. A run whose `v` differs is never replayed.
@@ -32,6 +33,10 @@ pub struct Event {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "most events are effects, and a box would only add an allocation to each"
+)]
 pub enum Body {
     RunStarted {
         script: ScriptHash,
@@ -53,6 +58,7 @@ pub enum Body {
     },
     Effect(EffectEvent),
     Wait(WaitEvent),
+    ScriptRun(ScriptRun),
     /// The run waits for the user, a timer, or a signal; no call is in flight and no guest
     /// exists.
     Suspended {
@@ -137,6 +143,10 @@ pub enum EffectEvent {
         /// for one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         directory: Option<PathBuf>,
+        /// The review of the script that issued the call; `None` for one the run's own
+        /// script issued.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<ReviewHash>,
     },
     /// The call waits for the user's decision on exactly these arguments.
     ApprovalRequested {
@@ -270,6 +280,28 @@ impl WaitEvent {
     }
 }
 
+/// A `tw.run`. It has a call id from the same count as effects and waits. What the script
+/// returned is not logged: replaying it on the outcomes of its own calls gives the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRun {
+    pub call: CallId,
+    pub name: ScriptName,
+    /// Replay must pass the same input.
+    pub input: ArgsDigest,
+    pub verdict: ScriptVerdict,
+}
+
+/// What the name given to `tw.run` stood for. A resumed run goes on with the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptVerdict {
+    Reviewed {
+        script: ScriptHash,
+        review: ReviewHash,
+    },
+    Refused(RuleId),
+}
+
 /// Identity of one issued call. A label alone does not identify it: the same label with
 /// other arguments is another call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,7 +377,8 @@ pub enum Replaced {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Compensation {
-    /// The compensator policy declares is called; its own `Intended` follows.
+    /// The compensator that policy or the review of its script declares is called; its own
+    /// `Intended` follows.
     Call,
     /// The user reversed the write by other means.
     User,

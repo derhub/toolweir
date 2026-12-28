@@ -8,7 +8,8 @@ use anyhow::bail;
 use serde::Serialize;
 use tw_model::{
     ApprovalReason, Body, CallId, ChangedWrite, Class, Compensation, EffectEvent, Event, Mode,
-    Outcome, Resolution, Resolver, RunEnd, RunId, StepKey, UnknownCause, Waiting,
+    Outcome, Resolution, Resolver, RunEnd, RunId, ScriptRun, ScriptVerdict, StepKey, UnknownCause,
+    Waiting,
 };
 use tw_store::{EffectState, Store};
 
@@ -121,7 +122,7 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
                     }
                 }
             }
-            Body::Effect(_) | Body::Wait(_) => {}
+            Body::Effect(_) | Body::Wait(_) | Body::ScriptRun(_) => {}
         }
     }
     println!("run={run} lineage={lineage} state={state}{until}{about}");
@@ -136,7 +137,24 @@ pub(crate) fn show(store: &Store, run: &RunId) -> anyhow::Result<ExitCode> {
             escape_control(&format!("call={call} {}{rolled_back}", view.render()))
         );
     }
+    for Event { body, .. } in &events {
+        if let Body::ScriptRun(script) = body {
+            println!("{}", script_line(script));
+        }
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+fn script_line(run: &ScriptRun) -> String {
+    let ScriptRun { call, name, .. } = run;
+    match &run.verdict {
+        ScriptVerdict::Reviewed { review, .. } => {
+            format!("call={call} script={name} state=started review={review}")
+        }
+        ScriptVerdict::Refused(rule) => {
+            format!("call={call} script={name} state=refused rule={rule}")
+        }
+    }
 }
 
 /// The signal and the time a suspended run waits for, as `runs show` prints them.

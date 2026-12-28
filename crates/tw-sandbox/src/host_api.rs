@@ -3,10 +3,10 @@
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
-use tw_gateway::{CallRequest, Delivered, WaitRequest};
+use tw_gateway::{CallRequest, Delivered, ScriptRequest, WaitRequest};
 use tw_model::{
-    FilePath, PromptName, ResourceUri, RootName, ServerName, SignalName, StepLabel, Target,
-    ToolName,
+    FilePath, PromptName, ResourceUri, RootName, RuleId, ScriptName, ServerName, SignalName,
+    StepLabel, Target, ToolName, unsafe_number,
 };
 
 /// Rules a refusal is reported to the script as `DuplicateBlocked` for.
@@ -19,6 +19,16 @@ const MAX_WAIT_MS: f64 = 366.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 pub(crate) enum HostRequest {
     Call(CallRequest),
     Wait(WaitRequest),
+    Run(ScriptRequest),
+}
+
+/// Why a request never reaches the gateway.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Unusable {
+    Malformed,
+    /// It holds a number that JavaScript may have rounded, so an id may be that of another
+    /// object.
+    RoundedNumber,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +68,10 @@ enum Request {
         #[serde(default, rename = "timeoutMs", deserialize_with = "number")]
         timeout_ms: Option<f64>,
     },
+    Run {
+        script: String,
+        input: Map<String, Value>,
+    },
 }
 
 /// A number that is there. A script's `NaN` arrives as `null`, which must not read as "no
@@ -66,9 +80,19 @@ fn number<'de, D: Deserializer<'de>>(json: D) -> Result<Option<f64>, D::Error> {
     f64::deserialize(json).map(Some)
 }
 
-/// The request in `bytes`, or `None` when it is malformed.
-pub(crate) fn parse_request(bytes: &[u8]) -> Option<HostRequest> {
-    let (target, args, label) = match serde_json::from_slice(bytes).ok()? {
+/// The request in `bytes`. Its numbers are checked here, in the JSON the script handed over,
+/// so it does not matter how the script wrote or held them.
+pub(crate) fn parse_request(bytes: &[u8]) -> Result<HostRequest, Unusable> {
+    let request: Value = serde_json::from_slice(bytes).map_err(|_| Unusable::Malformed)?;
+    if unsafe_number(&request).is_some() {
+        return Err(Unusable::RoundedNumber);
+    }
+    host_request(request).ok_or(Unusable::Malformed)
+}
+
+/// `None` when the request is malformed.
+fn host_request(request: Value) -> Option<HostRequest> {
+    let (target, args, label) = match serde_json::from_value(request).ok()? {
         Request::Call { tool, args, step } => {
             let (server, tool) = tool.split_once('.')?;
             let target = Target::Tool {
@@ -111,6 +135,10 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<HostRequest> {
             };
             let name = SignalName::parse(name).ok()?;
             return Some(HostRequest::Wait(WaitRequest::Signal { name, timeout_ms }));
+        }
+        Request::Run { script, input } => {
+            let name = ScriptName::parse(script).ok()?;
+            return Some(HostRequest::Run(ScriptRequest { name, input }));
         }
     };
     let label = label.map(StepLabel::parse).transpose().ok()?;
@@ -158,6 +186,27 @@ pub(crate) fn outcome_json(delivered: Delivered) -> Option<Value> {
         Delivered::LabelArgsChanged { .. } => refused("step:label_args_changed"),
         Delivered::Unknown { .. } | Delivered::AwaitingApproval { .. } => return None,
     })
+}
+
+/// What the promise of a refused `tw.run` settles with.
+pub(crate) fn run_refused(rule: &RuleId) -> Value {
+    error(
+        "ToolDenied",
+        format!("the script was not run: refused by {rule}"),
+    )
+}
+
+/// What the promise of a `tw.run` settles with when the script threw.
+pub(crate) fn run_failed(message: String) -> Value {
+    error("ScriptError", message)
+}
+
+/// A reviewed script with its input in scope as `input`. On the line the script starts on, so
+/// its line numbers stay.
+pub(crate) fn with_input(source: &str, input: &Map<String, Value>) -> String {
+    let input = Value::Object(input.clone()).to_string();
+    // As text, because a member `__proto__` of an object literal is no member.
+    format!("const input = JSON.parse({}); {source}", Value::from(input))
 }
 
 fn error(name: &str, message: String) -> Value {

@@ -216,3 +216,31 @@ fn a_signal_to_an_unknown_run_is_refused() {
     );
     assert!(matches!(sent, Err(StoreError::UnknownRun(_))));
 }
+
+#[test]
+fn a_suspended_run_is_not_to_wake_for_a_wait_it_left() {
+    let mut held = Held::new();
+    held.append(timer(5_000)).unwrap();
+    held.append(Body::Wait(WaitEvent::TimerSet {
+        call: call_id("c-2"),
+        ms: 5,
+        wake_at: WallMs::new(9_000),
+    }))
+    .unwrap();
+
+    // A resumed run leaves the same wait again.
+    for _ in 0..2 {
+        let waiting = Waiting::Timer {
+            call: call_id("c-2"),
+            wake_at: WallMs::new(9_000),
+        };
+        held.store
+            .append_suspended(&run_id("run1"), held.epoch, waiting, &[call_id("c-1")])
+            .unwrap();
+    }
+
+    assert_eq!(
+        (held.state(), held.to_wake(8_999), held.to_wake(9_000)),
+        ("sleeping".to_owned(), vec![], vec!["run1".to_owned()])
+    );
+}

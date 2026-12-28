@@ -45,49 +45,49 @@ fn first_release_home(home: &Home, legacy_key: [u8; 32]) {
 }
 
 #[test]
-fn two_homes_upgraded_in_turn_keep_their_own_keys() {
+fn a_store_of_the_first_release_is_refused_and_keeps_its_key() {
+    let home = Home::fake("");
+    first_release_home(&home, [1; 32]);
+    let kept =
+        || ["tw.db", "digest.key"].map(|file| std::fs::read(home.path().join(file)).unwrap());
+    let before = kept();
+
+    let call = ["call", "fake.write_once", WRITE_ARGS, "--approve"];
+    let refused = [home.tw(&call), home.tw(&["runs", "list"])];
+
+    for out in refused {
+        let shown = stderr(&out);
+        assert!(
+            out.status.code() == Some(1)
+                && shown.starts_with("tw: the store ")
+                && shown.contains("tw.db was written by an older tw (schema 1, this tw needs 6)"),
+            "{shown}"
+        );
+    }
+    assert!(kept() == before, "the store or its key was changed");
+    assert_eq!(home.call_log(), Vec::<String>::new());
+}
+
+#[test]
+fn two_homes_of_one_keychain_keep_their_own_keys() {
     let keychain = tempfile::tempdir().unwrap();
     let a = Home::fake("").sharing_keystore(keychain.path().to_path_buf());
     let b = Home::fake("").sharing_keystore(keychain.path().to_path_buf());
-    first_release_home(&a, [1; 32]);
-    first_release_home(&b, [2; 32]);
 
-    let repeat = |home: &Home| {
-        let out = home.tw(&[
-            "call",
-            "fake.write_once",
-            WRITE_ARGS,
-            "--step",
-            "charge:1",
-            "--approve",
-        ]);
-        stdout(&out)
-            .split(' ')
-            .next()
-            .unwrap_or_default()
-            .to_owned()
+    let write = |home: &Home| {
+        let labeled = ["--step", "charge:1", "--approve"];
+        let args = [&["call", "fake.write_once", WRITE_ARGS], &labeled[..]].concat();
+        let out = stdout(&home.tw(&args));
+        out.split(' ').next().unwrap_or_default().to_owned()
     };
-    let outcomes = [repeat(&a), repeat(&b), repeat(&a), repeat(&b)];
+    let outcomes = [write(&a), write(&b), write(&a), write(&b)];
 
     assert_eq!(
+        (outcomes, a.call_log().len(), b.call_log().len()),
         (
-            outcomes,
-            a.call_log(),
-            b.call_log(),
-            a.path().join("digest.key").exists(),
-            b.path().join("digest.key").exists()
-        ),
-        (
-            [
-                "duplicate_blocked".to_owned(),
-                "duplicate_blocked".to_owned(),
-                "duplicate_blocked".to_owned(),
-                "duplicate_blocked".to_owned()
-            ],
-            Vec::<String>::new(),
-            Vec::<String>::new(),
-            false,
-            false
+            ["ok", "ok", "duplicate_blocked", "duplicate_blocked"].map(ToOwned::to_owned),
+            1,
+            1
         )
     );
 }

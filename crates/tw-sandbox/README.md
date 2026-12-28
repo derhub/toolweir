@@ -66,6 +66,21 @@ two writes of one script share a label, and it cannot be forked.
   run suspends.
 - `ToolError`, `ToolDenied`, `DuplicateBlocked` and `NotSent` are the names of the errors
   a call rejects with.
+- JavaScript holds no integer beyond 9007199254740991 exactly. In whatever `tw` gives a script
+  (results, also reused ones and those of errors, results of `tw.run`, `input`, signal
+  payloads) such an integer is the string of its digits, the same on replay and in a fork.
+- A number beyond that range may already be rounded, so a request that holds one throws a
+  `RangeError` and sends nothing, and a script that returns one fails. Both want a string. The
+  host checks the JSON it receives, so it does not matter how the script held the number.
+- `JSON` and `BigInt` are those of any JavaScript: a `BigInt` has no JSON form.
+
+What `tw` cannot see:
+
+- A script that parses a text itself, such as the text content of a result, gets rounded
+  numbers from `JSON.parse`. Sent as numbers they are refused, but once the script turns one
+  into a string, `tw` cannot tell that its digits are wrong.
+- An integer of more than 64 bits in a result from a server is already rounded when `tw` reads
+  it. It arrives as a number, and its text is not to be used as an id.
 
 ## Limits
 

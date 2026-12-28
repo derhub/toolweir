@@ -7,7 +7,7 @@ use tw_gateway::{ApprovalRequest, Approver, Gateway, OwnPaths, ServersFile};
 use tw_model::{Body, CallId, DigestKey, EffectEvent, MasterKey, RunId, SchemaHash, WaitEvent};
 use tw_policy::Policy;
 use tw_sandbox::Sandbox;
-use tw_secrets::{Keyring, SecretsFile, Vault};
+use tw_secrets::{KeyStore, Keyring, SecretsFile, Vault};
 use tw_store::Store;
 
 const FAKE_MCP: &str = concat!(
@@ -61,6 +61,20 @@ impl Fixture {
         more_servers: &str,
         approver: impl Approver + 'static,
     ) -> Gateway {
+        // The mock key store keeps every key in memory; no keychain is touched.
+        let keys = Keyring::new(keyring_core::mock::Store::new().unwrap());
+        self.gateway_keyed(servers, policy, more_servers, approver, keys)
+    }
+
+    /// [`Self::gateway_of`] with secrets from `keys`.
+    pub fn gateway_keyed(
+        &self,
+        servers: &[(&str, f32)],
+        policy: &str,
+        more_servers: &str,
+        approver: impl Approver + 'static,
+        keys: impl KeyStore + 'static,
+    ) -> Gateway {
         let servers: String = servers
             .iter()
             .map(|(name, slow)| {
@@ -71,9 +85,8 @@ impl Fixture {
                 )
             })
             .collect();
-        // The mock key store keeps every key in memory; no keychain is touched.
         let vault = Vault::new(
-            Box::new(Keyring::new(keyring_core::mock::Store::new().unwrap())),
+            Box::new(keys),
             self.dir.join("keys.lock"),
             SecretsFile::default(),
         );
@@ -164,6 +177,7 @@ fn describe(body: &Body) -> String {
         Body::Suspended { .. } => return "suspended".to_owned(),
         Body::Resumed => return "resumed".to_owned(),
         Body::Finished { .. } => return "finished".to_owned(),
+        Body::ScriptRun(run) => return format!("script_run {}", run.call),
         Body::Effect(effect) => effect,
         Body::Wait(wait) => {
             let kind = match wait {

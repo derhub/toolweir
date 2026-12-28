@@ -44,6 +44,7 @@ fn die_with_c1_waiting_and_c2_done(db: &std::path::Path, run: &RunId) {
                 upstream_key: None,
                 replaces: None,
                 directory: None,
+                review: None,
             }),
             _ => None,
         });

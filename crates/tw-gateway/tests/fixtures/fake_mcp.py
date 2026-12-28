@@ -7,12 +7,14 @@ arguments plus each string argument base64- and URL-encoded. keyed_write appends
 "key" to the APPLIED file and exits without answering; a repeat of a key is not applied
 again and is answered, or per its "on_repeat" argument is an "error" or "die"s. find_key
 says whether APPLIED holds its "key". make_thing answers with the structured id
-"thing-<n>"; undo_thing answers unless a line "<its id> error" or "<its id> die" of the UNDO
+"thing-<n>", or the integer its "big" string spells, as an error with "fails"; undo_thing answers unless a line "<its id> error" or "<its id> die" of the UNDO
 file makes it report an error or exit without answering.
 STDERR_NOISE is written to stderr at start. Each start appends a line to SPAWNS and then
 sleeps the seconds the DELAY file holds, if it exists. With CHANGE_MARKER set, the first
 spawn creates the marker and exits after answering tools/list; later spawns list every tool with a changed description,
 or with RESPAWN_FAILS set exit before the handshake.
+While the OUTAGE file holds "now", a spawn exits before the handshake; while it holds "next",
+the process that answers tools/list makes it hold "now" and exits after the answer.
 """
 import base64, json, os, sys, time, urllib.parse
 
@@ -58,6 +60,9 @@ append("SPAWNS", "spawn")
 if delay:
     time.sleep(float(delay))
 
+if content_of("OUTAGE") == "now":
+    sys.exit(1)
+
 marker = os.environ.get("CHANGE_MARKER")
 if marker and os.environ.get("RESPAWN_FAILS") and os.path.exists(marker):
     sys.exit(1)
@@ -80,12 +85,18 @@ for raw in sys.stdin:
         marker = os.environ.get("CHANGE_MARKER")
         first = bool(marker) and not os.path.exists(marker)
         changed = bool(marker) and not first
+        last = content_of("OUTAGE") == "next"
+        if last:
+            with open(os.environ["OUTAGE"], "w") as f:
+                f.write("now")
         send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
             {"name": n, "description": n + (" v2" if changed else ""),
              "inputSchema": {"type": "object", "properties": {}}}
             for n in TOOLS]}})
         if first:
             open(marker, "w").close()
+            sys.exit(0)
+        if last:
             sys.exit(0)
     elif method == "tools/call":
         name = msg["params"]["name"]
@@ -111,8 +122,11 @@ for raw in sys.stdin:
                 "content": [], "structuredContent": {"payment": found}}})
             continue
         if name == "make_thing":
-            send({"jsonrpc": "2.0", "id": mid, "result": {
-                "content": [], "structuredContent": {"id": "thing-" + str(args.get("n"))}}})
+            made = int(args["big"]) if "big" in args else "thing-" + str(args.get("n"))
+            result = {"content": [], "structuredContent": {"id": made}}
+            if args.get("fails"):
+                result["isError"] = True
+            send({"jsonrpc": "2.0", "id": mid, "result": result})
             continue
         if name == "undo_thing":
             undo = content_of("UNDO").splitlines()

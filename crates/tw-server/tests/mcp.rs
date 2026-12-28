@@ -327,7 +327,7 @@ fn search_answers_when_nobody_reads_why_a_server_is_unavailable() {
 
     assert_eq!(
         serde_json::from_str::<Value>(&answer).unwrap(),
-        json!({ "tools": [], "unavailableServers": ["fake"] })
+        json!({ "tools": [], "scripts": [], "skills": [], "unavailableServers": ["fake"] })
     );
 }
 

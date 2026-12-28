@@ -5,8 +5,9 @@
 use rusqlite::{Connection, Row, params};
 use serde::Serialize;
 use serde_json::Value;
-use tw_gateway::{Catalog, CatalogTool};
+use tw_gateway::{Catalog, CatalogTool, Reviewed};
 use tw_model::Decision;
+use tw_policy::ReviewKind;
 
 const MAX_HITS: u32 = 50;
 
@@ -17,6 +18,70 @@ pub(crate) struct Hit {
     description: String,
     /// `allow`, or `approve` when each call waits for the user.
     decision: String,
+}
+
+/// A reviewed script or skill.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ReviewHit {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    /// How to run a script or to get the text of a skill.
+    #[serde(rename = "use")]
+    usage: String,
+    #[serde(skip)]
+    pub(crate) kind: ReviewKind,
+}
+
+/// The reviews that stand and match any word of `query` by name or description, the best
+/// first; without words all, in name order. None when the query narrows to a server.
+pub(crate) fn search_reviews(
+    reviews: &[Reviewed],
+    query: &str,
+    limit: u32,
+) -> rusqlite::Result<Vec<ReviewHit>> {
+    let limit = limit.clamp(1, MAX_HITS);
+    let (server, words) = split_server_filter(query);
+    let terms = fts_terms(&words);
+    if server.is_some() || terms.is_empty() && !words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE reviews USING fts5(
+             name, description, at UNINDEXED, tokenize = 'porter unicode61'
+         );",
+    )?;
+    let mut insert = db.prepare("INSERT INTO reviews VALUES (?1, ?2, ?3)")?;
+    for (at, reviewed) in reviews.iter().enumerate().filter(|(_, r)| r.stands) {
+        let review = &reviewed.review;
+        insert.execute(params![review.name.as_str(), review.description, at as i64])?;
+    }
+    let found: Vec<i64> = if terms.is_empty() {
+        db.prepare("SELECT at FROM reviews ORDER BY name LIMIT ?1")?
+            .query_map([limit], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        db.prepare(
+            "SELECT at FROM reviews WHERE reviews MATCH ?1 ORDER BY bm25(reviews), name LIMIT ?2",
+        )?
+        .query_map(params![terms, limit], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let found = found.into_iter().filter_map(|at| reviews.get(at as usize));
+    Ok(found.map(review_hit).collect())
+}
+
+fn review_hit(reviewed: &Reviewed) -> ReviewHit {
+    let review = &reviewed.review;
+    ReviewHit {
+        name: review.name.to_string(),
+        description: review.description.clone(),
+        usage: match review.kind {
+            ReviewKind::Script => format!("tw.run(\"{}\", input)", review.name),
+            ReviewKind::Skill => format!("search with query skill:{}", review.name),
+        },
+        kind: review.kind,
+    }
 }
 
 /// An in-memory index of one catalog.

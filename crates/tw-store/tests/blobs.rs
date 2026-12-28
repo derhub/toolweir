@@ -122,13 +122,16 @@ fn blob_swapped_into_another_row_is_refused() {
     );
 }
 
-/// A schema-1 store as ticket 1 wrote it: plaintext blobs and no run keys.
+/// A schema-1 store whose first run stopped before its first event: a plaintext blob, no key.
 fn schema_one_store(path: &std::path::Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          CREATE TABLE events (run TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
              v INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (run, seq)) WITHOUT ROWID;
+         CREATE TABLE effects (effect_key BLOB PRIMARY KEY, content_key BLOB NOT NULL,
+             lineage TEXT NOT NULL, run TEXT NOT NULL, call TEXT NOT NULL,
+             state TEXT NOT NULL, at INTEGER NOT NULL);
          CREATE TABLE blobs (id INTEGER PRIMARY KEY, run TEXT NOT NULL, data BLOB NOT NULL);
          INSERT INTO blobs (id, run, data) VALUES (1, 'run1', CAST('{}' AS BLOB));
          PRAGMA application_id = {};

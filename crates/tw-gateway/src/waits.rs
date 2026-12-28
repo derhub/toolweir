@@ -44,7 +44,7 @@ pub enum IssuedWait {
 
 #[derive(Debug)]
 pub struct OpenWait {
-    call: CallId,
+    pub(crate) call: CallId,
     name: Option<SignalName>,
     wake_at: Option<WallMs>,
     /// How it ended in the run this one was forked from; it then ends without waiting.
@@ -454,9 +454,9 @@ impl Gateway {
             Some(id) => id,
             None => SignalId::parse(format!("s-{}", random_hex(10)?))?,
         };
-        let payload = tw_model::canonical_json(payload);
+        let payload = serde_json::to_vec(payload)?;
         let mut store = self.store.borrow_mut();
-        let queued = store.put_signal(run, &id, name, payload.as_bytes())?;
+        let queued = store.put_signal(run, &id, name, &payload)?;
         Ok((id, queued))
     }
 }

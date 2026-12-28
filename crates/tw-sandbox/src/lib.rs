@@ -72,7 +72,7 @@ pub struct Report {
 pub struct Usage {
     /// Fuel charged to the run; replayed stretches are free.
     pub fuel: u64,
-    /// Size of the guest's linear memory, which never shrinks.
+    /// Size of the largest linear memory of a guest, which never shrinks.
     pub memory_bytes: u64,
 }
 

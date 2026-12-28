@@ -79,6 +79,7 @@ pub fn unknown(call: &str) -> Body {
 
 pub fn intended_write(call: &str, effect: EffectKey) -> Body {
     Body::Effect(EffectEvent::Intended {
+        review: None,
         call: call_id(call),
         step: step(),
         target: target(),

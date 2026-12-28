@@ -188,6 +188,12 @@ validated_string!(
     validate_token
 );
 validated_string!(
+    /// Name a script or skill was reviewed under; `tw.run(name)` runs a script by it.
+    ScriptName,
+    "script name",
+    validate_token
+);
+validated_string!(
     /// The rule that refused a call, such as `policy:deny` or `limit:rate`.
     RuleId,
     "rule id",

@@ -10,7 +10,7 @@ use tw_model::{
 };
 use tw_store::{Epoch, StoreError};
 
-use crate::{Gateway, GatewayError, RunHandle, Settlement, Start};
+use crate::{Gateway, GatewayError, OpenWait, RunHandle, Settlement, Start};
 
 /// A run taken over for replay, with the script and guest module it recorded.
 #[derive(Debug)]
@@ -45,6 +45,12 @@ impl RunHandle {
     /// Calls and waits the log holds that the replayed script has not issued yet.
     pub fn expects_calls(&self) -> bool {
         self.history.borrow().last_position() > self.issued.get()
+    }
+
+    /// Notes that the script which issued `wait` has ended. A resumed run finds the wait open in
+    /// its log and has to leave it again.
+    pub fn leave_wait(&self, wait: OpenWait) {
+        self.left.borrow_mut().push(wait.call);
     }
 }
 
@@ -130,6 +136,7 @@ impl Gateway {
                 issued: Cell::new(0),
                 history: RefCell::new(history),
                 drafts: RefCell::default(),
+                left: RefCell::default(),
             },
             source: recorded.source,
             module,
@@ -189,10 +196,15 @@ impl Gateway {
         })
     }
 
-    /// Records what the run waits for and gives up the lease. The caller has
-    /// drained every call in flight.
+    /// Records what the run waits for, drops the waits it left, which would wake it for
+    /// nothing, and gives up the lease. The caller has drained every call in flight.
     pub fn suspend(&self, run: &RunHandle, waiting: Waiting) -> Result<(), GatewayError> {
-        self.append(&run.run, run.epoch, Body::Suspended { waiting })?;
+        self.store.borrow_mut().append_suspended(
+            &run.run,
+            run.epoch,
+            waiting,
+            &run.left.borrow(),
+        )?;
         self.release(run)
     }
 

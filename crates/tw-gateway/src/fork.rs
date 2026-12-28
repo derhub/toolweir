@@ -19,7 +19,9 @@
 //! made again may find something else or fail, and a race or a signal may end otherwise. So in a
 //! fork of an unedited script every write that no run above it sent needs approval, whatever
 //! policy says, also one the parent had only not come to yet. In an edited script a new write is
-//! what the user asked for, and policy alone decides.
+//! what the user asked for, and policy or a review alone decides. The writes of a script that
+//! `tw.run` starts are asked about as well when only its caller was edited, so editing the caller
+//! does not bring an unedited script past the question.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -27,7 +29,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::Value;
 use tw_model::{
     BlobRef, Body, CallId, Class, ContentKey, Disposition, EarlierSend, EffectEvent, Event,
-    ForkOrigin, LineageId, Mode, Outcome, Resolution, RunId, ScriptHash, Seq, StepKey, Target,
+    ForkOrigin, LineageId, Mode, Outcome, Resolution, RunId, ScriptHash, ScriptVerdict, Seq,
+    StepKey, Target,
 };
 use tw_store::{EffectState, Epoch};
 
@@ -122,7 +125,7 @@ pub(crate) struct ForkPlan {
     asked: Vec<(ContentKey, Suspect)>,
     /// The parent's sleeps and signals up to the fork point.
     waits: Vec<PlannedWait>,
-    /// The scripts of the parent and the runs above it.
+    /// The scripts of the parent and the runs above it, also those `tw.run` started.
     scripts: Vec<ScriptHash>,
     /// Whether the child runs one of `scripts`.
     unedited: bool,
@@ -257,7 +260,13 @@ impl ForkPlan {
 
     /// Matches the child's next issued call. Each parent call is taken once. The result
     /// depends only on the order of issue, so a resumed fork matches the same way.
-    pub(crate) fn lookup(&mut self, step: &StepKey, content: &ContentKey) -> Option<ForkMatch> {
+    /// `by` is the script that issued the call when `tw.run` started it.
+    pub(crate) fn lookup(
+        &mut self,
+        step: &StepKey,
+        content: &ContentKey,
+        by: Option<&ScriptHash>,
+    ) -> Option<ForkMatch> {
         let ordinal = next_ordinal(&mut self.issued, step.target());
         let again = self.asked.iter().any(|(before, _)| before == content);
         if let Some(call) = self.claim(step, content) {
@@ -280,7 +289,8 @@ impl ForkPlan {
         if let Some((_, suspect)) = asked.find(|(before, _)| before == content) {
             return Some(suspect.clone().into_match(true));
         }
-        self.unedited.then_some(ForkMatch::NotInParent)
+        let unedited = self.unedited || by.is_some_and(|script| self.scripts.contains(script));
+        unedited.then_some(ForkMatch::NotInParent)
     }
 
     /// The parent write that the child's call, which matches none exactly, may stand for.
@@ -442,6 +452,13 @@ impl Gateway {
             None => (Vec::new(), Vec::new()),
         };
         scripts.extend(script);
+        scripts.extend(events.iter().filter_map(|event| match &event.body {
+            Body::ScriptRun(run) => match run.verdict {
+                ScriptVerdict::Reviewed { script, .. } => Some(script),
+                ScriptVerdict::Refused(_) => None,
+            },
+            _ => None,
+        }));
         let mut plan = ForkPlan::new(origin, calls);
         plan.scripts = scripts;
         let ended = |call: &Planned| (call.step.clone(), call.content, call.ended);

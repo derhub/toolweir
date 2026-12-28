@@ -8,11 +8,13 @@ mod ledger;
 mod limits;
 mod log;
 mod modules;
+mod reviews;
 mod waits;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 use tw_model::{CallId, DigestKey, MasterKey, RunId, WallMs};
@@ -22,14 +24,17 @@ pub use lease::Epoch;
 pub use ledger::{EffectRow, EffectState, RepeatCheck};
 pub use limits::CircuitBreakerConfig;
 pub use log::{Appended, RunSummary};
+pub use reviews::StoredReview;
 pub use waits::{Queued, Signal};
 
 /// Stamped into `PRAGMA user_version`; a database stamped higher is refused. Version 1
 /// held plaintext blobs; opening one seals them (version 2). Version 3 adds the
 /// suspended and approval states to the projections, version 4 `superseded` and `dry_run`,
-/// version 5 `sleeping` and `awaiting_signal`.
-const SCHEMA_VERSION: i64 = 5;
-/// First version whose blobs are sealed and whose digest key check precedes the log.
+/// version 5 `sleeping` and `awaiting_signal`. Version 6 adds reviewed scripts, whose events an
+/// older tw cannot read, and digests integers by all their digits; an older store that logged
+/// anything is refused.
+const SCHEMA_VERSION: i64 = 6;
+/// First version whose blobs are sealed.
 const SEALED_VERSION: i64 = 2;
 /// Stamped into `PRAGMA application_id` ("TWE1"). The legacy toolweir database also
 /// stamps `user_version` 1, so the version alone cannot tell the two apart.
@@ -57,6 +62,10 @@ pub enum StoreError {
         "database schema version {found} is newer than the supported version {supported}; upgrade toolweir"
     )]
     SchemaTooNew { found: i64, supported: i64 },
+    #[error(
+        "the store {path} was written by an older tw (schema {found}, this tw needs {SCHEMA_VERSION}) and holds runs. This tw compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the tw that wrote it, or move {path}, {path}-wal and {path}-shm away to start with an empty store, which does not know what was sent before"
+    )]
+    Outdated { path: PathBuf, found: i64 },
     #[error("run {run} is leased by {owner} until {expires_at} ms")]
     LeaseHeld {
         run: RunId,
@@ -129,6 +138,7 @@ pub struct Store {
 /// live under and whether new keys may be created for it.
 pub struct Unkeyed {
     conn: Connection,
+    path: PathBuf,
     store_id: String,
     digest_check: Option<[u8; 32]>,
     may_create_master: bool,
@@ -156,8 +166,10 @@ impl Store {
         })?;
         let mut conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        // Checked before anything writes, so a newer or foreign database stays untouched.
-        check_identity(&conn)?;
+        // Checked before anything writes, so a refused database stays untouched. Closing the
+        // last connection would write what the WAL holds into it.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        check_identity(&conn, path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
@@ -167,7 +179,7 @@ impl Store {
         // Checked again under the write lock: another process may have created the
         // schema since, and the stamp must land in the transaction that creates it.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let fresh = check_identity(&tx)?;
+        let fresh = check_identity(&tx, path)?;
         tx.execute_batch(SCHEMA)?;
         let mut id = [0u8; 16];
         getrandom::fill(&mut id).map_err(|err| StoreError::Random(err.to_string()))?;
@@ -188,11 +200,12 @@ impl Store {
             )?;
         let exists = |sql: &str| tx.query_row(sql, [], |row| row.get::<_, bool>(0));
         let sealed = exists("SELECT EXISTS (SELECT 1 FROM run_keys)")?;
-        let logged =
-            exists("SELECT EXISTS (SELECT 1 FROM effects) OR EXISTS (SELECT 1 FROM events)")?;
+        let logged = holds_log(&tx)?;
         tx.commit()?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
         Ok(Unkeyed {
             conn,
+            path: path.to_path_buf(),
             store_id,
             digest_check: digest_check
                 .as_deref()
@@ -228,8 +241,10 @@ impl Unkeyed {
     /// Binds the keys: the first unlock records a check value of each, every later one
     /// refuses a key whose check differs. A schema-1 store is sealed here.
     pub fn unlock(self, master: &MasterKey, digest: &DigestKey) -> Result<Store, StoreError> {
-        let Self { mut conn, .. } = self;
+        let Self { mut conn, path, .. } = self;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // An older tw may have logged something since the store was prepared.
+        check_identity(&tx, &path)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let (master_check, digest_check): (Option<Vec<u8>>, Option<Vec<u8>>) = tx.query_row(
             "SELECT master_check, digest_check FROM store_meta",
@@ -238,12 +253,8 @@ impl Unkeyed {
         )?;
         let exists = |sql: &str| tx.query_row(sql, [], |row| row.get::<_, bool>(0));
         let sealed = exists("SELECT EXISTS (SELECT 1 FROM run_keys)")?;
-        // A schema-1 store's log was digested under the imported legacy key, which has
-        // no check yet; a sealed store records its check before logging anything.
-        let logged = version >= SEALED_VERSION
-            && exists("SELECT EXISTS (SELECT 1 FROM effects) OR EXISTS (SELECT 1 FROM events)")?;
         verify("master", master_check, master.check(), sealed)?;
-        verify("digest", digest_check, digest.check(), logged)?;
+        verify("digest", digest_check, digest.check(), holds_log(&tx)?)?;
         tx.execute(
             "UPDATE store_meta SET master_check = ?1, digest_check = ?2",
             rusqlite::params![master.check().as_slice(), digest.check().as_slice()],
@@ -385,6 +396,19 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events (
          hash TEXT PRIMARY KEY,
          bytes BLOB NOT NULL
      );
+     CREATE TABLE IF NOT EXISTS scripts (
+         hash TEXT PRIMARY KEY,
+         source TEXT NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS reviews (
+         hash TEXT PRIMARY KEY,
+         record TEXT NOT NULL,
+         at INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS current_reviews (
+         name TEXT PRIMARY KEY,
+         review TEXT NOT NULL REFERENCES reviews (hash)
+     );
      CREATE TABLE IF NOT EXISTS breakers (
          server TEXT PRIMARY KEY,
          failures INTEGER NOT NULL,
@@ -423,9 +447,19 @@ fn compact_if_pending(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Whether anything was logged. Checks the ledger as well: it is what tells a repeated write.
+fn holds_log(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM effects) OR EXISTS (SELECT 1 FROM events)",
+        [],
+        |row| row.get(0),
+    )
+}
+
 /// True for an empty database; refuses one stamped by another application (the legacy
-/// toolweir store included) or by a newer schema.
-fn check_identity(conn: &Connection) -> Result<bool, StoreError> {
+/// toolweir store included) or by a newer schema, and one of an older schema that logged
+/// anything.
+fn check_identity(conn: &Connection, path: &Path) -> Result<bool, StoreError> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let application_id: i64 = conn.query_row("PRAGMA application_id", [], |row| row.get(0))?;
     let objects: i64 =
@@ -441,6 +475,12 @@ fn check_identity(conn: &Connection) -> Result<bool, StoreError> {
         return Err(StoreError::SchemaTooNew {
             found: user_version,
             supported: SCHEMA_VERSION,
+        });
+    }
+    if !fresh && user_version < SCHEMA_VERSION && holds_log(conn)? {
+        return Err(StoreError::Outdated {
+            path: path.to_path_buf(),
+            found: user_version,
         });
     }
     Ok(fresh)

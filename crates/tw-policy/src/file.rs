@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use tw_model::{
     Class, Decision, PolicyHash, RootName, SchemaHash, SecretName, ServerName, Target, ToolName,
@@ -110,7 +110,7 @@ pub struct UpstreamKeySlot {
 
 /// A call whose `args` values may be `$args/...` or `$result/...` JSON Pointers. A reference
 /// is a whole value; one inside other text, or one that would name a secret, is refused.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallTemplate {
     pub tool: ToolName,

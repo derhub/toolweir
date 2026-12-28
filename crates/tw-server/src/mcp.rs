@@ -1,10 +1,11 @@
-//! The MCP server an agent talks to: `search` finds tools, `execute` runs a script. The
-//! agent gets no way to approve, resolve, or change policy; those are CLI commands.
+//! The MCP server an agent talks to: `search` finds tools and reviewed scripts, `execute` runs
+//! a script. The agent gets no way to approve, resolve, review, or change policy; those are
+//! CLI commands.
 
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -16,16 +17,17 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-use tw_gateway::GatewayError;
-use tw_model::{HTTP_TOKEN_ENV, RunId};
+use tw_gateway::{Catalog, Gateway, GatewayError};
+use tw_model::{HTTP_TOKEN_ENV, RunId, ScriptName, large_integers_as_strings, rounded_number};
+use tw_policy::ReviewKind;
 use tw_sandbox::{Sandbox, SandboxError};
 
 use crate::cli::{
     Paths, escape_control, note, open_gateway, read_optional, refuse_plaintext_secrets,
 };
-use crate::search::{Hit, Index};
+use crate::search::{Hit, Index, ReviewHit, search_reviews};
 use crate::wake::{Scheduler, Wakes};
 use crate::{http, script};
 
@@ -42,19 +44,25 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const SEARCH_LOST: &str = "the search ended unexpectedly";
 const RUN_LOST: &str = "the run ended unexpectedly. Do not execute the script again: that would repeat the writes it sent. Ask the user to find the run with tw runs list and continue it with: tw resume <run>";
 
-const INSTRUCTIONS: &str = "Use `search` to find upstream tools and their call signatures, then `execute` one JavaScript program that calls them with tw.call.";
+const INSTRUCTIONS: &str = "Use `search` to find upstream tools and their call signatures, then `execute` one JavaScript program that calls them with tw.call. `search` also lists scripts and skills the user reviewed: prefer a reviewed script that does the job, since its granted calls need no approval.";
 const EXECUTE: &str = "Run JavaScript as the body of an async function; `return` a JSON value. \
 Available: await tw.call(\"server.tool\", args, { step? }), tw.read(server, uri), \
 tw.prompt(server, name, args), tw.fs.read(root, path) and tw.fs.write(root, path, text, { step? }) for \
 text files in the roots the user's policy names, tw.secret(name) as an argument value, console.log, \
 tw.sleep(ms), and tw.signal(name, { timeoutMs? }), which gives the JSON payload the user sends with \
-`tw signal <run> <name> <json>`, or undefined after the timeout. There is no other I/O. Failed calls throw: ToolError (.result holds the reply), ToolDenied, \
-NotSent, DuplicateBlocked. The answer has the run id and a status. For awaiting_approval ask the \
+`tw signal <run> <name> <json>`, or undefined after the timeout. await tw.run(name, input) runs a \
+script the user reviewed, which sees `input`, and gives what it returns; step labels are shared by the \
+whole run, so running a script twice repeats its labels. There is no other I/O. An integer beyond \
+2^53 - 1 in a result, a signal or `input` is a string of its digits: pass it on as it is. A number beyond \
+that range is refused in arguments and in what you return, so write such an id as a string. JSON.parse of a \
+text rounds it as in any JavaScript. Failed calls throw: \
+ToolError (.result holds the reply), ToolDenied, NotSent, DuplicateBlocked, and ScriptError when a \
+reviewed script threw. The answer has the run id and a status. For awaiting_approval ask the \
 user to run `tw approve <run> <call>`, for needs_resolution `tw resolve <run> <call> done|not-done`; \
 the script then continues where it stopped, so do not execute it again. For interrupted ask the \
 user to run the `tw resume <run>` it names; executing again would repeat the writes. \
 sleeping and awaiting_signal are not errors: the run goes on by itself at waitingFor.wakeAt or once the \
-signal is sent. Pass { run } instead of { code } to get what became of a run, or to continue one that can go on. \
+signal is sent. Pass { script, input? } instead of { code } to run one reviewed script, or { run } to get what became of a run, or to continue one that can go on. \
 With dryRun: true reads are sent and writes are not: `writes` lists each write that would have been \
 sent, and the script gets a stand-in result for it.";
 
@@ -75,6 +83,8 @@ const fn default_limit() -> u32 {
 #[serde(deny_unknown_fields)]
 struct RawExecuteArgs {
     code: Option<String>,
+    script: Option<ScriptName>,
+    input: Option<Map<String, Value>>,
     run: Option<RunId>,
     #[serde(default, rename = "dryRun")]
     dry_run: bool,
@@ -95,14 +105,41 @@ impl TryFrom<RawExecuteArgs> for ExecuteArgs {
     type Error = &'static str;
 
     fn try_from(raw: RawExecuteArgs) -> Result<Self, Self::Error> {
-        let RawExecuteArgs { code, run, dry_run } = raw;
-        match (code, run) {
-            (Some(code), None) => Ok(Self::New { code, dry_run }),
-            (None, Some(_)) if dry_run => Err("dryRun goes with code, not with run"),
-            (None, Some(run)) => Ok(Self::Run(run)),
-            _ => Err("give either code or run"),
+        let RawExecuteArgs {
+            code,
+            script,
+            input,
+            run,
+            dry_run,
+        } = raw;
+        if input.is_some() && script.is_none() {
+            return Err("input goes with script");
+        }
+        let mut given = input.iter().flat_map(Map::values);
+        if given.any(|value| rounded_number(value).is_some()) {
+            return Err("input holds a number too large to pass on exactly; pass it as a string");
+        }
+        match (code, script, run) {
+            (Some(code), None, None) => Ok(Self::New { code, dry_run }),
+            (None, Some(script), None) => Ok(Self::New {
+                code: call_of(&script, input.unwrap_or_default()),
+                dry_run,
+            }),
+            (None, None, Some(_)) if dry_run => {
+                Err("dryRun goes with code or script, not with run")
+            }
+            (None, None, Some(run)) => Ok(Self::Run(run)),
+            _ => Err("give one of code, script and run"),
         }
     }
+}
+
+/// The program that runs one reviewed script, so it starts the same way as from any other.
+fn call_of(script: &ScriptName, input: Map<String, Value>) -> String {
+    let input = large_integers_as_strings(Value::Object(input));
+    // As text, because a member `__proto__` of an object literal is no member.
+    let input = Value::from(input.to_string());
+    format!("return await tw.run(\"{script}\", JSON.parse({input}));")
 }
 
 /// The search index of one catalog, valid while the configuration it was built from is.
@@ -118,10 +155,51 @@ impl Indexed {
         self.config == *config && self.built.elapsed() < CATALOG_TTL
     }
 
-    fn answer(&self, args: &SearchArgs) -> Result<Value> {
-        let tools: Vec<Hit> = self.index.search(&args.query, args.limit)?;
-        Ok(json!({ "tools": tools, "unavailableServers": self.unavailable }))
+    fn new(catalog: &Catalog, config: [String; 2]) -> Result<Self> {
+        for (server, reason) in &catalog.unavailable {
+            let reason = escape_control(reason);
+            note(&format!("tw: cannot list {server}: {reason}"));
+        }
+        let unavailable = catalog.unavailable.iter();
+        Ok(Self {
+            index: Index::build(catalog)?,
+            unavailable: unavailable.map(|(server, _)| server.to_string()).collect(),
+            config,
+            built: Instant::now(),
+        })
     }
+}
+
+/// The scripts and skills a search finds.
+struct FoundReviews {
+    scripts: Vec<ReviewHit>,
+    skills: Vec<ReviewHit>,
+}
+
+/// Read from the store on every search: a withdrawn review is gone at once.
+fn find_reviews(gateway: &Gateway, args: &SearchArgs) -> Result<FoundReviews> {
+    let found = search_reviews(&gateway.reviews()?, &args.query, args.limit)?;
+    let (scripts, skills) = found
+        .into_iter()
+        .partition(|hit| hit.kind == ReviewKind::Script);
+    Ok(FoundReviews { scripts, skills })
+}
+
+/// The answer to `skill:<name>`: that skill with its text.
+fn read_skill(gateway: &Gateway, name: &str) -> Result<Value> {
+    let is_named = |review: &tw_policy::Review| {
+        review.kind == ReviewKind::Skill && review.name.as_str() == name
+    };
+    let mut reviews = gateway.reviews()?.into_iter().map(|found| found.review);
+    let Some(skill) = reviews.find(is_named) else {
+        return Err(anyhow!("there is no reviewed skill {name:?}"));
+    };
+    let text = gateway.store().script(&skill.script)?;
+    Ok(json!({ "skills": [{
+        "name": skill.name,
+        "description": skill.description,
+        "text": text.context("the store does not hold the text of the skill")?,
+    }]}))
 }
 
 #[derive(Clone)]
@@ -182,37 +260,50 @@ async fn serve_stdio(server: Server) -> Result<()> {
 
 impl Server {
     async fn search(&self, args: SearchArgs) -> Result<Value> {
+        let paths = self.paths.clone();
+        if let Some(name) = args.query.trim().strip_prefix("skill:") {
+            let name = name.to_owned();
+            return on_own_thread(None, SEARCH_LOST, move || async move {
+                read_skill(&open_gateway(&paths, false)?, &name)
+            })
+            .await;
+        }
         let read = |file| read_optional(&self.paths.config.join(file));
         let config = [read("servers.toml")?, read("policy.toml")?];
-        if let Some(indexed) = &*self.indexed.lock().unwrap_or_else(PoisonError::into_inner)
-            && indexed.is_current(&config)
-        {
-            return indexed.answer(&args);
-        }
-        let paths = self.paths.clone();
-        let catalog = on_own_thread(None, SEARCH_LOST, move || async move {
-            Ok(open_gateway(&paths, false)?.catalog().await)
+        let is_indexed = self
+            .indexed()
+            .as_ref()
+            .is_some_and(|indexed| indexed.is_current(&config));
+        let (args, catalog, found) = on_own_thread(None, SEARCH_LOST, move || async move {
+            let gateway = open_gateway(&paths, false)?;
+            let found = find_reviews(&gateway, &args)?;
+            let catalog = match is_indexed {
+                true => None,
+                false => Some(gateway.catalog().await),
+            };
+            Ok((args, catalog, found))
         })
         .await?;
-        for (server, reason) in &catalog.unavailable {
-            note(&format!(
-                "tw: cannot list {server}: {}",
-                escape_control(reason)
-            ));
-        }
-        let indexed = Indexed {
-            index: Index::build(&catalog)?,
-            unavailable: catalog
-                .unavailable
-                .iter()
-                .map(|(server, _)| server.to_string())
-                .collect(),
-            config,
-            built: Instant::now(),
+        let fresh = match catalog {
+            Some(catalog) => Some(Indexed::new(&catalog, config)?),
+            None => None,
         };
-        let answer = indexed.answer(&args);
-        *self.indexed.lock().unwrap_or_else(PoisonError::into_inner) = Some(indexed);
-        answer
+        let mut indexed = self.indexed();
+        if fresh.is_some() {
+            *indexed = fresh;
+        }
+        let indexed = indexed.as_ref().context(SEARCH_LOST)?;
+        let tools: Vec<Hit> = indexed.index.search(&args.query, args.limit)?;
+        Ok(json!({
+            "tools": tools,
+            "scripts": found.scripts,
+            "skills": found.skills,
+            "unavailableServers": indexed.unavailable,
+        }))
+    }
+
+    fn indexed(&self) -> MutexGuard<'_, Option<Indexed>> {
+        self.indexed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs the script to its end or suspension, even when the client stops waiting.
@@ -314,7 +405,7 @@ impl ServerHandler for Server {
         Ok(ListToolsResult::with_all_items(vec![
             Tool::new(
                 "search",
-                "Find upstream tools by words in their name or description. `server:<name>` narrows to one server; an empty query lists tools.",
+                "Find upstream tools, reviewed scripts and skills by words in their name or description. `server:<name>` narrows to the tools of one server, `skill:<name>` gives the text of a skill; an empty query lists all.",
                 object(json!({
                     "type": "object",
                     "properties": {
@@ -331,6 +422,8 @@ impl ServerHandler for Server {
                     "type": "object",
                     "properties": {
                         "code": { "type": "string" },
+                        "script": { "type": "string", "description": "name of a reviewed script to run, instead of code" },
+                        "input": { "type": "object", "description": "what the reviewed script gets as input" },
                         "run": { "type": "string", "description": "id of an earlier run to go on with, instead of code" },
                         "dryRun": { "type": "boolean", "default": false },
                     },

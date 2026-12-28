@@ -8,6 +8,7 @@ mod mcp;
 mod own;
 mod runs;
 mod script;
+mod scripts;
 mod search;
 mod wake;
 

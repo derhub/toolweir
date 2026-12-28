@@ -244,6 +244,23 @@ async fn upstream_key_retry_inside_window() {
 }
 
 #[tokio::test]
+async fn a_retry_carries_the_arguments_of_the_first_send_to_the_digit() {
+    let fx = Fixture::new();
+    let args = json!({"id": 9_007_199_254_740_993_u64, "rate": 1.0});
+    fx.lose(&keyed(""), "keyed_write", args).await;
+
+    fx.restart(&keyed("")).await;
+
+    let sends = fx.sends_of("keyed_write");
+    let sent = r#""id": 9007199254740993, "#;
+    assert_eq!(
+        (sends.len(), &sends[0], sends[0].contains(sent)),
+        (2, &sends[1], true)
+    );
+    assert!(sends[0].ends_with(r#""rate": 1.0}"#), "{}", sends[0]);
+}
+
+#[tokio::test]
 async fn no_key_no_probe_stays_unknown() {
     let fx = Fixture::new();
     let policy = entry("die_after_read", "write", "allow", "");

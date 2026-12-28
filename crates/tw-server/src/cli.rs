@@ -18,8 +18,8 @@ use tw_gateway::{
     RollbackRequest, ServersFile, Unchecked, Verdict,
 };
 use tw_model::{
-    Body, CallId, LineageId, Mode, RunId, SecretName, ServerName, SignalId, SignalName, StepLabel,
-    Target, ToolName,
+    Body, CallId, LineageId, Mode, RunId, ScriptName, SecretName, ServerName, SignalId, SignalName,
+    StepLabel, Target, ToolName, rounded_number,
 };
 use tw_policy::Policy;
 use tw_sandbox::SandboxError;
@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use crate::approve::{self, TerminalApprover};
 use crate::own::own_paths;
 use crate::runs::cause_name;
-use crate::{mcp, runs, script};
+use crate::{mcp, runs, script, scripts};
 
 /// Exit code when the outcome of a call is unknown and needs `tw resolve`.
 pub(crate) const EXIT_UNKNOWN: u8 = 3;
@@ -163,6 +163,11 @@ enum GatewayCommand {
         #[arg(long)]
         approve: bool,
     },
+    /// Review the scripts agents may run by name with `tw.run`, and skills.
+    Scripts {
+        #[command(subcommand)]
+        command: ScriptsCommand,
+    },
     /// Serve `search` and `execute` to an agent over MCP, on stdio by default.
     Mcp {
         /// Serve Streamable HTTP at `http://<addr>/mcp` instead. Clients authenticate
@@ -186,6 +191,25 @@ enum SecretCommand {
 enum RunsCommand {
     List,
     Show { run: String },
+}
+
+#[derive(Subcommand)]
+enum ScriptsCommand {
+    /// Show a script or skill with what it would be granted, and record the review once you
+    /// agree on the terminal. It replaces the review the name had.
+    Review {
+        /// TOML file with `name`, `description`, `file` (relative to it) and optionally
+        /// `kind = "skill"`, `runs = ["<script>"]` and `[[grant]]` tables with
+        /// `tool = "<server>.<tool>"` and `compensate`, written as in policy.toml.
+        manifest: PathBuf,
+    },
+    /// List the current reviews.
+    List,
+    /// Show one review and the reviewed text.
+    Show { name: String },
+    /// Take back a review: `tw.run` refuses the name, and a run that uses it is asked about
+    /// its writes again.
+    Withdraw { name: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -370,6 +394,14 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             };
             rollback(&gateway, &request).await
         }
+        GatewayCommand::Scripts { command } => match command {
+            ScriptsCommand::Review { manifest } => scripts::review(&gateway, &manifest).await,
+            ScriptsCommand::List => scripts::list(&gateway),
+            ScriptsCommand::Show { name } => scripts::show(&gateway, &ScriptName::parse(name)?),
+            ScriptsCommand::Withdraw { name } => {
+                scripts::withdraw(&gateway, &ScriptName::parse(name)?)
+            }
+        },
         GatewayCommand::Mcp {
             http,
             allow_non_loopback,
@@ -394,6 +426,7 @@ fn settles_unknowns(gateway: &Gateway, command: &GatewayCommand) -> anyhow::Resu
         | GatewayCommand::Deny { .. }
         | GatewayCommand::Fork { .. }
         | GatewayCommand::Rollback { .. }
+        | GatewayCommand::Scripts { .. }
         | GatewayCommand::Signal { .. } => return Ok(false),
         GatewayCommand::Runs { .. } | GatewayCommand::Mcp { .. } => {
             return Ok(true);
@@ -475,7 +508,9 @@ async fn call(
         Ok(_) => bail!("arguments must be a JSON object"),
         Err(err) => bail!("arguments are not valid JSON: {err}"),
     };
-    refuse_plaintext_secrets(gateway, "arguments", &Value::Object(args.clone()))?;
+    let given = Value::Object(args.clone());
+    refuse_plaintext_secrets(gateway, "arguments", &given)?;
+    refuse_rounded("arguments hold", &given)?;
     let label = step.map(StepLabel::parse).transpose()?;
     let lineage = label
         .as_ref()
@@ -605,6 +640,7 @@ fn signal(
     let payload: Value = serde_json::from_str(payload)
         .map_err(|err| anyhow::anyhow!("the payload is not valid JSON: {err}"))?;
     refuse_plaintext_secrets(gateway, "contents of the payload", &payload)?;
+    refuse_rounded("the payload holds", &payload)?;
     // Both are logged as they are, and no handle can stand in for them.
     let words = [
         ("signal name", Some(name.as_str())),
@@ -698,6 +734,7 @@ fn given_result(
     let result = serde_json::from_str(result)
         .map_err(|err| anyhow::anyhow!("--result is not valid JSON: {err}"))?;
     refuse_plaintext_secrets(gateway, "contents of --result", &result)?;
+    refuse_rounded("--result holds", &result)?;
     Ok(result)
 }
 
@@ -712,6 +749,17 @@ pub(crate) fn refuse_plaintext_secrets(
     if let Some(name) = held_secret(gateway, what, input)? {
         bail!(
             "the {what} hold the value of secret {name}; pass {{\"$secret\": \"{name}\"}} instead"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a number that may have been rounded when `input` was read, because it would be sent
+/// or given to a script as another one.
+fn refuse_rounded(holds: &str, input: &Value) -> anyhow::Result<()> {
+    if let Some(number) = rounded_number(input) {
+        bail!(
+            "{holds} a number too large to pass on exactly (read as {number}); pass it as a string"
         );
     }
     Ok(())

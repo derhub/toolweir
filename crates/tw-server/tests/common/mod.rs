@@ -117,6 +117,24 @@ impl Home {
         child.wait_with_output().unwrap()
     }
 
+    /// Runs `tw` with a terminal on stdin where the user types `answer`.
+    #[cfg(unix)]
+    pub fn tw_on_terminal(&self, args: &[&str], answer: &str) -> Output {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::ptr::null_mut;
+        let (mut user, mut terminal) = (-1, -1);
+        // SAFETY: openpty fills in the two descriptors; the null pointers ask for defaults.
+        let opened =
+            unsafe { libc::openpty(&mut user, &mut terminal, null_mut(), null_mut(), null_mut()) };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: openpty opened both and nothing else owns them.
+        let (user, terminal) =
+            unsafe { (OwnedFd::from_raw_fd(user), OwnedFd::from_raw_fd(terminal)) };
+        let mut user = std::fs::File::from(user);
+        user.write_all(answer.as_bytes()).unwrap();
+        self.command_for(args).stdin(terminal).output().unwrap()
+    }
+
     pub fn command_for(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tw"));
         cmd.args(args)

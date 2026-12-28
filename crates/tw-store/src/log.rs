@@ -101,6 +101,28 @@ impl Store {
         Ok(Appended::Recorded(event))
     }
 
+    /// Appends that `run` is suspended, and drops its open waits that it `left` behind, in one
+    /// transaction. One that was dropped before is no error.
+    pub fn append_suspended(
+        &mut self,
+        run: &RunId,
+        epoch: Epoch,
+        waiting: Waiting,
+        left: &[CallId],
+    ) -> Result<Event, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        lease::check_epoch(&tx, run, epoch)?;
+        let at = now();
+        let suspended = Body::Suspended { waiting };
+        project(&tx, run, at, &suspended)?;
+        waits::drop_left(&tx, run, left)?;
+        let event = insert_event(&tx, run, at, suspended)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
     /// Appends the `RunStarted` of `run`, a fork or a rollback of the unfinished `parent`,
     /// and ends `parent` as superseded by it, in one transaction, so never both can go on or
     /// neither. The signals `parent` had not taken go to `run` as far as their name `passes`.
@@ -321,6 +343,7 @@ fn project(
             waits::project(tx, run, wait)?;
             Ok(Reservation::Reserved)
         }
+        (Body::ScriptRun(_), Some(_)) => Ok(Reservation::Reserved),
         (Body::Suspended { waiting }, Some(_)) => {
             let state = match waiting {
                 Waiting::Approval(_) | Waiting::Resolution(_) => "suspended",

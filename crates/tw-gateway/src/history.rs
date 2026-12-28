@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 use tw_model::{
     ApprovalReason, Body, CallId, Class, ContentKey, EarlierSend, EffectEvent, Event, Issued,
-    Outcome, Resolution, RuleId, RunId, SchemaHash, Seq, StepKey, UnknownCause, WaitEvent, WallMs,
+    Outcome, Resolution, RuleId, RunId, SchemaHash, ScriptRun, Seq, StepKey, UnknownCause,
+    WaitEvent, WallMs,
 };
 
 use crate::waits::{PastWait, WaitRequest, requested, slept};
@@ -20,6 +21,7 @@ pub(crate) const DECLINED: &str = "approval:declined";
 pub(crate) struct History {
     calls: BTreeMap<u32, PastCall>,
     waits: BTreeMap<u32, PastWait>,
+    scripts: BTreeMap<u32, ScriptRun>,
     /// Outcomes not yet delivered again, in the order their events were committed.
     settled: VecDeque<(u32, Settlement)>,
     asked: HashMap<ContentKey, Asked>,
@@ -83,6 +85,11 @@ impl History {
 
     pub(crate) fn wait(&self, position: u32) -> Option<&PastWait> {
         self.waits.get(&position)
+    }
+
+    /// The `tw.run` at `position`.
+    pub(crate) fn script(&self, position: u32) -> Option<&ScriptRun> {
+        self.scripts.get(&position)
     }
 
     pub(crate) fn next_settled(&mut self) -> Option<(u32, Settlement)> {
@@ -150,7 +157,8 @@ impl History {
     pub(crate) fn last_position(&self) -> u32 {
         let call = self.calls.last_key_value().map(|(last, _)| *last);
         let wait = self.waits.last_key_value().map(|(last, _)| *last);
-        call.max(wait).unwrap_or(0)
+        let script = self.scripts.last_key_value().map(|(last, _)| *last);
+        call.max(wait).max(script).unwrap_or(0)
     }
 }
 
@@ -173,6 +181,11 @@ impl Gateway {
                     if let Some((at, ending)) = history.fold_wait(id, event.at, wait) {
                         endings.insert(id, (event.seq, at, wait.call().clone(), ending));
                     }
+                    continue;
+                }
+                Body::ScriptRun(script) => {
+                    let id = position(&script.call).ok_or_else(corrupt)?;
+                    history.scripts.insert(id, script.clone());
                     continue;
                 }
                 _ => continue,

@@ -267,7 +267,7 @@ fn fork_names_the_signals_it_does_not_get() {
 }
 
 #[test]
-fn execute_takes_either_code_or_a_run() {
+fn execute_takes_one_of_code_script_and_run() {
     let home = Home::fake("");
     let mut mcp = home.mcp(&[], &[]).initialize();
     let mut refusal = |args: Value| {
@@ -283,16 +283,20 @@ fn execute_takes_either_code_or_a_run() {
     let refused = [
         refusal(json!({})),
         refusal(json!({ "code": "return 1;", "run": "r-1" })),
+        refusal(json!({ "code": "return 1;", "script": "pay" })),
         refusal(json!({ "run": "r-1", "dryRun": true })),
+        refusal(json!({ "code": "return 1;", "input": {} })),
     ];
 
-    let either = Some("invalid arguments: give either code or run".to_owned());
+    let one = Some("invalid arguments: give one of code, script and run".to_owned());
     assert_eq!(
         refused,
         [
-            either.clone(),
-            either,
-            Some("invalid arguments: dryRun goes with code, not with run".to_owned()),
+            one.clone(),
+            one.clone(),
+            one,
+            Some("invalid arguments: dryRun goes with code or script, not with run".to_owned()),
+            Some("invalid arguments: input goes with script".to_owned()),
         ]
     );
     assert_eq!(stdout(&home.tw(&["runs", "list"])), "");

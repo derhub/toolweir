@@ -1,6 +1,7 @@
-//! Terminal approval for `tw call`, `tw rollback`, and `tw approve`. Adapted from the legacy `src/promotion/approval.rs`
-//! (`tool_call_message`, `prompt_tty`), TTY only: without a terminal on stdin the call
-//! is declined, so nothing is approved by piping an answer in.
+//! Terminal approval for `tw call`, `tw rollback`, `tw approve`, and `tw scripts review`.
+//! Adapted from the legacy `src/promotion/approval.rs` (`tool_call_message`, `prompt_tty`),
+//! TTY only: without a terminal on stdin the call is declined, so nothing is approved by
+//! piping an answer in.
 
 use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
@@ -133,13 +134,19 @@ fn utc_minute(at: WallMs) -> String {
 
 /// `flag` is the option that approves without a terminal.
 fn prompt_tty(message: &str, flag: &str, target: &Target) -> bool {
+    let allow = match target {
+        Target::Fs { root, .. } => format!("allow it in [fs.root.{root}] of policy.toml"),
+        _ => "allow the tool in policy.toml with the schema above".to_owned(),
+    };
+    ask_tty(message, &format!("Pass {flag}, or {allow}."))
+}
+
+/// Shows `message` and asks for a yes on the terminal. Without one the answer is no, and
+/// `otherwise` tells the user what to do instead.
+pub(crate) fn ask_tty(message: &str, otherwise: &str) -> bool {
     eprintln!("\n--- tw approval request ---\n{message}");
     if !io::stdin().is_terminal() {
-        let allow = match target {
-            Target::Fs { root, .. } => format!("allow it in [fs.root.{root}] of policy.toml"),
-            _ => "allow the tool in policy.toml with the schema above".to_owned(),
-        };
-        eprintln!("Declined: stdin is not a terminal. Pass {flag}, or {allow}.");
+        eprintln!("Declined: stdin is not a terminal. {otherwise}");
         return false;
     }
     eprint!("Approve? [y/N]: ");

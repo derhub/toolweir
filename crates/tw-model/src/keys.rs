@@ -15,6 +15,7 @@ use thiserror::Error;
 use zeroize::Zeroize;
 
 use crate::ids::{LineageId, StepLabel, Target};
+use crate::numbers::MAX_SAFE_INTEGER;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -125,6 +126,13 @@ bytes32!(
     "sha256:"
 );
 bytes32!(
+    /// SHA-256 of a review record as stored: the script's hash, what it is granted, and the
+    /// reviews of the scripts it runs.
+    ReviewHash,
+    "review hash",
+    "sha256:"
+);
+bytes32!(
     /// SHA-256 of a guest module's bytes.
     ModuleHash,
     "module hash",
@@ -163,6 +171,21 @@ impl SchemaHash {
 impl ScriptHash {
     pub fn of(source: &[u8]) -> Self {
         Self(sha256(source))
+    }
+}
+
+impl ReviewHash {
+    pub fn of(record: &[u8]) -> Self {
+        Self(sha256(record))
+    }
+}
+
+impl Seed {
+    /// The seed of the script that the `position`-th request of a run with this seed starts.
+    pub fn nested(&self, position: u32) -> Self {
+        let mut input = self.0.to_vec();
+        input.extend(position.to_be_bytes());
+        Self(sha256(&input))
     }
 }
 
@@ -252,7 +275,7 @@ impl fmt::Debug for MasterKey {
 
 impl ArgsDigest {
     pub fn compute(key: &DigestKey, args: &Value) -> Self {
-        Self(key.mac("tw.args", canonical_json(args).as_bytes()))
+        Self(key.mac("tw.args", exact_json(args).as_bytes()))
     }
 }
 
@@ -290,7 +313,7 @@ impl SendDigest {
         let mut object = Map::new();
         object.insert("args".to_owned(), Value::Object(args.clone()));
         object.insert("server".to_owned(), server.clone());
-        Self(key.mac("tw.send", canonical_json(&Value::Object(object)).as_bytes()))
+        Self(key.mac("tw.send", exact_json(&Value::Object(object)).as_bytes()))
     }
 }
 
@@ -436,18 +459,27 @@ impl StepAssigner {
 }
 
 /// RFC 8785 (JCS) serialization: object members sorted by UTF-16 code units, no
-/// whitespace, ECMAScript number and string forms.
-pub fn canonical_json(value: &Value) -> String {
+/// whitespace, ECMAScript number and string forms. It rounds an integer beyond
+/// [`MAX_SAFE_INTEGER`] to a double, so it is neither to be stored nor to be sent.
+fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
-    write_value(value, &mut out);
+    write_value(value, write_number, &mut out);
     out
 }
 
-fn write_value(value: &Value, out: &mut String) {
+/// [`canonical_json`] with every digit of an integer. Arguments are compared by the digest of
+/// this: were two ids one, the write of the second would be taken for a repeat of the first.
+fn exact_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_value(value, write_exact_number, &mut out);
+    out
+}
+
+fn write_value(value: &Value, number: fn(&Number, &mut String), out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => write_number(n, out),
+        Value::Number(n) => number(n, out),
         Value::String(s) => write_string(s, out),
         Value::Array(items) => {
             out.push('[');
@@ -455,7 +487,7 @@ fn write_value(value: &Value, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                write_value(item, out);
+                write_value(item, number, out);
             }
             out.push(']');
         }
@@ -469,7 +501,7 @@ fn write_value(value: &Value, out: &mut String) {
                 }
                 write_string(key, out);
                 out.push(':');
-                write_value(item, out);
+                write_value(item, number, out);
             }
             out.push('}');
         }
@@ -494,9 +526,15 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Integers JavaScript holds exactly print as integers.
-const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+fn write_exact_number(n: &Number, out: &mut String) {
+    if n.is_f64() {
+        write_number(n, out);
+    } else {
+        out.push_str(&n.to_string());
+    }
+}
 
+/// Integers JavaScript holds exactly print as integers.
 fn write_number(n: &Number, out: &mut String) {
     if let Some(u) = n.as_u64().filter(|u| *u <= MAX_SAFE_INTEGER) {
         out.push_str(&u.to_string());
@@ -648,6 +686,23 @@ mod tests {
             let value: Value = serde_json::from_str(input).unwrap();
             assert_eq!(canonical_json(&value), expected, "input {input}");
         }
+    }
+
+    #[test]
+    fn digests_tell_integers_apart_that_are_one_double() {
+        let digests = |id: u64| {
+            let args = json!({"to": [{"id": id}]});
+            let sent = SendDigest::compute(&key(), &Value::Null, args.as_object().unwrap());
+            (ArgsDigest::compute(&key(), &args), sent)
+        };
+
+        let (one, next) = (
+            digests(9_007_199_254_740_992),
+            digests(9_007_199_254_740_993),
+        );
+
+        assert_ne!(one.0, next.0);
+        assert_ne!(one.1, next.1);
     }
 
     #[test]

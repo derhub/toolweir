@@ -283,6 +283,19 @@ pub(crate) fn close(tx: &Transaction<'_>, run: &RunId) -> Result<(), StoreError>
     Ok(())
 }
 
+/// Drops the open waits `left` by scripts of the run that ended.
+pub(crate) fn drop_left(
+    tx: &Transaction<'_>,
+    run: &RunId,
+    left: &[CallId],
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare("DELETE FROM waits WHERE run = ?1 AND call = ?2")?;
+    for call in left {
+        stmt.execute(params![run.as_str(), call.as_str()])?;
+    }
+    Ok(())
+}
+
 fn open(
     tx: &Transaction<'_>,
     run: &RunId,

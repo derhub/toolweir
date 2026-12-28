@@ -226,6 +226,7 @@ impl Gateway {
             upstream_key,
             replaces,
             directory,
+            review,
         }) = intended
         else {
             return Ok(None);
@@ -248,6 +249,8 @@ impl Gateway {
             reverses: None,
             replaces: *replaces,
             directory: directory.clone(),
+            review: *review,
+            granted_by: None,
             annotations: Annotations::default(),
         }))
     }

@@ -17,6 +17,7 @@ mod history;
 mod invoke;
 mod recover;
 mod resolve;
+mod review;
 mod saga;
 mod scheduler;
 mod script;
@@ -30,8 +31,9 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
-    BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode, RuleId,
-    RunId, Seed, SignalName, StepAssigner, StepLabel, Target, UnknownCause, WallMs,
+    BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode,
+    ReviewHash, RuleId, RunId, ScriptName, Seed, SignalName, StepAssigner, StepLabel, Target,
+    UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
@@ -45,6 +47,7 @@ pub use fs::OwnPaths;
 pub use invoke::{Issue, IssuedCall};
 pub use recover::Recovered;
 pub use resolve::{Unchecked, Verdict};
+pub use review::{IssuedScript, Reviewed, RunningScript, ScriptRequest, StartedScript};
 pub use saga::{Left, Rollback, RollbackRequest, Stuck};
 pub use scheduler::Standing;
 pub use script::ResumedRun;
@@ -86,6 +89,11 @@ pub enum GatewayError {
     /// A forked run took over the result of a write that no longer stands.
     #[error("run {run} call {call} was rolled back, so no fork can go on with its result")]
     RolledBack { run: RunId, call: CallId },
+    #[error("{name} cannot be reviewed: {reason}")]
+    NotReviewable { name: ScriptName, reason: String },
+    /// A run started a script under this review, and the store no longer holds it.
+    #[error("review {0} or its script is not in the store")]
+    MissingReview(ReviewHash),
     /// Replay issued a call the log does not hold in that position.
     #[error("run {run} diverged from its log at call {call}")]
     Diverged { run: RunId, call: CallId },
@@ -222,6 +230,8 @@ pub struct RunHandle {
     history: RefCell<history::History>,
     /// What the file writes a dry run held back would have left.
     drafts: RefCell<HashMap<fs::FileId, String>>,
+    /// Open waits of scripts that ended, which nothing is to end any more.
+    left: RefCell<Vec<CallId>>,
 }
 
 pub struct Gateway {
@@ -335,7 +345,7 @@ impl Gateway {
         };
         let mut store = self.store.borrow_mut();
         let epoch = store.acquire(&run, &self.owner, now(), LEASE_MARGIN)?;
-        let input = store.put_blob(&run, tw_model::canonical_json(start.input).as_bytes())?;
+        let input = store.put_blob(&run, &serde_json::to_vec(start.input)?)?;
         let (runtime, source) = match start.module {
             Some(module) => (
                 Some(store.put_module(module)?),
@@ -378,6 +388,7 @@ impl Gateway {
             issued: Cell::new(0),
             history: RefCell::default(),
             drafts: RefCell::default(),
+            left: RefCell::default(),
         })
     }
 
@@ -428,9 +439,10 @@ impl Gateway {
         committed_at(run, &appended)
     }
 
+    /// Stores `value` with every number as it is: it is sent, shown, or given to a script later.
     fn put_json(&self, run: &RunId, value: &Value) -> Result<BlobRef, GatewayError> {
-        let bytes = tw_model::canonical_json(value);
-        Ok(self.store.borrow_mut().put_blob(run, bytes.as_bytes())?)
+        let bytes = serde_json::to_vec(value)?;
+        Ok(self.store.borrow_mut().put_blob(run, &bytes)?)
     }
 
     /// Loads every secret the policy or the vault's sources name into the scrubber, so a

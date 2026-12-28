@@ -9,13 +9,13 @@ use wasmtime::{
 };
 
 use crate::determinism::{DEADLINE_TICKS, FUEL_BUDGET, SCRIPT_MEMORY, THREAD_STACK, memory_limits};
-use crate::host_api::{HostRequest, parse_request};
+use crate::host_api::{HostRequest, Unusable, parse_request};
 use crate::{SandboxError, Usage};
 
 /// Requests and log lines one stretch may hand over, and the size of a result.
 const MAX_PAYLOAD: usize = 8 << 20;
-/// Calls and waits one run may issue; each adds at least two events to its log.
-const MAX_CALLS: u32 = 5_000;
+/// Calls, waits and scripts one run may issue; each adds at least two events to its log.
+pub(crate) const MAX_CALLS: u32 = 5_000;
 
 /// What the script does next.
 pub(crate) enum Input {
@@ -26,17 +26,18 @@ pub(crate) enum Input {
 struct Command {
     input: Input,
     clock_ms: i64,
-    /// Whether the stretch counts against the fuel budget; replay does not.
-    charged: bool,
+    /// What the stretch may use of the run's budget; `None` for replay, which is free.
+    fuel: Option<u64>,
 }
 
 /// What one stretch of the script produced.
 #[derive(Debug)]
 pub(crate) struct Turn {
-    /// In issue order; the n-th request of a run has op id n.
+    /// In issue order; the n-th request of a guest has op id n.
     pub(crate) requests: Vec<HostRequest>,
     pub(crate) logs: Vec<String>,
     pub(crate) state: State,
+    /// Of this stretch.
     pub(crate) usage: Usage,
 }
 
@@ -45,7 +46,10 @@ pub(crate) enum State {
     /// Every job ran; the script waits for an outcome.
     Idle,
     Done(String),
+    /// The script threw, or ran out of memory, as it would again on replay.
     Failed(String),
+    /// Stopped at a limit replay does not have.
+    Stopped(String),
     /// Stopped by the wall clock, which says nothing about the script itself.
     TimedOut,
 }
@@ -73,13 +77,13 @@ impl Guest {
         &self,
         input: Input,
         clock_ms: i64,
-        charged: bool,
+        fuel: Option<u64>,
     ) -> Result<(), SandboxError> {
         self.commands
             .send(Command {
                 input,
                 clock_ms,
-                charged,
+                fuel,
             })
             .map_err(|_| SandboxError::GuestLost)
     }
@@ -102,7 +106,7 @@ struct Host {
 
 /// A limit an import enforces. It ends the script like any other trap.
 #[derive(Debug, thiserror::Error)]
-enum Refused {
+pub(crate) enum Refused {
     #[error("the script handed over more than 8 MiB of requests and log lines at once")]
     Payload,
     #[error("the script issued more than 5000 calls and waits")]
@@ -118,7 +122,6 @@ struct Vm {
     start: TypedFunc<(u32, u32, u32, u32), u32>,
     settle: TypedFunc<(u32, u32, u32), u32>,
     output: TypedFunc<(), u64>,
-    fuel_left: u64,
 }
 
 fn serve(
@@ -166,32 +169,25 @@ impl Vm {
             settle: instance.get_typed_func(&mut store, "tw_settle")?,
             output: instance.get_typed_func(&mut store, "tw_output")?,
             store,
-            fuel_left: FUEL_BUDGET,
         })
     }
 
     fn stretch(&mut self, command: Command) -> Result<Turn, wasmtime::Error> {
-        let fuel = if command.charged {
-            self.fuel_left
-        } else {
-            u64::MAX
-        };
+        let fuel = command.fuel.unwrap_or(u64::MAX);
         self.store.set_fuel(fuel)?;
         self.store.set_epoch_deadline(DEADLINE_TICKS);
         let host = self.store.data_mut();
         host.clock_ms = command.clock_ms;
         host.payload = 0;
         let ran = self.run(command.input);
-        if command.charged {
-            self.fuel_left = self.store.get_fuel()?;
-        }
+        let used = fuel - self.store.get_fuel()?;
         let host = self.store.data_mut();
         Ok(Turn {
             requests: std::mem::take(&mut host.requests),
             logs: std::mem::take(&mut host.logs),
             state: ran.unwrap_or_else(|err| stopped(&err)),
             usage: Usage {
-                fuel: FUEL_BUDGET - self.fuel_left,
+                fuel: command.fuel.map_or(0, |_| used),
                 memory_bytes: self.memory.data_size(&self.store) as u64,
             },
         })
@@ -257,11 +253,14 @@ fn linker(engine: &Engine) -> Result<Linker<Host>, wasmtime::Error> {
     Ok(linker)
 }
 
-/// Takes one request; returns its op id, or -1 when it is malformed.
+/// Takes one request; returns its op id, or the negative number `guest/src/lib.rs` names for why
+/// it is not taken.
 fn submit(mut caller: Caller<'_, Host>, at: u32, len: u32) -> Result<i32, wasmtime::Error> {
     let bytes = received(&mut caller, at, len)?;
-    let Some(request) = parse_request(&bytes) else {
-        return Ok(-1);
+    let request = match parse_request(&bytes) {
+        Ok(request) => request,
+        Err(Unusable::Malformed) => return Ok(-1),
+        Err(Unusable::RoundedNumber) => return Ok(-2),
     };
     let host = caller.data_mut();
     if host.issued == MAX_CALLS {
@@ -308,12 +307,12 @@ fn memory(instance: &Instance, store: &mut Store<Host>) -> Result<Memory, wasmti
 /// How a trap ends the script, in words for the run's log.
 fn stopped(err: &wasmtime::Error) -> State {
     if let Some(refused) = err.downcast_ref::<Refused>() {
-        return State::Failed(refused.to_string());
+        return State::Stopped(refused.to_string());
     }
     match err.downcast_ref::<Trap>() {
         Some(Trap::Interrupt) => State::TimedOut,
-        Some(Trap::OutOfFuel) => State::Failed("the script used up its CPU budget".to_owned()),
-        Some(trap) => State::Failed(format!("the script engine stopped: {trap}")),
-        None => State::Failed(format!("the script engine stopped: {}", err.root_cause())),
+        Some(Trap::OutOfFuel) => State::Stopped("the script used up its CPU budget".to_owned()),
+        Some(trap) => State::Stopped(format!("the script engine stopped: {trap}")),
+        None => State::Stopped(format!("the script engine stopped: {}", err.root_cause())),
     }
 }

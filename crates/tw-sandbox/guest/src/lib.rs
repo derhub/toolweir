@@ -23,8 +23,8 @@ const OUT_OF_MEMORY: u32 = 3;
 
 #[link(wasm_import_module = "tw")]
 unsafe extern "C" {
-    /// Hands one effect request (JSON) to the host; returns its op id, or a negative
-    /// number when the host refuses the request as malformed.
+    /// Hands one effect request (JSON) to the host; returns its op id, -1 when the host
+    /// refuses the request as malformed, or -2 when it holds a number that may be rounded.
     fn tw_submit(ptr: *const u8, len: usize) -> i32;
     fn tw_log(ptr: *const u8, len: usize);
 }

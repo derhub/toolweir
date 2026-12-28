@@ -4,14 +4,15 @@
 //! a keyed digest of the bound arguments and the server, which a resend must match.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use tw_model::{
     ApprovalReason, ArgsDigest, BlobRef, Body, CallId, ChangedWrite, Class, ContentKey, Decision,
-    EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, Replaced, RuleId, RunId,
-    SchemaHash, SendDigest, SentKey, ServerName, StepKey, Target, ToolName, UpstreamKey, WallMs,
-    secret_handles,
+    EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, Replaced, ReviewHash, RuleId,
+    RunId, SchemaHash, SendDigest, SentKey, ServerName, StepKey, Target, ToolName, UpstreamKey,
+    WallMs, rounded_number, secret_handles,
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
 use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
@@ -21,6 +22,7 @@ use crate::failpoint::{self, Failpoint};
 use crate::fork::{EndedAt, ForkMatch};
 use crate::fs::ROOT_CHANGED;
 use crate::history::{DECLINED, PastCall, PastState};
+use crate::review::RunningScript;
 use crate::{
     ApprovalRequest, CallRequest, Delivered, Gateway, GatewayError, RunHandle, Settlement,
     lease_ttl, now,
@@ -57,6 +59,11 @@ pub(crate) struct Intent {
     pub(crate) replaces: Option<Replaced>,
     /// Of a file call: the only directory its root may lead to.
     pub(crate) directory: Option<PathBuf>,
+    /// The review of the script that issued it, when `tw.run` started that.
+    pub(crate) review: Option<ReviewHash>,
+    /// That script, when only its review allows the call: neither policy nor the user does.
+    /// The review is looked at again before every send.
+    pub(crate) granted_by: Option<Rc<RunningScript>>,
 }
 
 /// A run and the epoch this process holds it under.
@@ -121,6 +128,8 @@ pub struct IssuedCall {
     /// What a call of a forked run has to do with its parent.
     fork: Option<ForkMatch>,
     ended_before: Option<EndedAt>,
+    /// The script that issued it, when `tw.run` started that.
+    by: Option<Rc<RunningScript>>,
 }
 
 impl IssuedCall {
@@ -168,12 +177,14 @@ pub(crate) enum Binding {
 /// Why one attempt sent nothing or has no known outcome.
 enum Failure {
     Send(SendError),
-    /// A fresh connection listed the tool differently from what the decision used.
+    /// A fresh connection did not list the tool as it was when the call was decided.
     Changed(String),
+    /// The review that allowed the call does not count any more.
+    Ungranted(String),
 }
 
 /// What the server lists for a target before a call to it is decided.
-type Listing = (Option<Connection>, SchemaHash, Annotations);
+pub(crate) type Listing = (Option<Connection>, SchemaHash, Annotations);
 
 impl From<SendError> for Failure {
     fn from(err: SendError) -> Self {
@@ -199,6 +210,7 @@ impl Intent {
                 .map(|sent| SentKey { digest, ..sent }),
             replaces: self.replaces,
             directory: self.directory.clone(),
+            review: self.review,
         })
     }
 }
@@ -223,6 +235,17 @@ impl Gateway {
     /// Synchronous, so calls are numbered in the order the script issued them. A call
     /// that differs from the one the log holds in this position is `Diverged`.
     pub fn issue(&self, run: &RunHandle, request: CallRequest) -> Result<Issue, GatewayError> {
+        self.issue_by(run, request, None)
+    }
+
+    /// [`Self::issue`] for a call of the script `by`, which [`Self::issue_script`] started;
+    /// only such a call gets what a review grants.
+    pub fn issue_by(
+        &self,
+        run: &RunHandle,
+        request: CallRequest,
+        by: Option<&Rc<RunningScript>>,
+    ) -> Result<Issue, GatewayError> {
         let CallRequest {
             target,
             args,
@@ -236,14 +259,18 @@ impl Gateway {
         let content = ContentKey::derive(&self.key, &target, &digest);
         // Also for a call the log holds: it takes what it matched from the later ones.
         let plan = run.fork.as_ref();
-        let fork = plan.and_then(|plan| plan.borrow_mut().lookup(&step, &content));
+        let script = by.map(|by| &by.script);
+        let fork = plan.and_then(|plan| plan.borrow_mut().lookup(&step, &content, script));
         let ended_before = plan.and_then(|plan| plan.borrow_mut().take_ended(&step, &content));
         let diverged = || GatewayError::Diverged {
             run: run.run.clone(),
             call: call.clone(),
         };
-        if run.history.borrow().wait(position).is_some() {
-            return Err(diverged());
+        {
+            let history = run.history.borrow();
+            if history.wait(position).is_some() || history.script(position).is_some() {
+                return Err(diverged());
+            }
         }
         let past = run.history.borrow().call(position).cloned();
         if let Some(past) = &past {
@@ -267,6 +294,7 @@ impl Gateway {
             past,
             fork,
             ended_before,
+            by: by.cloned(),
         }))
     }
 
@@ -291,19 +319,21 @@ impl Gateway {
             past: None,
             fork: None,
             ended_before: None,
+            by: None,
         }
     }
 
-    /// Runs one issued call: classify, decide (deny, or a secret handle the policy does
-    /// not allow for this tool, refuses), breaker, approval (also for a write another run
-    /// sent within the last 7 days, or one that changes a write of the run forked from, or
-    /// that an earlier fork was to send again, or that a fork of an unedited script makes and
-    /// no run above it sent, or any call with content this run asked about before), rate slot,
-    /// then per attempt secret binding, one transaction (epoch check, ledger reserve for a
-    /// Write, `Intended`), and one send. The terminal event is committed before this returns.
-    /// Only `NotSent`, and a Read's `Unknown`, are sent again, per the server's retry policy
-    /// and with the same effect key. A write whose effect key the ledger holds is refused
-    /// before anyone is asked.
+    /// Runs one issued call: classify, decide (deny, or a secret handle the policy does not
+    /// allow for this tool, refuses; a review of the issuing script may allow what policy asks
+    /// about), breaker, approval (also for a write another run sent within the last 7 days, or
+    /// one that changes a write of the run forked from, or that an earlier fork was to send
+    /// again, or that a fork of an unedited script makes and no run above it sent, or any call
+    /// with content this run asked about before), rate slot, then per attempt secret binding,
+    /// one transaction (epoch check, ledger reserve for a Write, `Intended`), a second look at
+    /// the review when only that allowed the call, and one send. The terminal event is
+    /// committed before this returns. Only `NotSent`, and a Read's `Unknown`, are sent again,
+    /// per the server's retry policy and with the same effect key. A write whose effect key
+    /// the ledger holds is refused before anyone is asked.
     ///
     /// A call the log left unknown or undecided returns that state again and sends
     /// nothing. So does a call a forked run keeps from its parent, and every write of a dry
@@ -340,6 +370,9 @@ impl Gateway {
             Ok(admitted) => admitted,
             Err(rule) => return self.deny(run, &issued, rule),
         };
+        let by = issued.by.as_deref();
+        let asked_by_policy = decision == Decision::Approve;
+        let decision = self.lift(decision, by, &issued.target, &schema, &annotations)?;
         // Policy may have changed the class since the log last held this call. The new
         // class is then asked about even when policy would allow it: nobody agreed to it.
         let past = issued.past.as_ref();
@@ -468,6 +501,8 @@ impl Gateway {
         if must_ask && !run.suspends && !self.approver.approve(&request) {
             return self.deny(run, &issued, DECLINED);
         }
+        // Someone who was asked agreed to the call whatever becomes of the review.
+        let only_granted = asked_by_policy && !must_ask && !approved;
 
         let mut intent = Intent {
             effect,
@@ -489,6 +524,8 @@ impl Gateway {
             args: issued.args.clone(),
             replaces: None,
             directory: directory.clone(),
+            review: by.map(|by| by.review),
+            granted_by: issued.by.clone().filter(|_| only_granted),
         };
         let (server, config, mut conn) = match route {
             Route::Server {
@@ -523,6 +560,7 @@ impl Gateway {
                 return self.deny(run, &issued, DECLINED);
             }
             intent.repeats = Some(earlier);
+            intent.granted_by = None;
         }
     }
 
@@ -534,6 +572,10 @@ impl Gateway {
         args: &Map<String, Value>,
     ) -> Result<Result<Admitted<'_>, &'static str>, GatewayError> {
         self.seed_scrubber()?;
+        // Also for a compensator, whose arguments come from what an upstream answered.
+        if args.values().any(|arg| rounded_number(arg).is_some()) {
+            return Ok(Err("args:rounded_number"));
+        }
         let server = match target {
             Target::Fs { root, path } => return Ok(self.admit_file(root, path, args)),
             Target::Tool { server, .. }
@@ -659,7 +701,7 @@ impl Gateway {
     /// Lists the server to classify a tool. A server that cannot be reached or listed
     /// leaves the tool unlisted, which `settle` refuses. Resources and prompts have no
     /// schema to classify by. `None`: the server answered and has no such tool.
-    async fn listing(&self, target: &Target) -> Option<Listing> {
+    pub(crate) async fn listing(&self, target: &Target) -> Option<Listing> {
         let unlisted = Some((None, SchemaHash::UNLISTED, Annotations::default()));
         let Target::Tool { server, tool } = target else {
             return unlisted;
@@ -846,6 +888,15 @@ impl Gateway {
                     last = Some(self.not_sent(run, epoch, intent, reason, false)?);
                     break;
                 }
+                Err(Failure::Ungranted(reason)) => {
+                    let settled = self.not_sent(run, epoch, intent, reason, false)?;
+                    // The server did nothing wrong, unless an earlier attempt failed.
+                    if last.is_none() {
+                        return Ok(Sent::Settled(settled));
+                    }
+                    last = Some(settled);
+                    break;
+                }
                 Err(Failure::Send(SendError::NotSent(reason))) => {
                     *conn = None;
                     let will_retry = self.may_retry(attempt, (server, config))?;
@@ -954,6 +1005,8 @@ impl Gateway {
             Some(open) if !open.is_closed() => open,
             _ => self.reconnect(intent).await?,
         };
+        // Last, because the wait for a retry and the reconnect take time.
+        self.check_grant(intent).map_err(Failure::Ungranted)?;
         let reply = live.call(&intent.target, args).await;
         *conn = Some(live);
         Ok(reply?)
