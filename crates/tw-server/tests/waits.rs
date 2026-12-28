@@ -43,7 +43,7 @@ fn restarted_server_wakes_a_sleeping_run_once() {
     let asleep = killed.execute(
         r#"
             await tw.call("fake.write_once", { n: 1 });
-            await tw.sleep(2000);
+            await tw.sleep(5000);
             await tw.call("fake.write_once", { n: 2 });
             return "awake";
         "#,

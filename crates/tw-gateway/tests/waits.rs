@@ -58,10 +58,10 @@ async fn sleep_survives_restart() {
     let script = r#"
         await tw.call("fake.write_once", { n: 1 });
         const before = Date.now();
-        await tw.sleep(2000);
+        await tw.sleep(5000);
         const slept = Date.now() - before;
         await tw.call("fake.write_once", { n: 2 });
-        return slept >= 2000;
+        return slept >= 5000;
     "#;
     let servers = [("fake", 0.0)];
     let allowed = ["fake.write_once"];
@@ -166,7 +166,7 @@ async fn a_signal_after_the_timeout_is_kept_for_a_later_wait() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = Fixture::at(dir.path()).gateway(&[], &[]);
     let script = r#"
-        const late = await tw.signal("go", { timeoutMs: 300 });
+        const late = await tw.signal("go", { timeoutMs: 2000 });
         return [late === undefined, await tw.signal("go")];
     "#;
     let (run, _) = execute(&gateway, script).await;
@@ -211,16 +211,16 @@ async fn the_earliest_wait_wins_a_race_also_after_downtime() {
     let gateway = Fixture::at(dir.path()).gateway(&[], &[]);
     let script = r#"
         const after = async (ms) => { await tw.sleep(ms); return ms; };
-        return await Promise.race([after(500), after(300)]);
+        return await Promise.race([after(2200), after(2000)]);
     "#;
     let (run, end) = execute(&gateway, script).await;
     assert!(
         matches!(&end, End::Suspended(Waiting::Timer { call: first, .. }) if *first == call("c-2")),
         "{end:?}"
     );
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(2300)).await;
 
-    assert_eq!(resume(&gateway, &run).await, End::Completed(json!(300)));
+    assert_eq!(resume(&gateway, &run).await, End::Completed(json!(2000)));
 }
 
 #[tokio::test]
@@ -244,7 +244,7 @@ async fn woken_run_asks_before_a_write_that_needs_approval() {
     let dir = tempfile::tempdir().unwrap();
     let fx = Fixture::at(dir.path());
     let gateway = fx.gateway(&[("fake", 0.0)], &[]);
-    let script = r#"await tw.sleep(300); return await tw.call("fake.write_once");"#;
+    let script = r#"await tw.sleep(2000); return await tw.call("fake.write_once");"#;
     let (run, _) = execute(&gateway, script).await;
     until_due(&gateway, &run).await;
 
@@ -291,7 +291,7 @@ async fn only_one_process_drives_a_due_run() {
     let servers = [("fake", 1.0)];
     let first = fx.gateway(&servers, &["fake.slow"]);
     let second = fx.gateway(&servers, &["fake.slow"]);
-    let script = r#"await tw.sleep(300); await tw.call("fake.slow"); return "done";"#;
+    let script = r#"await tw.sleep(2000); await tw.call("fake.slow"); return "done";"#;
     let (run, _) = execute(&first, script).await;
     until_due(&first, &run).await;
 

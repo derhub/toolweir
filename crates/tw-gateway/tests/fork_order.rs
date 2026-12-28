@@ -13,7 +13,7 @@ use common::{Fixture, NeverAsked, approve, sandbox};
 use serde_json::{Value, json};
 use tw_gateway::{Choice, ForkRequest, Gateway};
 use tw_model::{RunId, SchemaHash, SignalId, SignalName, Waiting};
-use tw_sandbox::End;
+use tw_sandbox::{End, Sandbox};
 
 const ALLOWED: [&str; 3] = ["fake.write_once", "fake.make_thing", "fake.slow"];
 
@@ -36,8 +36,9 @@ fn send(gateway: &Gateway, run: &RunId, signal: &str) {
     gateway.signal(run, &name, &json!(1), Some(id)).unwrap();
 }
 
-/// Resumes `run` whenever it is due until it ended.
-async fn finish(gateway: &Gateway, run: &RunId, mut end: End) -> Value {
+/// Resumes `run` whenever it is due until it ended. `sandbox` is the one that started it, so
+/// the guest module is compiled already and no resume spends a script's sleeps on that.
+async fn finish(sandbox: &Sandbox, gateway: &Gateway, run: &RunId, mut end: End) -> Value {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match end {
@@ -49,7 +50,7 @@ async fn finish(gateway: &Gateway, run: &RunId, mut end: End) -> Value {
             assert!(Instant::now() < deadline, "{run} never came due");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        end = sandbox().resume(gateway, run).await.unwrap().end;
+        end = sandbox.resume(gateway, run).await.unwrap().end;
     }
 }
 
@@ -64,11 +65,12 @@ async fn run_and_fork(
     let dir = tempfile::tempdir().unwrap();
     let fx = Fixture::at(dir.path());
     let gateway = fx.gateway(&[("fake", slow)], allowed);
-    let parent = sandbox().execute(&gateway, script).await.unwrap();
+    let sandbox = sandbox();
+    let parent = sandbox.execute(&gateway, script).await.unwrap();
     if let Some(signal) = signal {
         send(&gateway, &parent.run, signal);
     }
-    let recorded = finish(&gateway, &parent.run, parent.end).await;
+    let recorded = finish(&sandbox, &gateway, &parent.run, parent.end).await;
     let sent = fx.call_log().len();
     let mut forks = Vec::new();
     for dry_run in [true, false] {
@@ -76,8 +78,8 @@ async fn run_and_fork(
             dry_run,
             ..at(&parent.run, "cut")
         };
-        let fork = sandbox().fork(&gateway, &request).await.unwrap();
-        forks.push(finish(&gateway, &fork.run, fork.end).await);
+        let fork = sandbox.fork(&gateway, &request).await.unwrap();
+        forks.push(finish(&sandbox, &gateway, &fork.run, fork.end).await);
     }
     let live = forks.pop().unwrap();
     let dry = forks.pop().unwrap();
@@ -92,9 +94,9 @@ fn all(winner: &str) -> [Value; 3] {
 async fn a_call_that_beat_a_sleep_beats_it_in_a_fork() {
     let script = r#"
         const pay = tw.call("fake.write_once", { n: 1 }).then(() => "paid");
-        const winner = await Promise.race([pay, tw.sleep(2000).then(() => "timeout")]);
+        const winner = await Promise.race([pay, tw.sleep(5000).then(() => "timeout")]);
         if (winner === "timeout") await tw.call("fake.make_thing", { n: 2 });
-        await tw.sleep(2200);
+        await tw.sleep(5200);
         await tw.call("fake.write_once", {}, { step: "cut" });
         return winner;
     "#;
@@ -133,7 +135,7 @@ async fn the_faster_of_two_calls_wins_in_a_fork() {
         return winner;
     "#;
     assert_eq!(
-        run_and_fork(script, 1.0, &ALLOWED, None).await,
+        run_and_fork(script, 2.0, &ALLOWED, None).await,
         (all("fast"), vec![])
     );
 }
@@ -143,7 +145,7 @@ async fn the_faster_of_two_calls_wins_in_a_fork() {
 async fn two_short_sleeps_beat_a_long_one_in_a_fork() {
     let script = r#"
         const short = async () => { await tw.sleep(50); await tw.sleep(51); return "short"; };
-        const long = tw.sleep(2000).then(() => "long");
+        const long = tw.sleep(6000).then(() => "long");
         const winner = await Promise.race([long, short()]);
         await long;
         await tw.call("fake.write_once", {}, { step: "cut" });
@@ -160,9 +162,9 @@ async fn two_short_sleeps_beat_a_long_one_in_a_fork() {
 async fn a_refused_call_that_beat_a_sleep_beats_it_in_a_fork() {
     let script = r#"
         const gone = tw.call("gone.pay", {}).then(() => "paid", () => "refused");
-        const winner = await Promise.race([tw.sleep(2000).then(() => "timeout"), gone]);
+        const winner = await Promise.race([tw.sleep(5000).then(() => "timeout"), gone]);
         if (winner === "timeout") await tw.call("fake.make_thing", { n: 2 });
-        await tw.sleep(2200);
+        await tw.sleep(5200);
         await tw.call("fake.write_once", {}, { step: "cut" });
         return winner;
     "#;
@@ -185,7 +187,7 @@ async fn a_read_made_again_still_beats_a_later_kept_write_in_a_fork() {
     "#;
     let again = vec!["read mem://a".to_owned(); 2];
     assert_eq!(
-        run_and_fork(script, 1.0, &ALLOWED, None).await,
+        run_and_fork(script, 2.0, &ALLOWED, None).await,
         (all("read"), again)
     );
 }
@@ -196,7 +198,7 @@ async fn a_read_made_again_still_beats_a_later_kept_write_in_a_fork() {
 async fn a_race_the_parent_never_reached_goes_as_in_the_run_above_it() {
     let dir = tempfile::tempdir().unwrap();
     let fx = Fixture::at(dir.path());
-    let gateway = fx.gateway(&[("fake", 1.0)], &ALLOWED);
+    let gateway = fx.gateway(&[("fake", 2.0)], &ALLOWED);
     let script = r#"
         await tw.call("fake.make_thing", {}, { step: "cut" });
         const slow = tw.call("fake.slow").then(() => "slow");
@@ -239,7 +241,7 @@ async fn a_resumed_run_and_its_resumed_fork_keep_the_winner() {
     let fx = Fixture::at(dir.path());
     let gateway = fx.gateway(&[("fake", 0.0)], &["fake.write_once"]);
     let script = r#"
-        const late = tw.sleep(2000).then(() => "timeout");
+        const late = tw.sleep(5000).then(() => "timeout");
         const pay = tw.call("fake.write_once", { n: 1 }).then(() => "paid");
         const winner = await Promise.race([late, pay]);
         await late;
@@ -249,7 +251,7 @@ async fn a_resumed_run_and_its_resumed_fork_keep_the_winner() {
     "#;
     let parent = sandbox().execute(&gateway, script).await.unwrap().run;
     let resume = async |run: &RunId| sandbox().resume(&gateway, run).await.unwrap().end;
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(5100)).await;
     let asked = resume(&parent).await;
 
     let fork = sandbox().fork(&gateway, &at(&parent, "cut")).await.unwrap();
@@ -284,7 +286,7 @@ struct Forked {
 impl Forked {
     /// `signals` are sent to the parent once it waits.
     async fn new(script: &str, signals: &[&str]) -> Self {
-        let allowed = |fx: &Fixture| fx.gateway(&[("fake", 0.7)], &ALLOWED);
+        let allowed = |fx: &Fixture| fx.gateway(&[("fake", 2.0)], &ALLOWED);
         Self::with(script, signals, allowed, allowed).await
     }
 
@@ -297,14 +299,15 @@ impl Forked {
         let dir = tempfile::tempdir().unwrap();
         let fx = Fixture::at(dir.path());
         let gateway = first(&fx);
-        let parent = sandbox().execute(&gateway, script).await.unwrap();
+        let sandbox = sandbox();
+        let parent = sandbox.execute(&gateway, script).await.unwrap();
         for signal in signals {
             send(&gateway, &parent.run, signal);
         }
-        finish(&gateway, &parent.run, parent.end).await;
+        finish(&sandbox, &gateway, &parent.run, parent.end).await;
         let before = fx.call_log().len();
         let gateway = second(&fx);
-        let fork = sandbox().fork(&gateway, &at(&parent.run, "cut")).await;
+        let fork = sandbox.fork(&gateway, &at(&parent.run, "cut")).await;
         let fork = fork.unwrap();
         Self {
             _dir: dir,
@@ -385,7 +388,7 @@ async fn a_write_only_a_flipped_race_leads_to_is_asked_about() {
 #[tokio::test]
 async fn a_write_only_a_late_signal_leads_to_is_asked_about() {
     let script = r#"
-        await tw.sleep(1);
+        await tw.sleep(2000);
         await tw.call("fake.write_once", {}, { step: "cut" });
         const cancel = tw.signal("cancel").then(() => "cancelled");
         const pay = tw.sleep(100).then(() => tw.call("fake.slow")).then(() => "paid");
@@ -470,7 +473,7 @@ async fn a_write_only_the_order_of_two_reads_leads_to_is_asked_about() {
         if (winner === 1) await tw.call("fake.make_thing", { n: 1 });
         return winner;
     "#;
-    let mut fork = Forked::with(script, &[], gateway(0.0, 1.0), gateway(1.0, 0.0)).await;
+    let mut fork = Forked::with(script, &[], gateway(0.0, 3.0), gateway(3.0, 0.0)).await;
     fork.until_asked().await;
 
     assert_eq!(
@@ -483,7 +486,7 @@ async fn a_write_only_the_order_of_two_reads_leads_to_is_asked_about() {
 #[tokio::test]
 async fn a_write_only_a_timeout_leads_to_is_asked_about() {
     let script = r#"
-        await tw.sleep(1);
+        await tw.sleep(2000);
         await tw.call("fake.write_once", {}, { step: "cut" });
         const go = await tw.signal("go", { timeoutMs: 200 });
         if (go === undefined) await tw.call("fake.make_thing", { n: 1 });
@@ -502,10 +505,10 @@ async fn a_write_only_a_timeout_leads_to_is_asked_about() {
 #[tokio::test]
 async fn a_write_only_the_clock_leads_to_is_asked_about() {
     let script = r#"
-        const until = Date.now() + 500;
+        const until = Date.now() + 2000;
         let n = 0;
         while (Date.now() < until) {
-            await tw.sleep(100);
+            await tw.sleep(400);
             await tw.call("fake.make_thing", { n: n++ });
         }
         await tw.call("fake.write_once", {}, { step: "cut" });
