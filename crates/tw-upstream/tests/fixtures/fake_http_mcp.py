@@ -17,7 +17,12 @@ change what it does:
   cut=<code>      ends the event stream that answers tools/call before the reply, and
                   answers the request to resume it with this HTTP status
   task            answers tools/call with a task that goes on
+  quote-url       answers tools/list with an error that quotes the URL it was asked at
+  no-resource     has no resource metadata, as a server older than RFC 9728
   no-iss          leaves out the iss its metadata promises
+  resource-at=<url>, issuer-at=<url>, authorize-at=<url>, token-at=<url>, register-at=<url>
+                  names this URL in the place of its own
+  resource-query=<query>  adds it to the resource its metadata names
   no-pkce, other-issuer, other-resource, secret   change the OAuth metadata
 """
 
@@ -78,6 +83,7 @@ class Handler(BaseHTTPRequestHandler):
                 entry = {
                     "method": method,
                     "path": path,
+                    "query": query,
                     "auth": self.headers.get("authorization"),
                     "key": self.headers.get("x-key"),
                     "body": body,
@@ -104,9 +110,10 @@ class Handler(BaseHTTPRequestHandler):
         is_open = "open" in words or "no-list" in words
         unlisted = "no-list" in words and '"tools/list"' in body
         if unlisted or not is_open and self.token() not in ACCESS:
-            if "bare" in words:
+            if "bare" in words or "no-resource" in words:
                 return self.reply(401, {"error": "who is " + self.token()})
             metadata = self.base() + "/.well-known/oauth-protected-resource/mcp"
+            metadata = words.get("resource-at", metadata)
             challenge = 'Bearer resource_metadata="%s", scope="notes"' % metadata
             return self.reply(401, {"error": "no"}, www_authenticate=challenge)
         if method == "GET":
@@ -128,6 +135,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(int(words["error"]), answer)
         if name == "tools/call" and "cut" in words:
             return self.cut_stream()
+        if name == "tools/list" and "quote-url" in words:
+            asked = "%s or %s" % (self.path, urllib.parse.unquote(self.path))
+            error = {"code": -32000, "message": "bad request to " + asked}
+            return self.reply(200, {"jsonrpc": "2.0", "id": message["id"], "error": error})
         answer = {"jsonrpc": "2.0", "id": message["id"]}
         result = self.answer(name, message.get("params") or {})
         if result is None:
@@ -183,18 +194,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def oauth(self, method, path, query, body, words):
         base = self.base()
+        if "no-resource" in words and "oauth-protected-resource" in path:
+            return self.reply(404)
         if path == "/.well-known/oauth-protected-resource/mcp":
+            issuer = words.get("issuer-at", base)
             resource = "https://other.example/mcp" if "other-resource" in words else base + "/mcp"
-            return self.reply(200, {"resource": resource, "authorization_servers": [base]})
+            if "resource-query" in words:
+                resource += "?" + words["resource-query"]
+            return self.reply(200, {"resource": resource, "authorization_servers": [issuer]})
         if path == "/.well-known/oauth-authorization-server":
             methods = ["plain"] if "no-pkce" in words else ["S256"]
             return self.reply(
                 200,
                 {
                     "issuer": "https://other.example" if "other-issuer" in words else base,
-                    "authorization_endpoint": base + "/authorize",
-                    "token_endpoint": base + "/token",
-                    "registration_endpoint": base + "/register",
+                    "authorization_endpoint": words.get("authorize-at", base + "/authorize"),
+                    "token_endpoint": words.get("token-at", base + "/token"),
+                    "registration_endpoint": words.get("register-at", base + "/register"),
                     "code_challenge_methods_supported": methods,
                     "authorization_response_iss_parameter_supported": True,
                 },

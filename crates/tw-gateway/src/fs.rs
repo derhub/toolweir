@@ -37,11 +37,12 @@ use tw_model::{
     SchemaHash, Target, UnknownCause,
 };
 use tw_policy::Annotations;
+use tw_secrets::REDACTED;
 use tw_store::{Appended, Epoch};
 use tw_upstream::CallReply;
 
 use crate::failpoint::{self, Failpoint};
-use crate::invoke::{Admitted, Intent, IssuedCall, Route};
+use crate::invoke::{Admitted, Intent, IssuedCall, REDACTED_RULE, Route, holds_marker};
 use crate::resolve::still_unknown;
 use crate::{
     CallRequest, Delivered, Gateway, GatewayError, LEASE_MARGIN, RunHandle, Settlement, now,
@@ -154,6 +155,11 @@ impl Gateway {
         };
         if decision == Decision::Deny {
             return Err("policy:deny");
+        }
+        // In the path it would name another file.
+        let marked = holds_marker(args) || path.as_str().contains(REDACTED);
+        if class == Class::Write && marked {
+            return Err(REDACTED_RULE);
         }
         let found = self.look(root, path, args)?;
         Ok(Admitted {

@@ -14,6 +14,7 @@ use url::{Url, form_urlencoded};
 
 use crate::config::HttpServer;
 use crate::http::{client, describe};
+use crate::reach::{Gate, Net};
 use crate::transport::SendError;
 
 /// How long before its end a token is replaced, or half its life if that is shorter.
@@ -31,6 +32,8 @@ pub(crate) struct Login {
     pub(crate) url: String,
     /// The `resource` its tokens were asked for.
     pub(crate) resource: String,
+    /// Whether the server was at a public address, so that its token endpoint has to be.
+    pub(crate) public: bool,
     pub(crate) app: App,
     pub(crate) tokens: Tokens,
 }
@@ -209,6 +212,7 @@ pub(crate) struct Logins<'a> {
     pub(crate) config: &'a HttpServer,
     pub(crate) vault: &'a Vault,
     pub(crate) scrubber: &'a RefCell<Scrubber>,
+    pub(crate) net: &'a Net,
     pub(crate) timeout: Duration,
 }
 
@@ -251,7 +255,13 @@ impl Logins<'_> {
             return Err(self.needs_auth());
         };
         let endpoint = Url::parse(&login.app.token_endpoint).map_err(|_| self.needs_auth())?;
-        let http = client(&endpoint, self.timeout).map_err(|reason| self.not_sent(&reason))?;
+        let http = self
+            .token_client(&login, &endpoint)
+            .await
+            .map_err(|reason| {
+                let reason = format!("the login was not refreshed: token endpoint: {reason}");
+                self.not_sent(&reason)
+            })?;
         let fields = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh.as_str()),
@@ -272,6 +282,16 @@ impl Logins<'_> {
         self.add_to_scrubber(&login);
         store(self.vault, self.server, &login).map_err(|reason| self.not_sent(&reason))?;
         Ok(login)
+    }
+
+    async fn token_client(&self, login: &Login, endpoint: &Url) -> Result<reqwest::Client, String> {
+        let open = match login.public {
+            true => None,
+            false => Some(client(endpoint, self.timeout)?),
+        };
+        let gate = Gate::new(self.net, self.timeout, open);
+        gate.check(endpoint).await?;
+        gate.client(endpoint)
     }
 
     fn read(&self) -> Result<Option<Login>, SendError> {

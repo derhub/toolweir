@@ -16,11 +16,10 @@ use tw_model::{
     RunId, StepKey, Target,
 };
 use tw_policy::expand;
-use tw_secrets::REDACTED;
 use tw_store::{EffectState, Epoch, StoreError};
 
 use crate::fork::{Applied, Fate, ParentCall, name, names};
-use crate::invoke::Reversal;
+use crate::invoke::{Reversal, holds_marker};
 use crate::script::is_finished;
 use crate::{
     CallRequest, Delivered, Gateway, GatewayError, LEASE_MARGIN, RunHandle, Start, committed_at,
@@ -467,7 +466,7 @@ impl Gateway {
             ));
         };
         // The scrubbed text would name another object than the one the write made.
-        if Value::Object(args.clone()).to_string().contains(REDACTED) {
+        if holds_marker(&args) {
             return Ok(Err("its compensator needs a value that was redacted"));
         }
         Ok(Ok(CallRequest {

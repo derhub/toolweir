@@ -11,6 +11,7 @@ mod config;
 mod http;
 mod login;
 mod oauth;
+mod reach;
 mod transport;
 
 pub use client::{CallReply, Connection, ToolInfo, Upstream};

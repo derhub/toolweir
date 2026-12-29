@@ -42,16 +42,20 @@ fn no_retries() -> reqwest::retry::Builder {
 /// A client for requests that carry credentials: no redirects, which could lead them
 /// elsewhere, no retries, and no proxy in front of this machine.
 pub(crate) fn client(url: &Url, timeout: Duration) -> Result<reqwest::Client, String> {
+    builder(url, timeout).build().map_err(|err| describe(&err))
+}
+
+/// What [`client`] is built from.
+pub(crate) fn builder(url: &Url, timeout: Duration) -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(no_retries())
         .connect_timeout(timeout);
-    let builder = if is_loopback(url) {
+    if is_loopback(url) {
         builder.no_proxy()
     } else {
         builder
-    };
-    builder.build().map_err(|err| describe(&err))
+    }
 }
 
 /// An error with its causes and without the URL, whose query may hold a credential.

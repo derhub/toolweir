@@ -16,7 +16,9 @@ use tw_store::{Appended, CircuitBreakerConfig, Epoch, RepeatCheck, StoreError};
 use tw_upstream::{ListError, SendError, ServerConfig};
 
 use crate::failpoint::{self, Failpoint};
-use crate::invoke::{Binding, Intent, MAX_BACKOFF, UNLISTED_RULE, breaker_config, listed};
+use crate::invoke::{
+    Binding, Intent, MAX_BACKOFF, UNLISTED_RULE, breaker_config, holds_marker, listed,
+};
 use crate::saga::reversed_run;
 use crate::{CallRequest, Delivered, Gateway, GatewayError, Recovered, Start, lease_ttl, now};
 
@@ -339,7 +341,7 @@ impl Gateway {
     }
 
     /// Whether policy still lets this write be sent as the reviewed tool it was sent to,
-    /// and the user agreed where policy asks.
+    /// and the user agreed where policy asks. Never with the redaction marker in it.
     fn still_agreed(&self, events: &[Event], intent: &Intent, annotations: &Annotations) -> bool {
         let current = classify(&self.policy, &intent.target, &intent.schema, annotations);
         let agreed = match current.decision {
@@ -351,7 +353,7 @@ impl Gateway {
         let secrets_allowed = tw_model::secret_handles(&args).is_ok_and(|secrets| {
             disallowed_secret(&self.policy, &intent.target, &intent.schema, &secrets).is_none()
         });
-        current.class == Class::Write && agreed && secrets_allowed
+        current.class == Class::Write && agreed && secrets_allowed && !holds_marker(&intent.args)
     }
 
     /// Whether another run sent the same content after this write was first sent. A resend

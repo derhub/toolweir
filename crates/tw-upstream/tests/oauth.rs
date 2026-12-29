@@ -5,6 +5,7 @@
 mod fixtures;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 
 use fixtures::{FakeHttp, browse};
 use serde_json::{Value, json};
@@ -65,10 +66,21 @@ impl Fixture {
     }
 
     async fn login(&self) -> Result<(), LoginError> {
+        self.login_to(&self.upstream(), |_| ()).await
+    }
+
+    /// `seen` gets the URL shown to the user.
+    async fn login_to(
+        &self,
+        upstream: &Upstream,
+        seen: impl FnOnce(&str),
+    ) -> Result<(), LoginError> {
         let mut browser = None;
-        let done = self
-            .upstream()
-            .login(&server(), &self.vault, |url| browser = Some(browse(url)))
+        let done = upstream
+            .login(&server(), &self.vault, |url| {
+                seen(url);
+                browser = Some(browse(url));
+            })
             .await;
         if let Some(mut browser) = browser {
             browser.wait().unwrap();
@@ -464,4 +476,77 @@ async fn a_login_waits_for_whoever_changes_it() {
     drop(held);
     assert!(fixture.connect().await.is_ok());
     assert!(fixture.dir.path().join("login-notes.lock").exists());
+}
+
+/// `query-secret/1` as a user may write it in a URL.
+const SECRET_QUERY: &str = "/mcp?key=query-secret%2F1&read_only=true";
+
+#[tokio::test]
+async fn a_secret_in_the_query_of_the_url_is_scrubbed() {
+    let fixture = Fixture::new("open");
+    let upstream = fixture.upstream_at(SECRET_QUERY, "");
+
+    let conn = fixture.connect_to(&upstream).await.unwrap();
+    fixture.fake.set_mode("open quote-url");
+    let listed = conn.list_tools().await;
+
+    assert_eq!(
+        fixture
+            .scrubber
+            .borrow()
+            .scrub_str("query-secret%2F1; query-secret%2f1; query-secret/1; true"),
+        "[REDACTED]; [REDACTED]; [REDACTED]; true"
+    );
+    assert_eq!(
+        listed,
+        Err(ListError::Failed(
+            "Mcp error: -32000: bad request to /mcp?key=[REDACTED]&read_only=true or \
+             /mcp?key=[REDACTED]&read_only=true"
+                .to_owned()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_secret_in_the_query_of_the_url_goes_to_that_url_only() {
+    for mode in ["no-resource", "resource-query=key=query-secret%2F1"] {
+        let fixture = Fixture::new(&format!("{mode} expires=0"));
+        let upstream = fixture.upstream_at(SECRET_QUERY, "");
+        let mut shown = String::new();
+
+        let done = fixture
+            .login_to(&upstream, |url| url.clone_into(&mut shown))
+            .await;
+        fixture.fake.set_mode(mode);
+        let connected = fixture.connect_to(&upstream).await.err();
+
+        assert!(!shown.contains("query-secret"), "{shown}");
+        assert_eq!((done, connected), (Ok(()), None), "{mode}");
+        assert_eq!(fixture.fake.count("/token"), 2, "{mode}");
+        assert_eq!(
+            fixture.fake.told("query-secret"),
+            BTreeSet::from(["/mcp".to_owned()]),
+            "{mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_login_does_not_name_a_secret_of_the_url() {
+    let fixture = Fixture::new("");
+    let base = &fixture.fake.url;
+    let elsewhere = "/.well-known/oauth-authorization-server?key=query-secret%2F1";
+    fixture
+        .fake
+        .set_mode(&format!("resource-at={base}{elsewhere}"));
+
+    let done = fixture
+        .login_to(&fixture.upstream_at(SECRET_QUERY, ""), |_| ())
+        .await;
+
+    let reason = format!(
+        "{base}/.well-known/oauth-authorization-server?key=[REDACTED]: \
+         not the metadata expected there"
+    );
+    assert_eq!(done, failed(&reason));
 }

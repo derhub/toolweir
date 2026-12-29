@@ -20,6 +20,7 @@ use tw_secrets::{Scrubber, Vault};
 use crate::config::{Endpoint, HttpServer, ServerConfig, StdioServer};
 use crate::http::{self, Refused};
 use crate::oauth::{self, Login, Logins};
+use crate::reach::Net;
 use crate::transport::{ListError, SendError, child_command, scrub};
 
 /// Said instead of asking for a login, which such a server does not use.
@@ -29,11 +30,15 @@ const HEADER_REFUSED: &str = "it refused the authorization its headers set in se
 #[derive(Debug, Clone, Default)]
 pub struct Upstream {
     servers: BTreeMap<ServerName, ServerConfig>,
+    pub(crate) net: Net,
 }
 
 impl Upstream {
     pub fn new(servers: BTreeMap<ServerName, ServerConfig>) -> Self {
-        Self { servers }
+        Self {
+            servers,
+            net: Net::default(),
+        }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &ServerName> {
@@ -58,7 +63,11 @@ impl Upstream {
             .servers
             .get(name)
             .ok_or_else(|| SendError::NotSent(format!("unknown upstream server {name}")))?;
-        let link = Link { name, config };
+        let link = Link {
+            name,
+            config,
+            net: &self.net,
+        };
         match &config.endpoint {
             Endpoint::Stdio(server) => {
                 let service = link.spawn(server).await?;
@@ -104,6 +113,7 @@ impl Upstream {
 struct Link<'a> {
     name: &'a ServerName,
     config: &'a ServerConfig,
+    net: &'a Net,
 }
 
 impl Link<'_> {
@@ -125,18 +135,15 @@ impl Link<'_> {
         vault: &Vault,
         scrubber: &RefCell<Scrubber>,
     ) -> Result<Connection, SendError> {
-        for value in server.headers.values() {
-            // The token of `Bearer <token>` may come back alone.
-            let last = value.rsplit(' ').next().unwrap_or(value);
-            let mut scrubber = scrubber.borrow_mut();
-            scrubber.add(value);
-            scrubber.add(last);
+        for value in server.credentials() {
+            scrubber.borrow_mut().add(&value);
         }
         let logins = Logins {
             server: self.name,
             config: server,
             vault,
             scrubber,
+            net: self.net,
             timeout: self.config.call_timeout(),
         };
         let mut refused = None;

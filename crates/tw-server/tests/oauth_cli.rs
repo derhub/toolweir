@@ -176,6 +176,31 @@ fn a_single_call_is_denied_until_the_login() {
 }
 
 #[test]
+fn a_single_call_with_the_redaction_marker_is_denied_and_says_why() {
+    let notes = Notes::new();
+    notes.login();
+
+    let denied = notes
+        .home
+        .tw(&["call", "notes.note", r#"{"text":"[REDACTED]"}"#]);
+
+    assert_eq!(
+        (stdout(&denied), stderr(&denied), denied.status.code()),
+        (
+            format!(
+                "denied run={} call=c-1 rule=args:redacted\n",
+                field(&denied, "run")
+            ),
+            "Nothing was sent: the arguments hold [REDACTED], which tw puts in results in the \
+             place of a secret or of a credential in servers.toml.\n"
+                .to_owned(),
+            Some(1),
+        )
+    );
+    assert_eq!(notes.fake.calls().len(), 0);
+}
+
+#[test]
 fn a_login_that_cannot_be_made_is_an_error() {
     let notes = Notes::new();
     notes.fake.set_mode("no-pkce");

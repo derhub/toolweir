@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
-use tw_gateway::{CallRequest, Delivered, ScriptRequest, WaitRequest};
+use tw_gateway::{CallRequest, Delivered, REDACTED_RULE, REDACTED_WHY, ScriptRequest, WaitRequest};
 use tw_model::{
     FilePath, PromptName, ResourceUri, RootName, RuleId, ScriptName, ServerName, SignalName,
     StepLabel, Target, ToolName, unsafe_number,
@@ -171,7 +171,11 @@ pub(crate) fn outcome_json(delivered: Delivered) -> Option<Value> {
         } else {
             "ToolDenied"
         };
-        error(name, format!("nothing was sent: refused by {rule}"))
+        let mut message = format!("nothing was sent: refused by {rule}");
+        if rule == REDACTED_RULE {
+            message = format!("{message}: {REDACTED_WHY}");
+        }
+        error(name, message)
     };
     Some(match delivered {
         Delivered::Ok { result, .. } => json!({ "ok": result }),

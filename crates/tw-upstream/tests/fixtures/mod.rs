@@ -1,5 +1,6 @@
 //! `fake_http_mcp.py`, running. Also used by the tests of the crates above.
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -63,6 +64,17 @@ impl FakeHttp {
     pub fn count(&self, path: &str) -> usize {
         let requests = self.requests();
         requests.iter().filter(|r| r["path"] == path).count()
+    }
+
+    /// The paths of the requests whose query or body held `text`, each once.
+    #[allow(dead_code)]
+    pub fn told(&self, text: &str) -> BTreeSet<String> {
+        let holds = |part: &Value| part.as_str().unwrap().contains(text);
+        self.requests()
+            .iter()
+            .filter(|r| holds(&r["query"]) || holds(&r["body"]))
+            .map(|r| r["path"].as_str().unwrap().to_owned())
+            .collect()
     }
 }
 

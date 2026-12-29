@@ -44,7 +44,7 @@ pub use approval::PendingApproval;
 pub use catalog::{Catalog, CatalogTool};
 pub use fork::{Choice, EndedAt, ForkRequest, ForkedRun};
 pub use fs::OwnPaths;
-pub use invoke::{Issue, IssuedCall, NEEDS_AUTH_RULE};
+pub use invoke::{Issue, IssuedCall, NEEDS_AUTH_RULE, REDACTED_RULE, REDACTED_WHY};
 pub use recover::Recovered;
 pub use resolve::{Unchecked, Verdict};
 pub use review::{IssuedScript, Reviewed, RunningScript, ScriptRequest, StartedScript};

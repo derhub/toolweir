@@ -15,6 +15,7 @@ use tw_model::{
     WallMs, rounded_number, secret_handles,
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
+use tw_secrets::REDACTED;
 use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
 use tw_upstream::{CallReply, Connection, Endpoint, ListError, SendError, ServerConfig};
 
@@ -34,6 +35,12 @@ pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub(crate) const UNLISTED_RULE: &str = "upstream:unlisted";
 /// Refuses a call to a server that wants a login; a run that suspends waits for one instead.
 pub const NEEDS_AUTH_RULE: &str = "upstream:needs_auth";
+/// Refuses a write that holds [`REDACTED`]: whoever built it never saw the text the marker
+/// stands for, and the write would put the marker in its place.
+pub const REDACTED_RULE: &str = "args:redacted";
+/// Why [`REDACTED_RULE`] refused a write, for whoever made it.
+pub const REDACTED_WHY: &str = "the arguments hold [REDACTED], which tw puts in results in the \
+                                place of a secret or of a credential in servers.toml";
 /// How long a write of another run with the same content needs approval to be sent again.
 const REPEAT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -338,7 +345,7 @@ impl Gateway {
     }
 
     /// Runs one issued call: classify, decide (deny, or a secret handle the policy does not
-    /// allow for this tool, refuses; a review of the issuing script may allow what policy asks
+    /// allow for this tool, or a write that holds the redaction marker, refuses; a review of the issuing script may allow what policy asks
     /// about), breaker, approval (also for a write another run sent within the last 7 days, or
     /// one that changes a write of the run forked from, or that an earlier fork was to send
     /// again, or that a fork of an unedited script makes and no run above it sent, or any call
@@ -623,6 +630,9 @@ impl Gateway {
         // the server lists it.
         if let Some(rule) = refusal {
             return Ok(Err(rule));
+        }
+        if class == Class::Write && holds_marker(args) {
+            return Ok(Err(REDACTED_RULE));
         }
         // Checked before `Intended`: a refusal after the commit would leave a reserved
         // row and an intent recovery marks `Unknown` for a call never sent.
@@ -1153,6 +1163,11 @@ impl Gateway {
         };
         Ok(Settlement { at, delivered })
     }
+}
+
+/// Whether [`REDACTED`] is anywhere in `args`, names of members included.
+pub(crate) fn holds_marker(args: &Map<String, Value>) -> bool {
+    Value::Object(args.clone()).to_string().contains(REDACTED)
 }
 
 fn repeat_check(accepted: Option<&EarlierSend>) -> RepeatCheck<'_> {

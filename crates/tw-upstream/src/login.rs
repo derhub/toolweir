@@ -21,8 +21,10 @@ use url::Url;
 
 use crate::client::Upstream;
 use crate::config::{Endpoint, HttpServer, has_userinfo, is_https, is_loopback};
-use crate::http::{client, describe};
+use crate::http::describe;
 use crate::oauth::{App, AppSecret, Login, lock, random_token, read_body, store};
+use crate::reach::{Contact, Gate};
+use crate::transport::scrub;
 
 /// How long the user has to finish in the browser.
 const REDIRECT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -108,12 +110,15 @@ impl Upstream {
         vault: &Vault,
         announce: impl FnOnce(&str),
     ) -> Result<(), LoginError> {
+        let Some(config) = self.server(server) else {
+            return Err(LoginError {
+                server: server.clone(),
+                reason: "no such server in servers.toml".to_owned(),
+            });
+        };
         let failed = |reason: String| LoginError {
             server: server.clone(),
-            reason,
-        };
-        let Some(config) = self.server(server) else {
-            return Err(failed("no such server in servers.toml".to_owned()));
+            reason: scrub(config, &reason),
         };
         let Endpoint::Http(http) = &config.endpoint else {
             return Err(failed(
@@ -126,12 +131,16 @@ impl Upstream {
             ));
         }
         let timeout = config.call_timeout();
+        let contact = Contact::new(&self.net, &http.url, timeout).map_err(failed)?;
+        let challenge = challenge(&contact.http, http, timeout)
+            .await
+            .map_err(failed)?;
         let login = Flow {
             server: http,
-            http: client(&http.url, timeout).map_err(failed)?,
+            gate: contact.gate(),
             timeout,
         }
-        .run(announce)
+        .run(challenge, announce)
         .await
         .map_err(failed)?;
         let _lock = lock(vault, server, timeout).await.map_err(failed)?;
@@ -141,25 +150,59 @@ impl Upstream {
 
 struct Flow<'a> {
     server: &'a HttpServer,
-    http: reqwest::Client,
+    gate: Gate,
     timeout: Duration,
 }
 
+/// The challenge `server` answers a request without a login with. `ping` changes nothing
+/// should it need none.
+async fn challenge(
+    http: &reqwest::Client,
+    server: &HttpServer,
+    timeout: Duration,
+) -> Result<Challenge, String> {
+    let response = http
+        .post(server.url.clone())
+        .timeout(timeout)
+        .header(ACCEPT, "application/json, text/event-stream")
+        .json(&json!({ "jsonrpc": "2.0", "id": 0, "method": "ping" }))
+        .send()
+        .await
+        .map_err(|err| describe(&err))?;
+    Ok(response
+        .headers()
+        .get(WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| Challenge {
+            resource_metadata: challenge_parameter(value, "resource_metadata"),
+            scope: challenge_parameter(value, "scope"),
+        })
+        .unwrap_or_default())
+}
+
 impl Flow<'_> {
-    async fn run(&self, announce: impl FnOnce(&str)) -> Result<Login, String> {
-        let plan = self.discover().await?;
+    async fn run(
+        &self,
+        challenge: Challenge,
+        announce: impl FnOnce(&str),
+    ) -> Result<Login, String> {
+        let plan = self.discover(challenge).await?;
+        let issuer = &plan.issuer;
+        let token_endpoint = self.endpoint(&issuer.token_endpoint, "token").await?;
+        let mut open = self
+            .endpoint(&issuer.authorization_endpoint, "authorization")
+            .await?;
         let port = self.server.oauth.redirect_port.unwrap_or(0);
         let listener = TcpListener::bind(("127.0.0.1", port))
             .await
             .map_err(|err| format!("port {port} for the redirect: {err}"))?;
         let port = listener.local_addr().map_err(|err| err.to_string())?.port();
         let redirect = format!("http://127.0.0.1:{port}/callback");
-        let app = self.app(&plan, &redirect).await?;
+        let app = self.app(&plan, &token_endpoint, &redirect).await?;
 
         let state = random_token()?;
         let verifier = random_token()?;
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut open = self.endpoint(&plan.issuer.authorization_endpoint, "authorization")?;
         open.query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &app.client_id)
@@ -198,20 +241,20 @@ impl Flow<'_> {
             ("resource", plan.resource.as_str()),
         ];
         let tokens = app
-            .request(&self.http, &fields, self.timeout)
+            .request(&self.gate.client(&token_endpoint)?, &fields, self.timeout)
             .await
             .map_err(|err| err.reason())?;
         Ok(Login {
             id: random_token()?,
             url: self.server.url.as_str().to_owned(),
             resource: plan.resource,
+            public: !self.gate.is_open(),
             app,
             tokens,
         })
     }
 
-    async fn discover(&self) -> Result<Plan, String> {
-        let challenge = self.challenge().await?;
+    async fn discover(&self, challenge: Challenge) -> Result<Plan, String> {
         let resource = self
             .resource(challenge.resource_metadata.as_deref())
             .await?;
@@ -222,12 +265,17 @@ impl Flow<'_> {
                     .into_iter()
                     .next()
                     .ok_or("the resource metadata names no authorization server")?;
-                (issuer, metadata.resource, metadata.scopes_supported)
+                // It may repeat the query the server was asked with.
+                let resource = match Url::parse(&metadata.resource) {
+                    Ok(named) if self.server.url.query().is_some() => without_query(&named),
+                    _ => metadata.resource,
+                };
+                (issuer, resource, metadata.scopes_supported)
             }
             // A server without resource metadata is its own authorization server.
             None => {
                 let origin = self.server.url.origin().ascii_serialization();
-                (origin, self.server.url.as_str().to_owned(), Vec::new())
+                (origin, without_query(&self.server.url), Vec::new())
             }
         };
         let configured = &self.server.oauth.scopes;
@@ -245,32 +293,9 @@ impl Flow<'_> {
         })
     }
 
-    /// The challenge the server answers a request without a login with. `ping` changes
-    /// nothing should it need none.
-    async fn challenge(&self) -> Result<Challenge, String> {
-        let response = self
-            .http
-            .post(self.server.url.clone())
-            .timeout(self.timeout)
-            .header(ACCEPT, "application/json, text/event-stream")
-            .json(&json!({ "jsonrpc": "2.0", "id": 0, "method": "ping" }))
-            .send()
-            .await
-            .map_err(|err| describe(&err))?;
-        Ok(response
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| Challenge {
-                resource_metadata: challenge_parameter(value, "resource_metadata"),
-                scope: challenge_parameter(value, "scope"),
-            })
-            .unwrap_or_default())
-    }
-
     async fn resource(&self, named: Option<&str>) -> Result<Option<ResourceMetadata>, String> {
         let candidates = match named {
-            Some(named) => vec![self.endpoint(named, "resource metadata")?],
+            Some(named) => vec![self.endpoint(named, "resource metadata").await?],
             None => well_known(&self.server.url, "oauth-protected-resource"),
         };
         let mut found = None;
@@ -292,7 +317,7 @@ impl Flow<'_> {
     }
 
     async fn issuer(&self, issuer: &str) -> Result<IssuerMetadata, String> {
-        let url = self.endpoint(issuer, "authorization server")?;
+        let url = self.endpoint(issuer, "authorization server").await?;
         let mut candidates = well_known(&url, "oauth-authorization-server");
         candidates.truncate(1);
         candidates.extend(well_known(&url, "openid-configuration").into_iter().take(1));
@@ -319,10 +344,8 @@ impl Flow<'_> {
     }
 
     /// The configured client, or one registered now for `redirect`.
-    async fn app(&self, plan: &Plan, redirect: &str) -> Result<App, String> {
-        let token_endpoint = self
-            .endpoint(&plan.issuer.token_endpoint, "token")?
-            .to_string();
+    async fn app(&self, plan: &Plan, token_endpoint: &Url, redirect: &str) -> Result<App, String> {
+        let token_endpoint = token_endpoint.to_string();
         if let Some(client_id) = &self.server.oauth.client_id {
             return Ok(App {
                 token_endpoint,
@@ -345,9 +368,11 @@ impl Flow<'_> {
         if let Some(scope) = &plan.scope {
             wanted["scope"] = json!(scope);
         }
+        let endpoint = self.endpoint(endpoint, "registration").await?;
         let response = self
-            .http
-            .post(self.endpoint(endpoint, "registration")?)
+            .gate
+            .client(&endpoint)?
+            .post(endpoint)
             .timeout(self.timeout)
             .header(ACCEPT, "application/json")
             .json(&wanted)
@@ -381,7 +406,8 @@ impl Flow<'_> {
     /// The JSON document at `url`; `None` when there is none.
     async fn document<T: for<'de> Deserialize<'de>>(&self, url: Url) -> Result<Option<T>, String> {
         let response = self
-            .http
+            .gate
+            .client(&url)?
             .get(url.clone())
             .timeout(self.timeout)
             .header(ACCEPT, "application/json")
@@ -402,15 +428,27 @@ impl Flow<'_> {
     }
 
     /// A URL a server named, when a credential may go there: https, or a loopback host if
-    /// the MCP server itself is on one.
-    fn endpoint(&self, text: &str, what: &str) -> Result<Url, String> {
+    /// the MCP server itself is on one; and at a public address if the MCP server is.
+    async fn endpoint(&self, text: &str, what: &str) -> Result<Url, String> {
         let url = Url::parse(text).map_err(|_| format!("the {what} URL is not a URL"))?;
         let safe = is_https(&url) || is_loopback(&url) && is_loopback(&self.server.url);
         if !safe || has_userinfo(&url) || url.fragment().is_some() {
             return Err(format!("the {what} URL is not a plain https URL"));
         }
+        self.gate
+            .check(&url)
+            .await
+            .map_err(|reason| format!("the {what} URL is {reason}"))?;
         Ok(url)
     }
+}
+
+/// `url` as a name that may be told to others: a query may hold a credential.
+fn without_query(url: &Url) -> String {
+    let mut url = url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    url.into()
 }
 
 /// `/.well-known/<name>` in front of the path of `url`, then at the root of its host.

@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value, json};
 use tw_gateway::{
     CallRequest, Choice, Delivered, ForkRequest, Gateway, GatewayError, NEEDS_AUTH_RULE, Queued,
-    Recovered, RollbackRequest, ServersFile, Unchecked, Verdict,
+    REDACTED_RULE, REDACTED_WHY, Recovered, RollbackRequest, ServersFile, Unchecked, Verdict,
 };
 use tw_model::{
     Body, CallId, LineageId, Mode, RunId, ScriptName, SecretName, ServerName, SignalId, SignalName,
@@ -614,6 +614,9 @@ async fn call(
             gateway.finish(&run, Err(&format!("denied by {rule}")))?;
             if rule.as_str() == NEEDS_AUTH_RULE {
                 eprintln!("The server needs a login. Run: tw oauth login {server}");
+            }
+            if rule.as_str() == REDACTED_RULE {
+                eprintln!("Nothing was sent: {REDACTED_WHY}.");
             }
             (
                 format!("denied run={run_id} call={call} rule={rule}"),

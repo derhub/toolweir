@@ -1,5 +1,7 @@
 //! `servers.toml`: one `[servers.<name>]` table per upstream. Unknown keys, and keys of
 //! the other transport, are refused, so a typo never silently drops a limit.
+//!
+//! What a query value in `url` costs is said at [`HttpServer::url`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -15,8 +17,9 @@ use crate::transport::child_env;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("invalid servers file: {0}")]
-    Parse(#[from] toml::de::Error),
+    /// Quotes nothing of the file, neither a value nor a key: either may hold a credential.
+    #[error("invalid servers file: line {line}: {message}")]
+    Parse { line: usize, message: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -28,7 +31,35 @@ pub struct ServersFile {
 
 impl ServersFile {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(text)?)
+        toml::from_str(text).map_err(|err| {
+            let before = err.span().and_then(|span| text.get(..span.start));
+            ConfigError::Parse {
+                line: before.unwrap_or_default().matches('\n').count() + 1,
+                message: without_values(err.message()),
+            }
+        })
+    }
+}
+
+/// `message` without the text of the file that serde and a refused server name quote. What
+/// was expected instead comes last and is no such text; the quote may look like it.
+fn without_values(message: &str) -> String {
+    const QUOTING: [(&str, &str); 5] = [
+        ("invalid type", ", expected "),
+        ("invalid value", ", expected "),
+        ("unknown variant", ", expected "),
+        ("unknown field", ", expected "),
+        ("server name", " must "),
+    ];
+    let quoting = QUOTING
+        .into_iter()
+        .find(|(kind, _)| message.starts_with(kind));
+    let Some((kind, before)) = quoting else {
+        return message.to_owned();
+    };
+    match message.rsplit_once(before) {
+        Some((_, expected)) => format!("{kind}{before}{expected}"),
+        None => kind.to_owned(),
     }
 }
 
@@ -50,6 +81,10 @@ pub struct StdioServer {
 /// `transport = "http"`: Streamable HTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpServer {
+    /// Every value in its query but `true` and `false` is taken for a credential, like those
+    /// of `headers`. With `?mode=full`, `full` is `[REDACTED]` in every result, and `tw.fs`
+    /// refuses to read or write a file that holds it. A write that carries the marker on is
+    /// refused, so text read from such a server may not be fit to be written back.
     pub url: Url,
     /// Sent with every request to `url`. Every value is taken for a credential and scrubbed
     /// from results. With an `authorization` header no login is used.
@@ -61,6 +96,33 @@ impl HttpServer {
     /// Whether its headers take the place of a login.
     pub(crate) fn sets_authorization(&self) -> bool {
         self.headers.contains_key("authorization")
+    }
+
+    /// Everything in it that may be a credential, as written and decoded. `true` and
+    /// `false` in the query are none, and too common in results to be scrubbed.
+    pub(crate) fn credentials(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        for value in self.headers.values() {
+            // The token of `Bearer <token>` may come back alone.
+            found.extend(value.rsplit(' ').next().map(str::to_owned));
+            found.push(value.clone());
+        }
+        let pairs = self.url.query().unwrap_or_default().split('&');
+        let pairs = pairs.filter(|pair| !pair.is_empty());
+        for (raw, (name, value)) in pairs.zip(self.url.query_pairs()) {
+            // `?<key>` alone is a name without a value.
+            let (raw, decoded) = match raw.split_once('=') {
+                Some((_, raw)) => (raw, value),
+                None => (raw, name),
+            };
+            if matches!(raw, "true" | "false") {
+                continue;
+            }
+            // Not every server reads `+` as a space.
+            found.extend([raw.to_owned(), decoded.replace(' ', "+")]);
+            found.push(decoded.into_owned());
+        }
+        found
     }
 }
 
@@ -204,15 +266,18 @@ fn checked_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String,
     let mut checked = BTreeMap::new();
     for (name, value) in headers {
         let parsed = HeaderName::try_from(name.as_str())
-            .map_err(|_| format!("`{name}` is not a header name"))?;
-        if RESERVED.contains(&parsed.as_str()) || parsed.as_str().starts_with("mcp-") {
-            return Err(format!("header `{name}` is set by tw"));
+            .map_err(|_| "a key of `headers` is not a header name")?;
+        if let Some(reserved) = RESERVED.into_iter().find(|it| *it == parsed.as_str()) {
+            return Err(format!("header `{reserved}` is set by tw"));
+        }
+        if parsed.as_str().starts_with("mcp-") {
+            return Err("headers that start with `mcp-` are set by tw".to_owned());
         }
         if HeaderValue::try_from(value.as_str()).is_err() {
-            return Err(format!("the value of header `{name}` cannot be sent"));
+            return Err("a value in `headers` cannot be sent".to_owned());
         }
         if checked.insert(parsed.as_str().to_owned(), value).is_some() {
-            return Err(format!("header `{name}` is set twice"));
+            return Err("a header is set twice".to_owned());
         }
     }
     Ok(checked)
@@ -283,12 +348,11 @@ impl ServerConfig {
     }
 
     /// Configured values that may be credentials; scrubbed from error text.
-    pub(crate) fn sensitive_values(&self) -> impl Iterator<Item = &str> {
-        let values = match &self.endpoint {
-            Endpoint::Stdio(server) => server.env.values(),
-            Endpoint::Http(server) => server.headers.values(),
-        };
-        values.map(String::as_str)
+    pub(crate) fn sensitive_values(&self) -> Vec<String> {
+        match &self.endpoint {
+            Endpoint::Stdio(server) => server.env.values().cloned().collect(),
+            Endpoint::Http(server) => server.credentials(),
+        }
     }
 }
 
@@ -337,6 +401,83 @@ mod tests {
     }
 
     #[test]
+    fn a_parse_error_does_not_quote_the_file() {
+        let http_errors = [
+            "url = \"https://mcp.example/?key=s3cret\" x",
+            "url = [\"https://mcp.example/?key=s3cret\"]",
+            "url = \"http://mcp.example/?key=s3cret\"",
+            "url = \"https://u:s3cret@mcp.example/\"",
+            "headers = \"Bearer s3cret, expected a map\"",
+            "max_retries = \"s3cret\"",
+            "max_retries = -5371",
+            "s3cret = 1",
+            "\"Bearer `s3cret`, expected `x`\" = 1",
+            "url = \"https://mcp.example/\"\nheaders = { \"Bearer s3cret\" = \"x\" }",
+            "url = \"https://mcp.example/\"\nheaders = { mcp-s3cret = \"x\" }",
+            "url = \"https://mcp.example/\"\nheaders = { x = \"s3cret\\n\" }",
+            "url = \"https://mcp.example/\"\nheaders = { s3cret = \"x\", S3cret = \"x\" }",
+        ]
+        .map(|keys| http(keys).unwrap_err());
+        let other_errors = [
+            "\n[servers.s]\ntransport = \"s3cret\"",
+            "\n[servers.\"s3cret \\\" must match\"]\ntransport = \"stdio\"\ncommand = \"x\"",
+            "\n[s3cret]",
+        ]
+        .map(|text| ServersFile::parse(text).unwrap_err().to_string());
+
+        let table_keys = "`transport`, `command`, `args`, `env`, `url`, `headers`, `oauth`, \
+                          `max_retries`, `retry_backoff_ms`, `circuit_breaker_threshold`, \
+                          `circuit_breaker_cooldown_ms`, `max_calls_per_minute`, `call_timeout_ms`";
+        let expected = [
+            "line 3: unexpected key or value, expected newline, `#`",
+            "line 3: invalid type, expected a string",
+            "line 1: `url` must be https, or http to a loopback host",
+            "line 1: `url` must have no user, password, or fragment",
+            "line 3: invalid type, expected a map",
+            "line 3: invalid type, expected u32",
+            "line 3: invalid value, expected u32",
+            &format!("line 3: unknown field, expected one of {table_keys}"),
+            &format!("line 3: unknown field, expected one of {table_keys}"),
+            "line 1: a key of `headers` is not a header name",
+            "line 1: headers that start with `mcp-` are set by tw",
+            "line 1: a value in `headers` cannot be sent",
+            "line 1: a header is set twice",
+            "line 3: unknown variant, expected `stdio` or `http`",
+            "line 2: server name must match ^[a-z][a-z0-9_]{0,63}$",
+            "line 2: unknown field, expected `servers`",
+        ]
+        .map(|error| format!("invalid servers file: {error}"));
+        assert_eq!([&http_errors[..], &other_errors[..]].concat(), expected);
+    }
+
+    #[test]
+    fn credentials_are_header_values_and_query_values() {
+        let config = http(
+            "url = \"https://mcp.example/?a=x%2Fy+z&&read_only=true&b=k==&lone%21&c=\"\n\
+             headers = { X-Key = \"Token abc\" }",
+        )
+        .unwrap();
+
+        let expected = [
+            "abc",
+            "Token abc",
+            "x%2Fy+z",
+            "x/y+z",
+            "x/y z",
+            "k==",
+            "k==",
+            "k==",
+            "lone%21",
+            "lone!",
+            "lone!",
+            "",
+            "",
+            "",
+        ];
+        assert_eq!(config.sensitive_values(), expected);
+    }
+
+    #[test]
     fn unsafe_or_foreign_http_keys_are_refused() {
         let refused = [
             ("", "missing field `url`"),
@@ -354,11 +495,11 @@ mod tests {
             ),
             (
                 "url = \"https://mcp.example/\"\nheaders = { Mcp-Session-Id = \"x\" }",
-                "header `Mcp-Session-Id` is set by tw",
+                "headers that start with `mcp-` are set by tw",
             ),
             (
                 "url = \"https://mcp.example/\"\nheaders = { a = \"1\", A = \"2\" }",
-                "header `a` is set twice",
+                "a header is set twice",
             ),
         ];
         for (keys, message) in refused {

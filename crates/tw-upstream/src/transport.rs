@@ -10,14 +10,12 @@ use std::ffi::OsString;
 use thiserror::Error;
 use tokio::process::Command;
 use tw_model::{HTTP_TOKEN_ENVS, ServerName, UnknownCause};
+use tw_secrets::Scrubber;
 
 use crate::config::{ServerConfig, StdioServer};
 
-const REDACTED: &str = "[REDACTED]";
 /// Every shell sets these anew; they do not tell one account from another.
 const SHELL_BOOKKEEPING: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
-/// Shorter values would redact ordinary words.
-const MIN_SECRET_LEN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SendError {
@@ -71,17 +69,10 @@ pub(crate) fn child_env(server: &StdioServer) -> BTreeMap<OsString, OsString> {
     env
 }
 
-/// Replaces every configured sensitive value in `text`, longest first so a value that
-/// contains another is redacted whole.
+/// Redacts every configured sensitive value in `text`.
 pub(crate) fn scrub(config: &ServerConfig, text: &str) -> String {
-    let mut values: Vec<&str> = config
-        .sensitive_values()
-        .filter(|v| v.len() >= MIN_SECRET_LEN)
-        .collect();
-    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    values
-        .into_iter()
-        .fold(text.to_owned(), |out, value| out.replace(value, REDACTED))
+    let values = config.sensitive_values();
+    Scrubber::new(values.iter().map(String::as_str)).scrub_str(text)
 }
 
 #[cfg(test)]

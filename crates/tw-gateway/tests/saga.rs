@@ -14,8 +14,9 @@ use tw_gateway::{
     ApprovalRequest, Approver, Choice, Delivered, ForkRequest, Gateway, Left, Rollback,
     RollbackRequest, Stuck, Verdict,
 };
-use tw_model::{CallId, RunId, SchemaHash, UnknownCause, Waiting, WallMs};
+use tw_model::{CallId, RunId, SchemaHash, SecretName, UnknownCause, Waiting, WallMs};
 use tw_sandbox::{End, Report};
+use tw_secrets::{Keyring, SecretsFile, Vault};
 use tw_store::{EffectState, StoreError};
 
 const THREE_THINGS: &str = r#"for (const n of [1, 2, 3]) await tw.call("fake.make_thing", { n });"#;
@@ -442,13 +443,24 @@ async fn unusable_compensators_are_refused_with_the_reason() {
     };
     let read = entry("fake.read_thing", "allow", "").replace("\"write\"", "\"read\"");
     let policy = entry("fake.make_thing", "allow", &undo("undo_thing"))
+        + "secrets = [\"id\"]\n"
         + &entry("fake.write_once", "allow", &undo("undo_thing"))
         + &entry("fake.echo_encoded", "allow", &undo("read_thing"))
         + &read;
-    let gateway = open(&fx, &policy, NeverAsked);
+    // The id of the thing is a secret, so its result is logged without it.
+    let keys = keyring_core::mock::Store::new().unwrap();
+    Vault::new(
+        Box::new(Keyring::new(keys.clone())),
+        dir.path().join("keys.lock"),
+        SecretsFile::default(),
+    )
+    .set_secret(&SecretName::parse("id").unwrap(), "thing-7")
+    .unwrap();
+    let keys = Keyring::new(keys);
+    let gateway = fx.gateway_keyed(&[("fake", 0.0)], &policy, "", NeverAsked, keys);
     let run = execute(
         &gateway,
-        r#"await tw.call("fake.make_thing", { n: "[REDACTED]" });
+        r#"await tw.call("fake.make_thing", { n: 7 });
            await tw.call("fake.write_once");
            await tw.call("fake.echo_encoded");"#,
     )

@@ -11,11 +11,12 @@ use tw_gateway::{
 };
 use tw_model::{
     Body, CallId, DigestKey, EffectEvent, EffectKey, MasterKey, Mode, Resolution, Resolver, RunId,
-    SchemaHash, SecretName, ServerName, Target, ToolName, UnknownCause, Waiting,
+    SchemaHash, SecretName, SendDigest, ServerName, Target, ToolName, UnknownCause, Waiting,
 };
 use tw_policy::Policy;
 use tw_secrets::{Keyring, SecretsFile, Vault};
 use tw_store::Store;
+use tw_upstream::Upstream;
 
 const FAKE_MCP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py");
 const KEY_SLOT: &str = "upstream_key = { arg = \"/key\", window_hours = 24 }\n";
@@ -77,6 +78,21 @@ impl Fixture {
     }
 
     fn gateway_asking(&self, policy: &str, approver: impl Approver + 'static) -> Gateway {
+        let digest = || DigestKey::from_bytes([9; 32]);
+        let master = MasterKey::from_bytes([8; 32]);
+        Gateway::new(
+            Store::open(&self.path("tw.db"), &master, &digest()).unwrap(),
+            self.servers(),
+            Policy::parse(policy).unwrap(),
+            digest(),
+            self.vault(),
+            Box::new(approver),
+            tw_gateway::OwnPaths::default(),
+        )
+        .unwrap()
+    }
+
+    fn servers(&self) -> ServersFile {
         let servers = format!(
             "[servers.fake]\ntransport = \"stdio\"\ncommand = \"python3\"\nargs = [{FAKE_MCP:?}]\nenv = {{ CALL_LOG = {:?}, APPLIED = {:?}, SPAWNS = {:?}, DELAY = {:?}, ACCOUNT = {:?} }}\n{}",
             self.path("call.log"),
@@ -86,18 +102,41 @@ impl Fixture {
             self.account.borrow(),
             self.settings.borrow(),
         );
-        let digest = || DigestKey::from_bytes([9; 32]);
+        ServersFile::parse(&servers).unwrap()
+    }
+
+    /// Makes the log say that the lost write `run` sent `args`, and a key at `/key`, as only
+    /// a `tw` without today's checks would have.
+    fn pretend_sent(&self, run: &RunId, args: Value) {
+        let digest_key = || DigestKey::from_bytes([9; 32]);
         let master = MasterKey::from_bytes([8; 32]);
-        Gateway::new(
-            Store::open(&self.path("tw.db"), &master, &digest()).unwrap(),
-            ServersFile::parse(&servers).unwrap(),
-            Policy::parse(policy).unwrap(),
-            digest(),
-            self.vault(),
-            Box::new(approver),
-            tw_gateway::OwnPaths::default(),
-        )
-        .unwrap()
+        let mut store = Store::open(&self.path("tw.db"), &master, &digest_key()).unwrap();
+        let events = store.read_run(run).unwrap();
+        let mut intended = events
+            .into_iter()
+            .map(|event| event.body)
+            .find(|body| matches!(body, Body::Effect(EffectEvent::Intended { .. })))
+            .unwrap();
+        let old = serde_json::to_string(&intended).unwrap();
+        let Body::Effect(EffectEvent::Intended {
+            args: logged,
+            upstream_key: Some(sent),
+            ..
+        }) = &mut intended
+        else {
+            panic!("no key was sent");
+        };
+        *logged = store.put_blob(run, args.to_string().as_bytes()).unwrap();
+        let mut bound = args.as_object().unwrap().clone();
+        bound.insert("key".to_owned(), Value::from(sent.key.as_str()));
+        let server = ServerName::parse("fake").unwrap();
+        let upstream = Upstream::new(self.servers().servers);
+        let server = upstream.identity(&server, &self.vault(), None).unwrap();
+        sent.digest = Some(SendDigest::compute(&digest_key(), &server, &bound));
+        let new = serde_json::to_string(&intended).unwrap();
+        self.tamper(&format!(
+            "UPDATE events SET body = '{new}' WHERE body = '{old}'"
+        ));
     }
 
     /// Sends `tool` in a process that then exits, leaving its outcome unknown.
@@ -332,6 +371,23 @@ async fn write_is_not_retried_unless_policy_still_covers_its_key() {
             "{why}"
         );
         assert!(fx.is_unknown(&run), "{why}");
+    }
+}
+
+#[tokio::test]
+async fn a_write_that_holds_the_redaction_marker_is_not_retried() {
+    for (text, sends) in [("plain", 2), ("a [REDACTED] b", 1)] {
+        let fx = Fixture::new();
+        let run = fx.lose(&keyed(""), "keyed_write", json!({"n": 1})).await;
+        fx.pretend_sent(&run, json!({ "text": text }));
+
+        fx.restart(&keyed("")).await;
+
+        assert_eq!(
+            (fx.sends_of("keyed_write").len(), fx.is_unknown(&run)),
+            (sends, sends == 1),
+            "{text}"
+        );
     }
 }
 
