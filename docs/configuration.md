@@ -1,92 +1,249 @@
-# Configuration, Secrets & CLI
+# Configuration
 
-## Directory Layout
+## Files
 
-The config directory is `~/.config/toolweir/` on Linux and `~/Library/Application Support/toolweir/` on macOS; the data directory is `~/.local/share/toolweir/` on Linux and `~/Library/Application Support/toolweir/` on macOS, so on macOS both sets of files share one directory. `--config-dir` and `--data-dir` override them.
+| | macOS | Linux |
+| --- | --- | --- |
+| Configuration | `~/Library/Application Support/toolweir/tw/` | `~/.config/toolweir/tw/` |
+| Data | `~/Library/Application Support/toolweir/tw/` | `~/.local/share/toolweir/tw/` |
 
-```text
-<config dir>/
-|-- .env.schema          # Varlock secret schema
-|-- config.toml          # Upstream MCP servers (${VAR} refs) and sandbox limits
-|-- scripts/             # Approved deterministic JS macros (<name>.toml + <name>.js)
-|-- skills/              # Approved markdown playbooks (<name>.md)
-`-- staging/             # Quarantined proposals awaiting review (never loaded by execute)
+`--home <dir>` or `TW_HOME` puts both in one directory. It does not separate secrets and logins:
+those are in the system keychain, by name, for every home.
 
-<data dir>/
-`-- toolweir.db          # Local search index, call-sequence telemetry, durable workflow runs and step journal
+- `servers.toml`, `policy.toml`, `secrets.toml`: configuration. A missing file is an empty one,
+  an unknown key is an error.
+- `tw.db`: the log. Payloads in it are encrypted with a key kept in the keychain. If that key is
+  lost, the payloads are too.
+- `daemon.json`, `daemon.log`: state of the background server.
+
+`toolweir validate` checks the files without opening the keychain, the store or a server.
+`toolweir doctor` also checks the secrets and starts every server. It calls no tool.
+
+## Servers
+
+```toml
+[servers.tracker]
+transport = "stdio"
+command = "tracker-mcp"
+args = ["--quiet"]
+env = { TRACKER_TOKEN = "${secret:tracker_token}" }
+
+[servers.wiki]
+transport = "http"
+url = "https://wiki.example.com/mcp"
+headers = { Authorization = "Bearer ${secret:wiki_token}" }
+max_calls_per_minute = 60
 ```
 
-## Upstream Servers
+Names match `^[a-z][a-z0-9_]{0,63}$`. A URL is `https`, or `http` to a loopback address.
 
-Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server names must match `^[a-z][a-z0-9_]{0,63}$` so they map cleanly to `mcp.<server>.<tool>(args)`.
+`${secret:<name>}` works in `args`, `env` values, `headers` values and URL query values. A
+literal header or query value is redacted from results; see
+[over-redaction](architecture.md#known-limits).
 
-- `transport = "stdio"`: spawns a local child process with `command`, `args`, and resolved `env`.
-- `transport = "http"`: connects to a Streamable HTTP MCP server at `url` forwarding all resolved `headers` (both `Authorization` and custom headers such as `X-API-Key`).
-- Startup resilience: `required` (default `false`) allows `toolweir serve` to start with a failing server marked degraded instead of aborting startup; `lazy` (default `false`) defers spawning/connecting until the first `mcp.<server>.*` call while keeping previously cached tool schemas searchable in SQLite. A lazy server with no cached schemas yet is connected once when the tool catalog is built (`serve` startup, reload, `run`, `workflow resume`) to list its tools, so it is callable; afterwards its cached schemas are used. A connection found closed before a call is reconnected first, transparently. A call whose transport fails mid-flight may already have reached the server, so it is not resent: it fails, and the next call reconnects.
-- Optional per-server retry policy: `max_retries` (default `0`, opt-in so non-idempotent tools are not retried automatically) and `retry_backoff_ms` (default `200`, exponential backoff capped at 30s). A tool call is retried only when it was never sent (connecting or loading credentials failed); after a timeout or a mid-flight transport failure it may already have run, so it fails instead, whatever its tool annotations say. Resource and prompt reads and listings are also retried after a timeout or a failed request. A tool-level error (the server answers with `isError`) is returned as is: it is not retried and does not count as a circuit-breaker failure.
-- Optional per-server circuit breaker: `circuit_breaker_threshold` (default `0`, disabled) trips the circuit after that many consecutive failures and fast-fails subsequent calls for `circuit_breaker_cooldown_ms` (default `30000`) before allowing a half-open probe.
-- Optional per-server rate limit: `max_calls_per_minute` (default `0`, unlimited) caps upstream requests in a 60-second sliding window. Every attempt counts, retries included.
-- Checks run in this order for each call: circuit breaker, rate limit for the first attempt, then `confirm_tools` approval, so an open circuit or an exhausted limit fails without prompting the operator.
-- The retry policy, circuit breaker, and rate limit apply to every upstream request a script makes to the server: tool calls and `$resources` / `$prompts` reads share one breaker state and one rate-limit window.
-- Upstream tools named `$resources` or `$prompts` are dropped from `search` and `execute`, because those keys of `mcp.<server>` hold the resource and prompt helpers.
-- Optional tool filters: `allow_tools` and `deny_tools` accept exact tool names or `*` wildcard globs (`deny_tools` takes precedence). Filtered tools are excluded from both `search` and `execute`. `confirm_tools` accepts globs for tools that require explicit human approval (MCP `elicitation/create` or native prompt, fail-closed) before `execute` invokes them. It applies to tools only, not to `$resources` or `$prompts`. When the arguments are too long for the macOS dialog and no TTY is attached, the dialog shows their leading part, states how many characters it shows of the total, and names a `0600` file in the per-user temp directory that holds the full text until the dialog is answered.
-- Optional OAuth 2.1 PKCE (`[servers.<name>.oauth]`): configure `authorization_url`, `token_url`, `client_id`, optional `scopes`, and optional `redirect_port`, or omit `[servers.<name>.oauth]` on any HTTP MCP server and let `toolweir auth login <server>` auto-discover endpoints via RFC 9728, RFC 8414, and RFC 7591 dynamic client registration. Tokens are stored with `0600` permissions under `~/.local/share/toolweir/tokens/<server>.json` (never in `config.toml`), scrubbed automatically, and refreshed when expired. A token refreshed while connecting is scrubbed from that run's output too.
+A stdio server inherits the environment of `toolweir`, except the HTTP token variable.
 
-## Sandbox Limits & Batching
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `call_timeout_ms` | 30000 | After this a sent write is unknown |
+| `max_retries` | 0 | For reads, and for calls that were not sent |
+| `retry_backoff_ms` | 200 | First wait between retries; at most 30 s |
+| `max_calls_per_minute` | 0 | 0 is no limit |
+| `circuit_breaker_threshold` | 0 | Failures in a row that stop calls; 0 is off |
+| `circuit_breaker_cooldown_ms` | 30000 | How long they stay stopped |
 
-Configure execution bounds under `[sandbox]` in `config.toml`:
+### Logins
 
-- `timeout_ms` (default `30000`): overall wall-clock timeout for a single `execute` call. It ends the code only where the JS context yields: a synchronous stretch inside a promise job or a native callback runs to completion, bounded only by `max_loop_iterations` and `max_recursion_limit` (see [Caveats](architecture.md#caveats)).
-- `upstream_timeout_ms` (default `15000`): per-call timeout for each `mcp.<server>.<tool>(args)` invocation; rejects only that promise so scripts can handle partial failures with `try/catch` or `Promise.allSettled`.
-- `max_concurrent_calls` (default `8`): maximum number of in-flight `mcp.*` calls allowed concurrently during `Promise.all` batching.
-- `max_result_bytes` (default `65536`): maximum serialized byte size of the JSON value returned by `execute`; oversized returns fail with an error instructing the script to filter or summarize in JS.
-- `verify_script_integrity` (default `false`): when `true`, verifies every active global script's SHA-256 against `~/.local/share/toolweir/script_hashes.json` (recorded on promotion, import, and rollback) before execution. Project scripts are not hashed there; their approved bytes are pinned by `toolweir allow`.
-- `max_loop_iterations`, `max_recursion_limit`, `max_stack_size`, `max_log_bytes`: synchronous execution and log-buffer caps.
+```bash
+toolweir oauth login <server>
+```
 
-## Secrets & Varlock Modes
+This is for an `http` server without an `Authorization` header. The login uses PKCE and
+registers a client by itself. If the server does not allow that, name a public client:
 
-`config.toml` references credentials via `${VAR_NAME}` placeholders rather than plaintext tokens. Two [Varlock](https://varlock.dev) modes are supported under `[varlock]`:
+```toml
+[servers.wiki.oauth]
+client_id = "my-client"
+scopes = ["read"]
+redirect_port = 8912
+```
 
-- `mode = "direct"` (default): loads values via `varlock load --format json` when `varlock` is enabled and on `PATH`, merged with process environment variables (supporting `varlock run -- toolweir serve`). Missing `${VAR_NAME}` references fail at startup.
-- `mode = "proxy"`: requires `proxy_url`; expands `${VAR_NAME}` into deterministic placeholders without reading plaintext secrets into `toolweir` memory, injects `HTTP_PROXY` and `HTTPS_PROXY` into stdio upstreams, and routes HTTP upstreams through `proxy_url`.
+The login is stored in the keychain, refreshed when needed, and bound to the exact `url`. There
+is no command to remove it. A public server with an authorization server at a private address is
+[not supported](architecture.md#known-limits).
 
-In both modes, resolved secret values or placeholders are replaced with `[REDACTED]` if echoed in sandbox return values, logs, or errors.
+## Policy
 
-## Project Overlays & Profiles
+Without an entry, a tool is a write that needs approval. An entry changes that for one schema:
 
-A project directory (`--project-dir`, or the nearest parent of cwd holding `.toolweir.toml` or `.toolweir/`) can carry an overlay `.toolweir.toml`, merged over `config.toml`, and scripts and skills under `.toolweir/scripts/` and `.toolweir/skills/`, which override global ones of the same name. The overlay can define servers, profiles, `[sandbox]`, and `[varlock]`, so it can make Toolweir run commands, and project scripts and skills reach the agent as trusted assets; all of them therefore need approval before they load:
+```toml
+[server.tracker.tool.list_issues]
+class = "read"
+decision = "allow"
+schema = "sha256:..."
 
-- `toolweir allow` prints the project's canonical path, one SHA-256 over all its files, and then each file (the overlay, `.toolweir/scripts/*.toml` and `*.js`, `.toolweir/skills/*.md`) with its own SHA-256 and its contents, control, format and invisible (default-ignorable) characters escaped. It then approves exactly those bytes. An overlay that does not parse is refused and nothing is approved.
-- An approval is bound to the project's canonical path and to that hash, and stored under the data directory (`trusted_projects/`), outside the project. Adding, removing, or editing any covered file voids it. Toolweir itself writes nothing into the project directory, so only outside edits void it.
-- Project files that were never approved, or changed since their approval, fail every load that reads them with an error naming `toolweir allow`. No project file is used. This applies to every command that loads config, scripts, or skills, including `serve`, `run`, `list`, `stats`, `review --approve`, `daemon start`, `auth`, `doctor`, and hot reload, which keeps the previous state. `validate` reports it as one issue and checks approved project files like global ones.
-- Servers and profiles in the overlay replace same-named ones from `config.toml`.
-- `[sandbox]` and `[varlock]` in the overlay, and `[profiles.<name>.sandbox]`, override only the fields they set; omitted fields keep the value from `config.toml`.
+[server.tracker.tool.create_issue]
+class = "write"
+decision = "approve"
+schema = "sha256:..."
+compensate = { tool = "close_issue", args = { id = "$result/id" } }
+dry_run = { result = { id = "T-0" } }
+```
 
-## CLI Commands
+The hash comes from the approval prompt. This prints it and, without a terminal, sends nothing:
 
-Every command accepts `--config-dir <path>`, `--data-dir <path>`, `--project-dir <path>` (auto-discovers `.toolweir.toml` and `.toolweir/{scripts,skills}` upward from cwd; see [Project Overlays & Profiles](#project-overlays--profiles)), and `--profile <name>` (or `TOOLWEIR_PROFILE`, selecting `[profiles.<name>]` server allow/exclude lists and optional sandbox overrides).
+```bash
+toolweir call tracker.list_issues '{}' </dev/null
+```
 
-- `toolweir allow`: show the project `.toolweir.toml`, scripts, and skills and approve their current contents (see [Project Overlays & Profiles](#project-overlays--profiles)).
-- `toolweir init [--force]`: scaffold `config.toml` and `.env.schema` in the config directory (skipping existing files unless `--force` is passed) and print MCP client snippets for Claude Code, Cursor, and OpenCode.
-- `toolweir serve`: start the MCP server over `stdio` (logs write to `stderr` so `stdout` carries only JSON-RPC frames) with live hot-reload for `config.toml`, `scripts/`, `skills/`, and approved project files (`--no-watch` disables hot-reload).
-- `toolweir serve --http 127.0.0.1:8787 [--bearer-token <token>] [--allow-non-loopback]`: serve MCP over Streamable HTTP/SSE at `/mcp` and expose `GET /healthz` for readiness checks. Binds loopback-only by default; `--bearer-token` (or `TOOLWEIR_HTTP_TOKEN`, preferred because argv is visible in the process list) enforces `Authorization: Bearer <token>` on `/mcp`. An empty token is an error rather than disabling auth. A non-loopback address needs both `--allow-non-loopback` and a token. `TOOLWEIR_HTTP_TOKEN` is removed from the environment of stdio upstream servers and the Varlock binary. Shuts down upstream clients cleanly on `SIGINT`/`SIGTERM`.
-- `toolweir list`: list active scripts, active skills, and quarantined proposals in `staging/`.
-- `toolweir review [name] [--approve | --discard]`: inspect, approve (committing atomically and refreshing search), or discard staged proposals.
-- `toolweir import <path>`: import an existing `.toml` (with paired `.js`) script or `.md` skill into active storage and refresh search.
-- `toolweir doctor [--json]`: verify config and secret resolution, Varlock/proxy setup, SQLite FTS5 + active assets, and live upstream MCP server reachability (exits 0 on pass/warn, 1 on any error, never prints secret values).
-- `toolweir run <script> [--args '<json>'] [--staged]`: execute an active script from `scripts/` (or a quarantined draft from `staging/` with `--staged`) directly from the terminal against configured upstreams and print JSON output to stdout.
-- `toolweir stats [--json] [--limit <n>]`: display execution counts, top called tools, top call sequences, and workflow promotion candidates recorded in `toolweir.db`. Telemetry older than 30 days is deleted when the database is opened, so counts cover that window.
-- `toolweir import-mcp <path> [--apply]`: import upstream servers from a Claude Code / Cursor (`mcpServers`) or OpenCode (`mcp`) JSON config into `config.toml` and `.env.schema`, replacing literal secrets with `${VAR_NAME}` placeholders (dry-run by default; `--apply` merges without overwriting existing servers).
-- `toolweir search <query> [--limit <n>] [--json]`: query the local FTS5 index across active scripts, skills, and cached upstream tool signatures directly from the terminal.
-- `toolweir history [--limit <n>] [--json] [--export <path>]`: show recent sandbox execution records (with p50/p95 latency) or export scrubbed records as JSONL. Records older than 30 days are deleted when the database is opened.
-- `search`, `history`, and `stats` print upstream-supplied text (tool names, descriptions, call names, errors) with control, format and invisible (default-ignorable) characters escaped; their `--json` output escapes every control character. `history --export` writes plain JSONL.
-- `toolweir daemon <start [--addr 127.0.0.1:8787] | status [--json] | stop>`: manage a shared background daemon so multiple editors can attach via `toolweir serve --attach` without duplicating upstream servers.
-- `toolweir validate [--json]`: statically validate `config.toml`, all active scripts (manifest + JS syntax), all active skills, and all staged proposals (exits 0 when valid, 1 on any issue).
-- `toolweir auth <login <server> [--no-browser] | status [--json] | logout <server>>`: manage OAuth 2.1 PKCE login and stored tokens for remote HTTP MCP servers.
-- `toolweir rollback <name> [--kind script|skill] [--version vNNNN] [--list]`: list saved asset snapshots or roll back an active script/skill to a previous version (snapshotting current active files first and refreshing FTS5).
-- `toolweir diff <name> [--kind script|skill] [--version vNNNN]`: show line differences between a saved snapshot and the current active script or skill.
-- `toolweir workflow list`: list durable workflow runs with their status and waiting step, newest first.
-- `toolweir workflow inspect <run_id>`: print a workflow run and its step journal as JSON.
-- `toolweir workflow resolve <run_id> <step> [--value <json> | --error <message>]`: settle a pending workflow step without running the script (see [Durable Workflows](workflows.md)).
-- `toolweir workflow resume <run_id>`: run the stored script of a suspended workflow run again.
-- `toolweir workflow cancel <run_id>`: cancel a running or suspended workflow run.
+If the server changes the tool, the hash no longer matches. The tool is then a write that needs
+approval again, and gets no secrets.
+
+| Key | Meaning |
+| --- | --- |
+| `class` | `read` or `write` |
+| `decision` | `allow`, `approve` or `deny`. Nothing lifts a deny |
+| `schema` | The reviewed schema hash |
+| `secrets` | Names of the secrets this tool may receive |
+| `compensate` | The call that undoes this one, for `rollback` |
+| `dry_run` | The structured result a dry run gives for this write |
+| `upstream_key` | The argument the server uses to recognize a repeated write |
+| `probe` | A read that shows whether an unknown write was applied |
+
+`compensate.tool` and `probe.tool` are tools of the same server, without the server name. A
+prefixed name passes `validate` and is refused at rollback as `upstream:unknown_tool`.
+
+Templates take values from `$args/<pointer>`, `$result/<pointer>` (the structured result) and
+`$upstream_key`. A reference is the whole value, not part of a string.
+
+Even under `allow`, approval is asked when:
+
+- the server marks the tool as destructive;
+- another run sent the same write in the last 7 days;
+- a [fork](workflows.md#forks) requires it.
+
+### Settling unknown writes
+
+```toml
+[server.tracker.tool.add_payment]
+class = "write"
+decision = "approve"
+schema = "sha256:..."
+upstream_key = { arg = "/key", window_hours = 24 }
+probe = { tool = "find_payment", args = { key = "$upstream_key" }, done_if = "$result/payment/id" }
+```
+
+`toolweir` fills in the key. If the outcome is unknown, the write is sent once more with the same
+key inside the window. If it is still unknown, the probe is asked. A value at `done_if` means
+done; no value proves nothing, and the write stays unknown. A probe needs `upstream_key` and must
+pass `"$upstream_key"`.
+
+Set `upstream_key` only if the server really ignores a second write with the same key.
+
+### Resources, prompts and files
+
+```toml
+[server.tracker]
+read = "allow"      # tw.read, the default
+prompt = "allow"    # tw.prompt, the default
+
+[fs.root.work]
+path = "/srv/work"  # absolute
+read = "allow"      # the default
+write = "approve"   # the default
+```
+
+Scripts reach files only below a named root, with `tw.fs`.
+
+## Secrets
+
+```bash
+toolweir secret set tracker_token
+printf '%s' "$TOKEN" | toolweir secret set tracker_token
+```
+
+A value has at least 4 bytes. To pass a secret as an argument, name it, and list it in the
+tool's `secrets`:
+
+```bash
+toolweir call tracker.connect '{"token":{"$secret":"tracker_token"}}'
+```
+
+Arguments, scripts and signals that hold the value itself are refused. Do not store a common
+word as a secret, because everything that holds it is then refused or redacted.
+
+[Varlock](https://varlock.dev) can supply values instead, through `secrets.toml`:
+
+```toml
+[varlock]
+dir = "/srv/project"        # where .env.schema is
+# bin = "varlock"
+# proxy_prefix = "__VL_"    # send the placeholder __VL_<VAR>__ for the varlock proxy to fill in
+
+[secret.tracker_token]
+varlock = "TRACKER_TOKEN"
+```
+
+## Import from another client
+
+`toolweir import-mcp <file>` reads the `mcpServers` or `mcp` table of a JSON file. It prints the
+`servers.toml` text, the secrets it would store, and what it skipped and why. `--apply` appends
+the servers and stores the secrets. Existing servers and secrets are never overwritten.
+
+- `${VAR}`, `${env:VAR}` and `{env:VAR}` become `${secret:var}`. The environment is not read;
+  set each one listed as `Not set yet`.
+- Literal header values are stored as secrets, unless they are plainly settings such as `true`.
+  `env` values and arguments are stored if they look like credentials.
+- **It can miss credentials.** One in an argument, an `env` value or a URL path that does not
+  look like one stays in `servers.toml` as plain text. Read the preview.
+- It can also store too much. `TOKEN_EXPIRES_IN=3600` becomes a secret, and `3600` is then
+  redacted in results. Replace such a reference with the plain value before the first use.
+- The imported file keeps its credentials. Remove them there yourself.
+- Skipped: disabled servers, the `sse` transport, servers with `cwd`, `envFile` or
+  `headersHelper`, and credentials or variables in the command or in the URL outside its query.
+
+## Serving agents
+
+`toolweir mcp` serves one client over stdio. To share one process between clients:
+
+```bash
+toolweir daemon start    # 127.0.0.1:8787; change it with --addr
+toolweir daemon status
+toolweir daemon stop
+```
+
+Clients then use `toolweir daemon attach` as their command. It forwards stdio to the daemon and
+takes the token from `daemon.json`. The daemon listens on loopback only.
+
+`toolweir mcp --http <addr>` serves `/mcp` in the foreground, and `/healthz` without a token.
+The bearer token comes from `TW_HTTP_TOKEN`. An address other hosts can reach needs that token
+and `--allow-non-loopback`. The connection is plain HTTP, so put TLS in front of it.
+
+Changes to the configuration files apply without a restart. `search` caches tool lists for 60
+seconds.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `call <server>.<tool> '<json>'` | Call one tool. `--step <label>`, `--approve` |
+| `runs list`, `runs show <run>` | Runs and their calls |
+| `approve <run> <call>`, `deny <run> <call>` | Decide a waiting call. `approve --yes` |
+| `resolve <run> <call> done\|not-done` | Settle an unknown write. `--result <json>` with `done` |
+| `signal <run> <name> '<json>'` | Send a signal. `--id <id>` |
+| `resume <run>` | Go on with a run |
+| `fork <run> --at <step>` | Run again from a step |
+| `rollback <run>` | Undo a run's writes |
+| `purge` | Delete what is past retention |
+| `scripts review\|list\|show\|withdraw` | Reviewed scripts and skills |
+| `secret set <name>` | Store a secret |
+| `oauth login <server>` | Log in to a server |
+| `mcp`, `daemon start\|status\|stop\|attach` | Serve agents |
+| `doctor`, `validate [manifest...]` | Check the setup. `--json` |
+| `import-mcp <file>` | Import servers. `--apply` |
+
+`call --step` makes a call unique: the same label with the same arguments is blocked as a
+duplicate, and with other arguments it is refused.
+
+Exit codes: 0 is success, also when a run waits for something; 1 is failure; 3 is an unknown
+outcome that needs `resolve`.

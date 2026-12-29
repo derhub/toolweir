@@ -1,74 +1,132 @@
 # toolweir
 
-**One local binary. Two MCP tools. Zero context bloat.**
+A local gateway between an agent and its [MCP](https://modelcontextprotocol.io) servers. It
+replaces their tool lists with two tools and keeps a log of every call, so a write is not sent
+twice by accident, can wait for approval, and can be undone.
 
-Connect as many [Model Context Protocol (MCP)](https://modelcontextprotocol.io) servers as you want behind a single local runtime. Instead of dumping dozens of verbose JSON tool schemas and massive API responses into your LLM's context window, `toolweir` exposes strictly two tools:
+- `search` finds upstream tools, reviewed scripts and skills, with short call signatures.
+- `execute` runs JavaScript in a sandbox. The script calls tools with `tw.call`, and only what
+  it returns reaches the agent.
 
-- **`search`**: instant local full-text search across your saved scripts, playbooks, and compact TypeScript-style upstream tool signatures.
-- **`execute`**: runs LLM-written JavaScript in a fresh, locked-down sandbox that calls `mcp.<server>.<tool>(args)` and `scripts.<name>(args)` locally and returns only the final result. `toolweir.workflow(runId, body)` makes a run durable: each side effect goes through `ctx.run(name, fn)`, is journaled, and replays instead of re-running after a suspension ([docs/workflows.md](docs/workflows.md)).
+A tool nobody has reviewed counts as a write that needs approval. Approval happens in a
+terminal. The agent has no tool to approve a call, settle one, review a script or change policy.
 
-When a workflow proves useful, the agent can propose saving it via `toolweir.propose(...)`, gated behind an explicit human approval prompt so agent-written code never becomes active without your sign-off.
+## Status
 
-## Quick Start
+- Built from source only. There is no release and no published package.
+- Tested on macOS only. On Linux, secrets go through the Secret Service; that is untested. Other
+  platforms are not supported.
 
-### 1. Install
+## Quick start
 
-Requires a Rust 2024 toolchain (`cargo`) and a system C compiler for bundled [SQLite](https://sqlite.org). The compiled binary has zero external runtime dependencies.
+### 1. Build
+
+Building needs a Rust toolchain with edition 2024, the `wasm32-unknown-unknown` target, and
+LLVM's `clang` and `llvm-ar` (for example from `brew install llvm`). The first build needs the
+network. [crates/tw-sandbox/README.md](crates/tw-sandbox/README.md) lists where the tools are
+looked up.
 
 ```bash
-cargo install --path crates/tw-server
+rustup target add wasm32-unknown-unknown
+cargo install --locked --path crates/tw-server
 ```
 
-### 2. Initialize config and secrets
+### 2. Add a server
+
+Import the servers of another MCP client. The first command only shows what would be written:
 
 ```bash
-toolweir init
+toolweir import-mcp path/to/mcp.json
+toolweir import-mcp path/to/mcp.json --apply
 ```
 
-This scaffolds `config.toml` and `.env.schema` in the config directory (`~/.config/toolweir/` on Linux, `~/Library/Application Support/toolweir/` on macOS) and prints ready-to-paste MCP client snippets. Reference credentials with `${VAR_NAME}` placeholders instead of plaintext tokens:
+Read the preview for credentials it missed; see
+[Import](docs/configuration.md#import-from-another-client). Or write `servers.toml` by hand, in
+`~/Library/Application Support/toolweir/tw/` on macOS and `~/.config/toolweir/tw/` on Linux:
 
 ```toml
-[servers.github]
+[servers.tracker]
 transport = "stdio"
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
-env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
+command = "tracker-mcp"
+env = { TRACKER_TOKEN = "${secret:tracker_token}" }
 ```
-
-### 3. Point your MCP client at `toolweir`
-
-Run over `stdio` (Claude Code, Cursor, OpenCode, T3 Code):
 
 ```bash
-toolweir serve
+toolweir secret set tracker_token   # reads the value from the terminal or stdin
+toolweir doctor                     # starts each server, calls no tool
 ```
 
-Or serve Streamable HTTP/SSE locally on loopback:
+`tracker` and its tools stand for a real server in all examples.
+
+### 3. Connect the agent
+
+```json
+{
+  "mcpServers": {
+    "toolweir": { "command": "toolweir", "args": ["mcp"] }
+  }
+}
+```
+
+The agent can now run a script such as:
+
+```js
+const open = await tw.call("tracker.list_issues");
+const count = open.structuredContent.issues.length;
+const made = await tw.call(
+  "tracker.create_issue",
+  { title: "Weekly report", body: `${count} open` },
+  { step: "report" },
+);
+return { id: made.structuredContent.id };
+```
+
+### 4. Approve
+
+With no policy yet, the script stops at its first call. The agent gets
+`"status": "awaiting_approval"` with the run and call ids. Decide in a terminal:
 
 ```bash
-export TOOLWEIR_HTTP_TOKEN="$(openssl rand -hex 32)"
-toolweir serve --http 127.0.0.1:8787
+toolweir runs list
+toolweir approve <run> <call>   # shows the tool and arguments, asks, then goes on
+toolweir deny <run> <call>      # the script gets a ToolDenied error
 ```
 
-Clients send `Authorization: Bearer <token>` to `/mcp`; `GET /healthz` needs no token. Set the token through `TOOLWEIR_HTTP_TOKEN` rather than `--bearer-token`, which other local users can read in the process list.
+The prompt prints the tool's schema hash. Put it in `policy.toml` to stop being asked; see
+[Policy](docs/configuration.md#policy).
 
-- An empty token is an error. Leave the variable unset to serve loopback without authentication.
-- Stdio upstream servers and the Varlock binary do not inherit `TOOLWEIR_HTTP_TOKEN`.
-- Binding a non-loopback address requires both `--allow-non-loopback` and a token. Traffic is plain HTTP, so put TLS in front of it on an untrusted network.
-- On loopback only `localhost`, `127.0.0.1`, and `::1` are accepted as the `Host` header. A non-loopback bind accepts any `Host`, and relies on the token.
+## When a call's outcome is unknown
 
-## Why toolweir
+If the connection is lost after a write was sent, the server may or may not have applied it.
+`toolweir` does not guess. The run waits with status `needs_resolution`, and a command exits
+with 3. Check the server, then settle the call:
 
-- **Minimal context footprint**: upstream schemas stay indexed locally in SQLite FTS5; intermediate payloads stay inside the JS sandbox.
-- **Sandboxed by default**: every `execute` call runs in a fresh isolated JS context with loop, stack, and wall-clock timeout limits, with no filesystem, `process.env`, or arbitrary network globals. The wall-clock timeout ends code only where it yields; see [Caveats](docs/architecture.md#caveats).
-- **Approved project files**: a repo's `.toolweir.toml`, `.toolweir/scripts/`, and `.toolweir/skills/` load only after `toolweir allow` shows and approves them, and stop loading when any of them changes.
-- **No plaintext secrets**: integrates with [Varlock](https://varlock.dev) (`direct` or `proxy` egress mode) and redacts any echoed secret before output reaches the LLM.
-- **Human-gated promotion**: approve repeated workflows into reusable scripts or skills in-chat, or quarantine drafts in `staging/` for `toolweir review`.
-- **Live hot-reload**: edit `config.toml`, `scripts/`, `skills/`, or approved project files without restarting `toolweir serve`.
+```bash
+toolweir resolve <run> <call> done --result '{"structuredContent":{"id":"T-9"}}'
+toolweir resolve <run> <call> not-done
+```
+
+`not-done` sends a script's write again at once, without asking again if it was approved before.
+
+## Limits to know first
+
+- A stored login cannot be removed and a run cannot be cancelled; there are no commands for it.
+- Rollback needs a compensator per tool, and payloads are deleted 30 days after a run ended.
+  From then on rollback sends nothing by itself.
+- Integers beyond 9007199254740991 reach scripts as strings and must be sent as strings.
+- Arguments that hold `[REDACTED]` are refused in every write.
+- A public MCP server whose authorization server has a private address is not supported.
+
+[Known limits](docs/architecture.md#known-limits) has the details and the reasons.
 
 ## Documentation
 
-- [Configuration, Secrets & CLI](docs/configuration.md): config layout, Varlock direct/proxy modes, HTTP transport flags, and CLI commands.
-- [Workflow Promotion & Staging](docs/promotion.md): `toolweir.propose(...)`, human approval flow, and script/skill asset formats.
-- [Durable Workflows](docs/workflows.md): `toolweir.workflow(...)` journaled runs, suspension and resume, and the `toolweir workflow` CLI.
-- [Architecture & Decisions](docs/architecture.md): design invariants, tradeoffs, and caveats.
+- [Configuration](docs/configuration.md): files, servers, policy, secrets, logins, import,
+  commands
+- [Scripts and runs](docs/workflows.md): script API, approval, unknown outcomes, waits, forks,
+  rollback, reviewed scripts
+- [Architecture](docs/architecture.md): invariants, decisions, known limits
+
+## License
+
+MIT

@@ -1,31 +1,89 @@
-# Architecture & Decisions
+# Architecture
 
-## Core Invariants
+`toolweir` is one binary. Its core is an append-only event log in SQLite: what a run did is
+what the log says, and state is computed from it.
 
-- **Strict 2-tool MCP surface**: both `stdio` and Streamable HTTP transports expose only `search` and `execute`. Any other tool name is rejected.
-- **Search priority**: full-text search ranks approved scripts first, approved skills second, and compact TypeScript-style upstream tool signatures third.
-- **Sandbox isolation**: each `execute` call runs in a fresh JavaScript context with bounded loop iterations, recursion depth, stack size, log buffer size, result size, and wall-clock timeout. Only `mcp.*` (tools plus `$resources` and `$prompts`), `scripts.*`, `toolweir.{propose,search,describe,status,sleep,kv,workflow}`, `btoa`/`atob`, and captured `console.log` are exposed.
-- **Quarantine boundary**: `staging/` is write-only during `execute`; neither `search` nor `scripts.*` nor hot-reload reads from `staging/`.
-- **Fail-safe hot-reload**: filesystem changes to `config.toml`, `scripts/`, `skills/`, and approved project files refresh the search index, runtime limits, scrubber, and upstream MCP server connections live. Invalid edits or failed upstream reconnects log a warning and keep the last valid snapshot active.
-- **Resilient startup & schema cache**: discovered upstream tool schemas are persisted in SQLite (`cached_tools`). Warm starts serve MCP `initialize` and `search` immediately from the cache while connecting non-lazy upstreams, and lazy ones with no cached schemas, in the background; optional failing servers start degraded instead of blocking healthy servers.
+| Crate | Role |
+| --- | --- |
+| `tw-model` | Ids, events, shared types |
+| `tw-store` | The log, sealed payloads, leases, retention |
+| `tw-policy` | `policy.toml`, tool classes, argument templates |
+| `tw-secrets` | Keychain vault, varlock, scrubbing |
+| `tw-upstream` | MCP clients over stdio and HTTP, logins, limits |
+| `tw-gateway` | The path every call takes: policy, approval, log, send, settle, undo |
+| `tw-sandbox` | JavaScript in QuickJS-NG, compiled to wasm, run by wasmtime |
+| `tw-server` | CLI, `search` and `execute`, daemon |
+
+## Invariants
+
+- The intent to send a write is committed before it is sent. A crash at any point leaves either
+  no send or a call known to be open.
+- A write that may have reached the server is never retried. The one exception is a single
+  resend under the same upstream key, inside the window policy gives for that key.
+- An unreviewed tool, or one whose schema changed since its review, is a write that needs
+  approval.
+- The agent cannot approve, settle, review, or change policy.
+- A script has no I/O of its own. Every effect goes through the gateway.
+- Resuming replays the recorded outcomes in order. A script that does not repeat its recorded
+  calls ends as `diverged` and sends nothing.
+- A secret is a name in scripts, logs and prompts. Its value is put in just before sending and
+  scrubbed from what comes back.
 
 ## Decisions
 
-- **Strictly two MCP tools (`search`, `execute`)** (vs forwarding every upstream tool directly): keeps verbose JSON Schemas and large intermediate payloads out of the LLM context window.
-- **Fresh JS context per `execute` call** (vs persistent shared runtime): prevents cross-run global state leaks and guarantees every run starts under clean sandbox limits.
-- **Fail-closed promotion gate** (vs auto-saving repeated workflows): ensures agent-generated code never becomes executable in `scripts/` without explicit operator approval.
-- **Bundled [SQLite](https://sqlite.org) FTS5** (vs external search daemon): keeps the runtime a single binary with zero external runtime dependencies.
-- **Durable workflows on an own SQLite journal** (vs an external workflow engine such as [Restate](https://restate.dev)): run state, step journal, and the cross-process claim live in the `toolweir.db` file that already holds the search index. A compare-and-swap claim in SQL covers the separate `serve`, daemon, and CLI processes, so no second service or source of truth is needed. Replay rests on the rule that nondeterministic reads go through `ctx.run`; see [Durable Workflows](workflows.md).
-- **Direct HTTP server on the shared HTTP stack** (vs adding a full web framework): serves a single `/mcp` endpoint with Bearer auth and loopback guard without extra framework dependencies.
+- **Two tools instead of one per upstream tool.** Tool lists cost context on every turn. The
+  agent searches for what it needs and keeps intermediate results in the script.
+- **Policy is pinned to a schema hash.** A review covers the tool that was seen. A server that
+  changes a tool loses the trust given to it, not only its name.
+- **`readOnlyHint` is ignored, `destructiveHint` is not.** A server may ask for more care, not
+  for less.
+- **Approval in a terminal only.** An approval prompt through the agent's own client could be
+  answered by the agent's side.
+- **Unknown is a state, not an error.** Treating a lost reply as failure repeats writes;
+  treating it as success loses them.
+- **Forks ask before new writes.** A fork of an unedited script asks before every write that no
+  run above it sent, whatever policy allows, because a changed answer to a read can lead the
+  same script to another write. The new writes of an edited script follow policy.
+- **Payloads are deleted before events.** Arguments and results may be sensitive; what is needed
+  to block a repeated write is not.
+- **Older stores are refused, not upgraded.** They compared arguments in another way, so a write
+  could be sent again without asking.
 
-## Caveats
+## Known limits
 
-- `[sandbox] timeout_ms` is enforced only where the JS context yields to the runtime, because [Boa](https://github.com/boa-dev/boa) 0.22 offers no interrupt handle, only a budgeted async evaluation of a script. The timeout ends:
-  - the first synchronous segment of the code (everything before its first `await`), including nested JS function calls and `scripts.<name>()` calls (a script body is compiled as a JS function and runs in the caller's frame up to its own first `await`; a script that does not compile throws its `SyntaxError` when called and none of its code runs), which yields every few thousand VM instructions;
-  - a promise job queue that keeps refilling itself, which yields between batches of jobs;
-  - pending `mcp.*` and other host calls.
+**Retention and rollback.** Payloads are deleted 30 days after a run and the runs related to it
+ended. Rollback then no longer has the ids a compensator needs. It names each write and sends
+nothing until each has `--skip` or `--compensated`. Such a run cannot be forked either.
 
-  It cannot end a single synchronous stretch that runs after the first `await` (inside a promise job) or inside a native callback such as an `Array.prototype.forEach` callback, a getter, or a generator step: Boa runs those to completion without yielding. Such a stretch is bounded only by `max_loop_iterations` (counted per call frame, so loops in nested function calls multiply) and `max_recursion_limit`; until it returns, `execute` does not return and a workflow lease can expire while the run is still live.
+**Older stores.** A store with a schema below 6 that holds runs is refused and left untouched.
+Finish its runs with the `toolweir` that wrote it, or move `tw.db`, `tw.db-wal` and `tw.db-shm`
+away. An empty store does not know what was sent before.
 
-- Local Streamable HTTP/SSE serves `/mcp` over loopback by default; place a TLS-terminating reverse proxy in front of `toolweir` if exposing it beyond localhost.
-- When `varlock` is not installed on `PATH` in `mode = "direct"`, `toolweir` falls back to process environment variables and still errors at startup if any `${VAR_NAME}` referenced in `config.toml` is missing.
+**Large integers.** JavaScript numbers are exact up to 9007199254740991 (2^53 - 1). Larger
+integers in results reach a script as strings. A larger number in a request throws `RangeError`
+and nothing is sent; pass it as a string. Integers over 64 bits in a server's answer are already
+rounded when they arrive. `JSON.parse` on result text rounds as well, so read
+`structuredContent`. `toolweir call` sends integers exactly as typed and refuses those it
+cannot.
+
+**Redaction marker.** Results show `[REDACTED]` in place of a secret. A write whose arguments
+hold that text is refused (`args:redacted`), because it would store the marker where the value
+was. Approval does not lift this, and it also applies when a person wrote the text. Reads are
+not checked. A marker that is encoded or cut is not recognized.
+
+**Over-redaction.** Every header value and URL query value in `servers.toml` is treated as a
+credential, except `true` and `false`. With `?mode=full`, the word `full` is redacted in all
+results, and `tw.fs` refuses files that hold it. A credential in the URL path is not recognized
+at all.
+
+**Private authorization servers.** A login to an MCP server at a public address may only lead
+to public addresses. A public server whose authorization server has a private address is not
+supported, for login or refresh, also over a VPN or with split DNS. The rule has no off switch.
+Behind an HTTP proxy it is weaker, because the proxy resolves the names.
+
+**No removal, no cancel.** There is no command to remove a stored login or secret; a new login
+or value replaces the old one. The entries are in the system keychain under `toolweir.tw.oauth`
+and `toolweir.tw.secret`. There is no command to cancel a run. `rollback` and `fork` end an
+unfinished run, and `deny` lets a waiting script go on with an error.
+
+**Platforms.** Tested on macOS only.
