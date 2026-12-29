@@ -80,6 +80,7 @@ impl Upstream {
         let link = Link {
             name,
             config: &config,
+            vault,
             net: &self.net,
         };
         match &config.endpoint {
@@ -87,7 +88,7 @@ impl Upstream {
                 let service = link.spawn(server).await?;
                 Ok(link.connection(service, None))
             }
-            Endpoint::Http(server) => link.log_in(server, vault, scrubber).await,
+            Endpoint::Http(server) => link.log_in(server, scrubber).await,
         }
     }
 
@@ -139,6 +140,7 @@ fn stored_login(
 struct Link<'a> {
     name: &'a ServerName,
     config: &'a ServerConfig,
+    vault: &'a Vault,
     net: &'a Net,
 }
 
@@ -158,7 +160,6 @@ impl Link<'_> {
     async fn log_in(
         &self,
         server: &HttpServer,
-        vault: &Vault,
         scrubber: &RefCell<Scrubber>,
     ) -> Result<Connection, SendError> {
         for value in server.credentials() {
@@ -167,7 +168,7 @@ impl Link<'_> {
         let logins = Logins {
             server: self.name,
             config: server,
-            vault,
+            vault: self.vault,
             scrubber,
             net: self.net,
             timeout: self.config.call_timeout(),
@@ -221,6 +222,7 @@ impl Link<'_> {
             service,
             name: self.name.clone(),
             config: self.config.clone(),
+            login_command: oauth::login_command(self.vault, self.name),
             login,
             refused: Refused::default(),
         }
@@ -262,6 +264,7 @@ pub struct Connection {
     service: Session,
     name: ServerName,
     config: ServerConfig,
+    login_command: String,
     login: Option<Login>,
     refused: Refused,
 }
@@ -287,7 +290,10 @@ impl Connection {
                         if server.sets_authorization() {
                             ListError::Failed(HEADER_REFUSED.to_owned())
                         } else {
-                            ListError::NeedsAuth(self.name.clone())
+                            ListError::NeedsAuth {
+                                server: self.name.clone(),
+                                login: self.login_command.clone(),
+                            }
                         }
                     }
                     _ => ListError::Failed(self.scrubbed(&err.to_string())),

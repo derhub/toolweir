@@ -7,8 +7,13 @@
 | Configuration | `~/Library/Application Support/toolweir/tw/` | `~/.config/toolweir/tw/` |
 | Data | `~/Library/Application Support/toolweir/tw/` | `~/.local/share/toolweir/tw/` |
 
-`--home <dir>` or `TW_HOME` puts both in one directory. It does not separate secrets and logins:
-those are in the system keychain, by name, for every home.
+`--home <dir>` or `TW_HOME` puts both in one directory, and gives it its own secrets and logins.
+They are in the system keychain under the name and the real path of the directory; those of the
+default home are under the name alone. A home never uses those of another:
+
+- After moving or renaming a home, set its secrets and log in again.
+- A home that used the shared entries of an earlier version reports them as not set. Set them
+  again in that home. The old entries stay with the default home.
 
 - `servers.toml`, `policy.toml`, `secrets.toml`: configuration. A missing file is an empty one,
   an unknown key is an error.
@@ -68,7 +73,7 @@ scopes = ["read"]
 redirect_port = 8912
 ```
 
-The login is stored in the keychain, refreshed when needed, and bound to the exact `url`. There
+The login is stored in the keychain for this home, refreshed when needed, and bound to the exact `url`. There
 is no command to remove it. A public server with an authorization server at a private address is
 [not supported](architecture.md#known-limits).
 
@@ -110,8 +115,11 @@ approval again, and gets no secrets.
 | `upstream_key` | The argument the server uses to recognize a repeated write |
 | `probe` | A read that shows whether an unknown write was applied |
 
-`compensate.tool` and `probe.tool` are tools of the same server, without the server name. A
-prefixed name passes `validate` and is refused at rollback as `upstream:unknown_tool`.
+`compensate.tool` and `probe.tool` are tools of the same server, without the server name:
+`close_issue`, not `tracker.close_issue`. A name that starts with a server name is an error. If
+the server itself lists the tool as `tracker.close_issue`, add an empty
+`[server.tracker.tool."tracker.close_issue"]` table. Other wrong names are found only at
+rollback, as `upstream:unknown_tool`.
 
 Templates take values from `$args/<pointer>`, `$result/<pointer>` (the structured result) and
 `$upstream_key`. A reference is the whole value, not part of a string.
@@ -187,17 +195,22 @@ varlock = "TRACKER_TOKEN"
 ## Import from another client
 
 `toolweir import-mcp <file>` reads the `mcpServers` or `mcp` table of a JSON file. It prints the
-`servers.toml` text, the secrets it would store, and what it skipped and why. `--apply` appends
-the servers and stores the secrets. Existing servers and secrets are never overwritten.
+`servers.toml` text, the values in it that stay plain text, the secrets it would store, and what
+it skipped and why. `--apply` appends the servers and stores the secrets. Existing servers and secrets are never overwritten.
 
 - `${VAR}`, `${env:VAR}` and `{env:VAR}` become `${secret:var}`. The environment is not read;
   set each one listed as `Not set yet`.
-- Literal header values are stored as secrets, unless they are plainly settings such as `true`.
-  `env` values and arguments are stored if they look like credentials.
-- **It can miss credentials.** One in an argument, an `env` value or a URL path that does not
-  look like one stays in `servers.toml` as plain text. Read the preview.
-- It can also store too much. `TOKEN_EXPIRES_IN=3600` becomes a secret, and `3600` is then
-  redacted in results. Replace such a reference with the plain value before the first use.
+- A header is stored as a secret if its name means a credential, or if its value is anything but
+  plain words, a date, a version or a number of up to 8 digits. `X-Mode: full` stays text,
+  `X-Pin: 482913` does not.
+- `env` values and arguments are stored if their name or value looks like a credential. Numbers
+  that measure something, such as `TOKEN_EXPIRES_IN=3600`, stay text; a number of 4 digits or
+  more under a name such as `PIN`, `OTP` or `SESSION_ID` is stored.
+- **It can miss credentials.** One that does not look like one stays in `servers.toml` as plain
+  text: a password of only letters in a header such as `X-Team`, or one in a URL path. Read the
+  lines `Stays plain text in <server>` of the preview.
+- It can also store too much, such as `AUTH_MODE=oauth`; scripts with that word are then refused.
+  Replace such a reference with the plain value before the first use.
 - The imported file keeps its credentials. Remove them there yourself.
 - Skipped: disabled servers, the `sse` transport, servers with `cwd`, `envFile` or
   `headersHelper`, and credentials or variables in the command or in the URL outside its query.

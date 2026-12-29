@@ -157,9 +157,10 @@ fn bad_secret_does_not_block_settling_an_open_intent() {
     );
     // A secret too short to scrub, written past `toolweir secret set`, which refuses it.
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let account = format!("github@{}", home.path().canonicalize().unwrap().display());
     std::fs::write(
         home.keystore()
-            .join(format!("{}.{}", hex("toolweir.tw.secret"), hex("github"))),
+            .join(format!("{}.{}", hex("toolweir.tw.secret"), hex(&account))),
         "abc",
     )
     .unwrap();

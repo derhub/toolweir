@@ -5,6 +5,7 @@ mod cli;
 mod daemon;
 mod doctor;
 mod files;
+mod home;
 mod http;
 mod import;
 mod mcp;

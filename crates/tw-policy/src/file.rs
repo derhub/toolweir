@@ -27,6 +27,8 @@ pub enum PolicyError {
         tool: ToolName,
         needs: &'static str,
     },
+    #[error("invalid policy file: {0}")]
+    ToolName(String),
 }
 
 /// A parsed policy file and the hash of its bytes, recorded in `RunStarted`.
@@ -166,11 +168,40 @@ impl Policy {
                 }
             }
         }
-        Ok(Self {
+        let policy = Self {
             hash: PolicyHash::of(text.as_bytes()),
             servers: file.server,
             roots: file.fs.root,
-        })
+        };
+        policy.check_tool_names(policy.servers.keys())?;
+        Ok(policy)
+    }
+
+    /// Refuses a compensator or probe written as a tool of one of `servers`: it is called on
+    /// the server of its entry, where no tool has that name.
+    pub fn check_tool_names<'a>(
+        &self,
+        servers: impl IntoIterator<Item = &'a ServerName>,
+    ) -> Result<(), PolicyError> {
+        let servers: Vec<_> = servers.into_iter().collect();
+        for (server, policy) in &self.servers {
+            let listed: Vec<_> = policy.tool.keys().collect();
+            for (tool, entry) in &policy.tool {
+                let compensate = entry.compensate.as_ref().map(|call| &call.tool);
+                let probe = entry.probe.as_ref().map(|probe| &probe.tool);
+                let named = [("compensate.tool", compensate), ("probe.tool", probe)];
+                for (key, name) in named {
+                    let Some(name) = name else { continue };
+                    if let Some(why) = misnamed(name, server, &servers, &listed) {
+                        return Err(PolicyError::ToolName(format!(
+                            "{key} {:?} of {server}.{tool} {why}",
+                            name.as_str()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn entry(&self, target: &Target) -> Option<&ToolPolicy> {
@@ -213,6 +244,30 @@ impl Policy {
             .flat_map(|entry| entry.secrets.iter().cloned())
             .collect()
     }
+}
+
+/// What is wrong with `name`, a tool to call on `server`, when it starts with the name of one
+/// of `servers`. Nothing is when one of the `listed` tools of `server` starts with it too: the
+/// server itself then names its tools so.
+pub(crate) fn misnamed(
+    name: &ToolName,
+    server: &ServerName,
+    servers: &[&ServerName],
+    listed: &[&ToolName],
+) -> Option<String> {
+    let (prefix, rest) = name.as_str().split_once('.')?;
+    let has_prefix = |tool: &&ToolName| {
+        let parts = tool.as_str().split_once('.');
+        parts.is_some_and(|(first, _)| first == prefix)
+    };
+    if !servers.iter().any(|server| server.as_str() == prefix) || listed.iter().any(has_prefix) {
+        return None;
+    }
+    Some(if prefix == server.as_str() {
+        format!("must be written without the server name, as {rest:?}")
+    } else {
+        format!("must be a tool of {server}, not of {prefix}")
+    })
 }
 
 const fn allow() -> Decision {

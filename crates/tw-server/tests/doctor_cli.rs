@@ -101,6 +101,7 @@ fn doctor_asks_every_server_and_makes_no_store() {
 
     let (text, errors, code) = shown(&before);
     let lines: Vec<&str> = text.lines().collect();
+    let dir = home.path().canonicalize().unwrap();
     assert_eq!((errors.as_str(), code, is_new), ("", Some(1), true));
     assert_eq!(
         lines[..5],
@@ -109,7 +110,10 @@ fn doctor_asks_every_server_and_makes_no_store() {
             "ok    policy.toml: read",
             "ok    secrets.toml: read",
             "note  store: none yet; the first command that needs one makes it",
-            "fail  secrets: not set: unset_one",
+            &format!(
+                "fail  secrets: not set: unset_one (secrets are kept per home; this is '{}')",
+                dir.display()
+            ),
         ]
     );
     assert!(lines[5].starts_with("fail  server fake: "), "{text}");
@@ -131,4 +135,44 @@ fn doctor_asks_every_server_and_makes_no_store() {
     );
     assert!(!stdout(&after).contains("a-secret-value"));
     assert_eq!(home.call_log(), Vec::<String>::new());
+}
+
+#[test]
+fn a_compensator_on_a_server_of_servers_toml_is_found_before_a_rollback() {
+    let home = Home::fake("[servers.mail]\ntransport = \"stdio\"\ncommand = \"x\"\n");
+    let policy = |tool: &str| {
+        let text = format!("[server.fake.tool.do_thing]\ncompensate = {{ tool = \"{tool}\" }}\n");
+        write(&home, "policy.toml", &text);
+        let policy = stdout(&home.tw(&["validate"]));
+        let runs = home.tw(&["runs", "list"]);
+        (
+            policy.lines().nth(1).unwrap().to_owned(),
+            stderr(&runs),
+            runs.status.code(),
+        )
+    };
+    let refused = |why: &str| {
+        (
+            format!("fail  policy.toml: invalid policy file: {why}"),
+            format!("toolweir: invalid policy file: {why}\n"),
+            Some(1),
+        )
+    };
+
+    assert_eq!(
+        [
+            policy("fake.undo_thing"),
+            policy("mail.undo_thing"),
+            policy("undo_thing")
+        ],
+        [
+            refused(
+                "compensate.tool \"fake.undo_thing\" of fake.do_thing must be written without the server name, as \"undo_thing\""
+            ),
+            refused(
+                "compensate.tool \"mail.undo_thing\" of fake.do_thing must be a tool of fake, not of mail"
+            ),
+            ("ok    policy.toml: read".to_owned(), String::new(), Some(0)),
+        ]
+    );
 }

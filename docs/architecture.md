@@ -83,7 +83,8 @@ Behind an HTTP proxy it is weaker, because the proxy resolves the names.
 
 **No removal, no cancel.** There is no command to remove a stored login or secret; a new login
 or value replaces the old one. The entries are in the system keychain under `toolweir.tw.oauth`
-and `toolweir.tw.secret`. There is no command to cancel a run. `rollback` and `fork` end an
-unfinished run, and `deny` lets a waiting script go on with an error.
+and `toolweir.tw.secret`; in a home other than the default one, `@` and its path follow the name.
+There is no command to cancel a run. `rollback` and `fork` end an unfinished run, and `deny`
+lets a waiting script go on with an error.
 
 **Platforms.** Tested on macOS only.

@@ -249,7 +249,7 @@ pub(crate) fn note_signals_left(gateway: &Gateway, parent: &RunId, fork: &RunId)
 /// Prints how a fork left this process, what became of each write it issued, and which
 /// signals of its parent it did not get.
 pub(crate) fn print_fork(gateway: &Gateway, parent: &RunId, report: &Report) -> ExitCode {
-    let exit = print(report);
+    let exit = print(gateway, report);
     note_signals_left(gateway, parent, &report.run);
     for write in writes_so_far(gateway, &report.run).unwrap_or_default() {
         println!("{}", escape_control(&write.to_string()));
@@ -258,7 +258,7 @@ pub(crate) fn print_fork(gateway: &Gateway, parent: &RunId, report: &Report) -> 
 }
 
 /// Prints how a run left this process.
-pub(crate) fn print(report: &Report) -> ExitCode {
+pub(crate) fn print(gateway: &Gateway, report: &Report) -> ExitCode {
     let (run, status) = (&report.run, status(&report.end));
     match &report.end {
         End::Completed(result) => {
@@ -303,9 +303,10 @@ pub(crate) fn print(report: &Report) -> ExitCode {
         }
         End::Suspended(Waiting::Auth { server, .. }) => {
             println!("{status} run={run} server={server}");
-            eprintln!(
-                "Log in with: toolweir oauth login {server}, then run: toolweir resume {run}"
-            );
+            let command = |args: String| escape_control(&gateway.vault().command(&args));
+            let login = command(format!("oauth login {server}"));
+            let resume = command(format!("resume {run}"));
+            eprintln!("Log in with: {login}, then run: {resume}");
             ExitCode::SUCCESS
         }
     }

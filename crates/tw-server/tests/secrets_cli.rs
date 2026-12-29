@@ -94,10 +94,11 @@ fn short_secret_blocks_calls_by_name_but_not_runs() {
     policy_with_secret(&home);
     // Written past `toolweir secret set`, which refuses it, as another tool could.
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let account = format!("github@{}", home.path().canonicalize().unwrap().display());
     std::fs::create_dir_all(home.keystore()).unwrap();
     std::fs::write(
         home.keystore()
-            .join(format!("{}.{}", hex("toolweir.tw.secret"), hex("github"))),
+            .join(format!("{}.{}", hex("toolweir.tw.secret"), hex(&account))),
         "abc",
     )
     .unwrap();

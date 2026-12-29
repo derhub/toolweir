@@ -460,7 +460,7 @@ impl Gateway {
         };
         let conn = match self.connect(server).await {
             Ok(conn) => conn,
-            Err(SendError::NeedsAuth(_)) => return Ok(Resend::NotResent),
+            Err(SendError::NeedsAuth { .. }) => return Ok(Resend::NotResent),
             Err(_) => {
                 self.unanswered(server, config, silent)?;
                 return Ok(Resend::NotResent);
@@ -473,7 +473,7 @@ impl Gateway {
         }
         let tool = match listed(&conn, tool).await {
             Ok(tool) => tool,
-            Err(ListError::NeedsAuth(_)) => return Ok(Resend::NotResent),
+            Err(ListError::NeedsAuth { .. }) => return Ok(Resend::NotResent),
             Err(ListError::Failed(_)) => {
                 self.unanswered(server, config, silent)?;
                 return Ok(Resend::NotResent);
@@ -516,7 +516,7 @@ impl Gateway {
                 return Ok(Resend::Done(result));
             }
             Err(SendError::Unknown { cause, .. }) => cause,
-            Ok(_) | Err(SendError::NotSent(_) | SendError::NeedsAuth(_)) => cause,
+            Ok(_) | Err(SendError::NotSent(_) | SendError::NeedsAuth { .. }) => cause,
         };
         let unknown = EffectEvent::Unknown {
             call: intent.call.clone(),

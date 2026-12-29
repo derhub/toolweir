@@ -23,10 +23,12 @@ use tw_gateway::{Catalog, Gateway, GatewayError};
 use tw_model::{HTTP_TOKEN_ENV, RunId, ScriptName, large_integers_as_strings, rounded_number};
 use tw_policy::ReviewKind;
 use tw_sandbox::{Sandbox, SandboxError};
+use tw_secrets::hint;
 
 use crate::cli::{
     self, Paths, escape_control, note, open_gateway, read_optional, refuse_plaintext_secrets,
 };
+use crate::home;
 use crate::http::Front;
 use crate::script;
 use crate::search::{Hit, Index, ReviewHit, search_reviews};
@@ -47,6 +49,7 @@ const RECOVERY_LOST: &str = "settling the calls an earlier process left ended un
 const RUN_LOST: &str = "the run ended unexpectedly. Do not execute the script again: that would repeat the writes it sent. Ask the user to find the run with toolweir runs list and continue it with: toolweir resume <run>";
 
 const INSTRUCTIONS: &str = "Use `search` to find upstream tools and their call signatures, then `execute` one JavaScript program that calls them with tw.call. `search` also lists scripts and skills the user reviewed: prefer a reviewed script that does the job, since its granted calls need no approval.";
+/// `{login}` stands for the command that makes a login in the home of the server.
 const EXECUTE: &str = "Run JavaScript as the body of an async function; `return` a JSON value. \
 Available: await tw.call(\"server.tool\", args, { step? }), tw.read(server, uri), \
 tw.prompt(server, name, args), tw.fs.read(root, path) and tw.fs.write(root, path, text, { step? }) for \
@@ -63,7 +66,7 @@ ToolError (.result holds the reply), ToolDenied, NotSent, DuplicateBlocked, and 
 reviewed script threw. The answer has the run id and a status. For awaiting_approval ask the \
 user to run `toolweir approve <run> <call>`, for needs_resolution `toolweir resolve <run> <call> done|not-done`; \
 the script then continues where it stopped, so do not execute it again. For needs_auth ask the user to \
-run `toolweir oauth login <waitingFor.login>`, then pass { run }. For interrupted ask the \
+run `{login}`, then pass { run }. For interrupted ask the \
 user to run the `toolweir resume <run>` it names; executing again would repeat the writes. \
 sleeping and awaiting_signal are not errors: the run goes on by itself at waitingFor.wakeAt or once the \
 signal is sent. Pass { script, input? } instead of { code } to run one reviewed script, or { run } to get what became of a run, or to continue one that can go on. \
@@ -430,8 +433,11 @@ pub(crate) fn info() -> InitializeResult {
     info
 }
 
-pub(crate) fn tools() -> ListToolsResult {
-    ListToolsResult::with_all_items(vec![
+pub(crate) fn tools(paths: &Paths) -> Result<ListToolsResult, McpError> {
+    let home = home::name(paths.home.as_deref())
+        .map_err(|err| McpError::internal_error(format!("{err:#}"), None))?;
+    let login = hint::command(home.as_deref(), "oauth login <waitingFor.login>");
+    Ok(ListToolsResult::with_all_items(vec![
         Tool::new(
             "search",
             "Find upstream tools, reviewed scripts and skills by words in their name or description. `server:<name>` narrows to the tools of one server, `skill:<name>` gives the text of a skill; an empty query lists all.",
@@ -446,7 +452,7 @@ pub(crate) fn tools() -> ListToolsResult {
         ),
         Tool::new(
             "execute",
-            EXECUTE,
+            EXECUTE.replace("{login}", &login),
             object(json!({
                 "type": "object",
                 "properties": {
@@ -459,7 +465,7 @@ pub(crate) fn tools() -> ListToolsResult {
                 "additionalProperties": false,
             })),
         ),
-    ])
+    ]))
 }
 
 impl ServerHandler for Server {
@@ -472,7 +478,7 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(tools())
+        tools(&self.paths)
     }
 
     async fn call_tool(

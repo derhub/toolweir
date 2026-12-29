@@ -29,7 +29,9 @@ use crate::approve::{self, TerminalApprover};
 use crate::daemon::DaemonCommand;
 use crate::own::own_paths;
 use crate::runs::cause_name;
-use crate::{daemon, doctor, import, mcp, oauth, purge, runs, script, scripts, secret, validate};
+use crate::{
+    daemon, doctor, home, import, mcp, oauth, purge, runs, script, scripts, secret, validate,
+};
 
 /// Exit code when the outcome of a call is unknown and needs `toolweir resolve`.
 pub(crate) const EXIT_UNKNOWN: u8 = 3;
@@ -45,7 +47,7 @@ const CLI_LINEAGE: &str = "cli";
 )]
 pub(crate) struct Cli {
     /// Directory holding servers.toml, policy.toml, and the store; defaults to the
-    /// platform config and data directories.
+    /// platform config and data directories. Secrets and logins are kept per home.
     #[arg(long, env = "TW_HOME", global = true)]
     home: Option<PathBuf>,
     #[command(subcommand)]
@@ -296,11 +298,11 @@ impl Paths {
             });
         }
         let config = dirs::config_dir().context("no config directory")?;
-        let data = dirs::data_local_dir().context("no data directory")?;
+        let data = home::default_data().context("no data directory")?;
         Ok(Self {
             home: None,
             config: config.join("toolweir").join("tw"),
-            data: data.join("toolweir").join("tw"),
+            data,
         })
     }
 }
@@ -388,7 +390,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Err(SandboxError::Gateway(GatewayError::NotReplayable { .. })) => {
                     Ok(ExitCode::SUCCESS)
                 }
-                report => Ok(script::print(&report?)),
+                report => Ok(script::print(&gateway, &report?)),
             }
         }
         GatewayCommand::Approve { run, call, yes } => {
@@ -399,12 +401,18 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
             gateway.decide(&pending, true)?;
-            Ok(script::print(&script::resume(&gateway, &run).await?))
+            Ok(script::print(
+                &gateway,
+                &script::resume(&gateway, &run).await?,
+            ))
         }
         GatewayCommand::Deny { run, call } => {
             let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
             gateway.decide(&gateway.pending_approval(&run, &call)?, false)?;
-            Ok(script::print(&script::resume(&gateway, &run).await?))
+            Ok(script::print(
+                &gateway,
+                &script::resume(&gateway, &run).await?,
+            ))
         }
         GatewayCommand::Signal {
             run,
@@ -418,7 +426,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         GatewayCommand::Resume { run } => {
             let report = script::resume(&gateway, &RunId::parse(&run)?).await?;
-            Ok(script::print(&report))
+            Ok(script::print(&gateway, &report))
         }
         GatewayCommand::Fork {
             run,
@@ -531,12 +539,14 @@ fn open_vault(paths: &Paths) -> anyhow::Result<Vault> {
 
 pub(crate) fn vault_of(paths: &Paths, sources: SecretsFile) -> anyhow::Result<Vault> {
     let keystore = tw_secrets::default_keystore()?;
-    Ok(Vault::new(keystore, paths.data.join("keys.lock"), sources))
+    let vault = Vault::new(keystore, paths.data.join("keys.lock"), sources);
+    Ok(vault.in_home(home::name(paths.home.as_deref())?))
 }
 
 pub(crate) fn open_gateway(paths: &Paths, preapproved: bool) -> anyhow::Result<Gateway> {
     let servers = read_servers(paths)?;
     let policy = Policy::parse(&read_optional(&paths.config.join("policy.toml"))?)?;
+    policy.check_tool_names(servers.servers.keys())?;
     let vault = open_vault(paths)?;
     let (store, key) = open_store(paths, &vault)?;
     let own = own_paths(paths, &servers, vault.varlock())?;
@@ -672,7 +682,8 @@ async fn call(
         Delivered::Denied { call, rule } => {
             gateway.finish(&run, Err(&format!("denied by {rule}")))?;
             if rule.as_str() == NEEDS_AUTH_RULE {
-                eprintln!("The server needs a login. Run: toolweir oauth login {server}");
+                let login = gateway.vault().command(&format!("oauth login {server}"));
+                eprintln!("The server needs a login. Run: {}", escape_control(&login));
             }
             if rule.as_str() == REDACTED_RULE {
                 eprintln!("Nothing was sent: {REDACTED_WHY}.");

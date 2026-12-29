@@ -11,7 +11,7 @@ use thiserror::Error;
 use tw_model::{ReviewHash, SchemaHash, ScriptHash, ScriptName, ServerName, Target, ToolName};
 
 use crate::classify::Annotations;
-use crate::file::CallTemplate;
+use crate::file::{CallTemplate, misnamed};
 
 /// Longest description, which `search` returns to agents.
 const MAX_DESCRIPTION: usize = 2_000;
@@ -22,6 +22,8 @@ pub enum ManifestError {
     Parse(#[from] toml::de::Error),
     #[error("invalid review manifest: {0}")]
     Invalid(&'static str),
+    #[error("invalid review manifest: {0}")]
+    ToolName(String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +107,29 @@ impl Manifest {
         if manifest.runs.contains(&manifest.name) {
             return Err(ManifestError::Invalid("a script cannot run itself"));
         }
+        manifest.check_compensators()?;
         Ok(manifest)
+    }
+
+    /// Refuses a compensator written with a server name; it is a tool of the granted tool's
+    /// server.
+    fn check_compensators(&self) -> Result<(), ManifestError> {
+        let servers: Vec<_> = self.grants.iter().map(|grant| &grant.tool.0).collect();
+        for grant in &self.grants {
+            let Some(name) = grant.compensate.as_ref().map(|call| &call.tool) else {
+                continue;
+            };
+            let (server, tool) = &grant.tool;
+            let of_server = self.grants.iter().filter(|other| other.tool.0 == *server);
+            let listed: Vec<_> = of_server.map(|other| &other.tool.1).collect();
+            if let Some(why) = misnamed(name, server, &servers, &listed) {
+                return Err(ManifestError::ToolName(format!(
+                    "compensate.tool {:?} of {server}.{tool} {why}",
+                    name.as_str()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

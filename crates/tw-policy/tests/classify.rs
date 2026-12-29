@@ -431,3 +431,52 @@ fn a_relative_fs_root_is_refused() {
         "{err}"
     );
 }
+
+#[test]
+fn a_tool_named_with_a_server_is_refused_with_the_name_to_write() {
+    let refusal = |more: &str| {
+        let create = format!("[server.tracker.tool.create_issue]\n{more}\n");
+        let mail = "[server.mail.tool.send]\nclass = \"write\"\n";
+        Policy::parse(&format!("{create}{mail}")).map_err(|err| err.to_string())
+    };
+    let compensate = |tool: &str| format!("compensate = {{ tool = \"{tool}\" }}");
+    let probe = |tool: &str| {
+        format!(
+            "{KEY_SLOT}\nprobe = {{ tool = \"{tool}\", args = {{ q = \"$upstream_key\" }}, done_if = \"$result/x\" }}"
+        )
+    };
+
+    assert_eq!(
+        [
+            refusal(&compensate("tracker.close_issue")),
+            refusal(&probe("tracker.find_issue")),
+            refusal(&compensate("mail.delete")),
+        ],
+        [
+            "compensate.tool \"tracker.close_issue\" of tracker.create_issue must be written without the server name, as \"close_issue\"",
+            "probe.tool \"tracker.find_issue\" of tracker.create_issue must be written without the server name, as \"find_issue\"",
+            "compensate.tool \"mail.delete\" of tracker.create_issue must be a tool of tracker, not of mail",
+        ]
+        .map(|why| Err(format!("invalid policy file: {why}")))
+    );
+    // A dot alone is no server name.
+    for fine in ["close_issue", "issues.close", "trackers.close"] {
+        assert!(refusal(&compensate(fine)).is_ok(), "{fine}");
+        assert!(refusal(&probe(fine)).is_ok(), "{fine}");
+    }
+}
+
+#[test]
+fn a_tool_whose_own_name_starts_with_a_server_name_can_be_used() {
+    let own = |tool: &str, more: &str| {
+        format!(
+            "[server.tracker.tool.\"{tool}\"]\ncompensate = {{ tool = \"tracker.close\" }}\n{more}"
+        )
+    };
+
+    let prefixed = Policy::parse(&own("tracker.create", ""));
+    let declared = Policy::parse(&own("create", "[server.tracker.tool.\"tracker.close\"]\n"));
+
+    assert!(prefixed.is_ok(), "{prefixed:?}");
+    assert!(declared.is_ok(), "{declared:?}");
+}

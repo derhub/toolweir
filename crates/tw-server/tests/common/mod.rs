@@ -70,6 +70,12 @@ impl Home {
         self.dir.path()
     }
 
+    /// How `toolweir` starts a command it tells the user to run in this home.
+    pub fn toolweir(&self) -> String {
+        let dir = self.dir.path().canonicalize().unwrap();
+        format!("toolweir --home '{}'", dir.display())
+    }
+
     /// The test build of `toolweir` keeps its keychain entries here, never in the OS keychain.
     pub fn keystore(&self) -> PathBuf {
         self.shared_keystore

@@ -15,14 +15,17 @@ use thiserror::Error;
 use tw_model::{DigestKey, HandleError, MasterKey, SecretName, ServerName, map_handles};
 use zeroize::Zeroizing;
 
+use crate::hint;
 use crate::scrub::MIN_SECRET_LEN;
 use crate::varlock::{VarlockSource, valid_var};
 
 /// Keychain service of the master and digest keys.
 const KEY_SERVICE: &str = "toolweir.tw";
-/// Keychain service of secret values; the account is the secret's name.
+/// Keychain service of secret values; the account is the secret's name, followed by
+/// `@<home>` in a home other than the default one.
 const SECRET_SERVICE: &str = "toolweir.tw.secret";
-/// Keychain service of OAuth logins; the account is the upstream server's name.
+/// Keychain service of OAuth logins; the account is the upstream server's name, followed
+/// by `@<home>` in a home other than the default one.
 const LOGIN_SERVICE: &str = "toolweir.tw.oauth";
 /// Key entries are `<kind>:<store id>`: each store has its own keys, so two homes never
 /// share or overwrite one.
@@ -35,6 +38,12 @@ pub enum VaultError {
     Keychain(String),
     #[error("secret {0} is not set; run toolweir secret set {0}")]
     NotSet(SecretName),
+    #[error(
+        "secret {name} is not set in the home {}, and those of other homes are not used; run {}",
+        hint::quoted(home),
+        hint::command(Some(home), &format!("secret set {name}"))
+    )]
+    NotSetInHome { name: SecretName, home: String },
     #[error(
         "secret {name} must be at least {MIN_SECRET_LEN} bytes, or scrubbing could not find it"
     )]
@@ -220,14 +229,42 @@ pub struct Vault {
     /// Serializes creation of the master and digest keys across processes.
     lock: PathBuf,
     sources: SecretsFile,
+    /// `None` for the default home.
+    home: Option<String>,
 }
 
 impl Vault {
+    /// The vault of the default home; see [`Self::in_home`].
     pub fn new(store: Box<dyn KeyStore>, lock: PathBuf, sources: SecretsFile) -> Self {
         Self {
             store,
             lock,
             sources,
+            home: None,
+        }
+    }
+
+    /// This vault with the secrets and logins of `home` alone, or of the default home for
+    /// `None`. Keys are those of a store, whatever its home.
+    pub fn in_home(self, home: Option<String>) -> Self {
+        Self { home, ..self }
+    }
+
+    /// The home whose secrets and logins these are, unless it is the default one.
+    pub fn home(&self) -> Option<&str> {
+        self.home.as_deref()
+    }
+
+    /// What the user has to run for `toolweir <args>` in this home.
+    pub fn command(&self, args: &str) -> String {
+        hint::command(self.home(), args)
+    }
+
+    /// The account of the secret or login `name`. No name holds an `@`.
+    fn account(&self, name: &str) -> String {
+        match &self.home {
+            Some(home) => format!("{name}@{home}"),
+            None => name.to_owned(),
         }
     }
 
@@ -336,7 +373,10 @@ impl Vault {
 
     /// What [`Self::set_login`] stored for `server`.
     pub fn login(&self, server: &ServerName) -> Result<Option<SecretValue>, VaultError> {
-        let Some(bytes) = self.store.get(LOGIN_SERVICE, server.as_str())? else {
+        let Some(bytes) = self
+            .store
+            .get(LOGIN_SERVICE, &self.account(server.as_str()))?
+        else {
             return Ok(None);
         };
         String::from_utf8(bytes.to_vec())
@@ -346,8 +386,9 @@ impl Vault {
 
     /// Replaces the login to `server`. The caller holds its lock.
     pub fn set_login(&self, server: &ServerName, login: &SecretValue) -> Result<(), VaultError> {
+        let account = self.account(server.as_str());
         self.store
-            .set(LOGIN_SERVICE, server.as_str(), login.expose().as_bytes())
+            .set(LOGIN_SERVICE, &account, login.expose().as_bytes())
     }
 
     /// The lock that serializes changes of the login to `server` across processes; `None`
@@ -369,8 +410,11 @@ impl Vault {
                 name: name.to_string(),
             });
         }
-        self.store
-            .set(SECRET_SERVICE, name.as_str(), value.as_bytes())
+        self.store.set(
+            SECRET_SERVICE,
+            &self.account(name.as_str()),
+            value.as_bytes(),
+        )
     }
 
     /// Every name `secrets.toml` maps to varlock.
@@ -386,11 +430,19 @@ impl Vault {
         }
         let bytes = self
             .store
-            .get(SECRET_SERVICE, name.as_str())?
-            .ok_or_else(|| VaultError::NotSet(name.clone()))?;
+            .get(SECRET_SERVICE, &self.account(name.as_str()))?
+            .ok_or_else(|| self.not_set(name))?;
         let value = String::from_utf8(bytes.to_vec())
             .map_err(|_| VaultError::Keychain(format!("secret {name} is not UTF-8")))?;
         checked(name, Resolved::Value(SecretValue::new(value)))
+    }
+
+    fn not_set(&self, name: &SecretName) -> VaultError {
+        let name = name.clone();
+        match self.home.clone() {
+            Some(home) => VaultError::NotSetInHome { name, home },
+            None => VaultError::NotSet(name),
+        }
     }
 
     /// The value of every one of `names` that has one, for scrubbing and plaintext
@@ -420,7 +472,8 @@ impl Vault {
             };
             match resolved {
                 Ok(Resolved::Value(value)) => known.push((name.clone(), value)),
-                Ok(Resolved::Placeholder(_)) | Err(VaultError::NotSet(_)) => {}
+                Ok(Resolved::Placeholder(_))
+                | Err(VaultError::NotSet(_) | VaultError::NotSetInHome { .. }) => {}
                 Err(err) => return Err((name.clone(), err)),
             }
         }

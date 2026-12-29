@@ -136,7 +136,10 @@ fn a_waiting_run_is_resumed_from_the_command_line() {
         (stdout(&early), stderr(&early), early.status.code()),
         (
             format!("needs_auth run={run} server=notes\n"),
-            format!("Log in with: toolweir oauth login notes, then run: toolweir resume {run}\n"),
+            format!(
+                "Log in with: {tw} oauth login notes, then run: {tw} resume {run}\n",
+                tw = notes.home.toolweir()
+            ),
             Some(0),
         )
     );
@@ -165,13 +168,82 @@ fn a_single_call_is_denied_until_the_login() {
                 "denied run={} call=c-1 rule=upstream:needs_auth\n",
                 field(&denied, "run")
             ),
-            "The server needs a login. Run: toolweir oauth login notes\n".to_owned(),
+            format!(
+                "The server needs a login. Run: {} oauth login notes\n",
+                notes.home.toolweir()
+            ),
             Some(1),
         )
     );
     assert_eq!(
         (sent.status.code(), notes.fake.calls()),
         (Some(0), vec![bearer()])
+    );
+}
+
+#[test]
+fn a_login_of_the_default_home_is_not_used_in_another_one() {
+    let notes = Notes::new();
+    let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let dir = notes.home.path().canonicalize().unwrap();
+    let entry = |account: &str| {
+        let file = format!("{}.{}", hex("toolweir.tw.oauth"), hex(account));
+        notes.home.keystore().join(file)
+    };
+    notes.login();
+    let of_default = entry("notes");
+    std::fs::rename(entry(&format!("notes@{}", dir.display())), &of_default).unwrap();
+    let login = std::fs::read(&of_default).unwrap();
+
+    let denied = notes.home.tw(&["call", "notes.note", r#"{"text":"a"}"#]);
+    notes.login();
+    let sent = notes.home.tw(&["call", "notes.note", r#"{"text":"a"}"#]);
+
+    assert_eq!(
+        (field(&denied, "rule"), sent.status.code()),
+        ("upstream:needs_auth".to_owned(), Some(0))
+    );
+    assert!(std::fs::read(&of_default).unwrap() == login);
+}
+
+#[test]
+fn every_hint_to_log_in_names_the_home() {
+    let notes = Notes::new();
+    let script = notes.home.path().join("remind.js");
+    std::fs::write(&script, NOTE).unwrap();
+    let manifest = notes.home.path().join("remind.toml");
+    std::fs::write(
+        &manifest,
+        "name = \"remind\"\ndescription = \"d\"\nfile = \"remind.js\"\n[[grant]]\ntool = \"notes.note\"\n",
+    )
+    .unwrap();
+
+    let doctor = stdout(&notes.home.tw(&["doctor"]));
+    let review = stderr(
+        &notes
+            .home
+            .tw(&["scripts", "review", manifest.to_str().unwrap()]),
+    );
+    let tools = notes.home.mcp(&[], &[]).initialize();
+    let tools = { tools }.request("tools/list", json!({})).unwrap();
+    let execute = tools["result"]["tools"][1]["description"].as_str().unwrap();
+
+    let tw = notes.home.toolweir();
+    let server = doctor.lines().find(|line| line.contains("server notes"));
+    assert_eq!(
+        (server.unwrap(), review.as_str()),
+        (
+            format!("fail  server notes: upstream server notes needs a login; run {tw} oauth login notes")
+                .as_str(),
+            format!(
+                "toolweir: remind cannot be reviewed: notes needs a login; run {tw} oauth login notes\n"
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        execute.contains(&format!("`{tw} oauth login <waitingFor.login>`")),
+        "{execute}"
     );
 }
 

@@ -65,6 +65,8 @@ struct Plan {
     secrets: Secrets,
     skipped: Vec<(String, String)>,
     left_out: Vec<(ServerName, String)>,
+    /// The values of each server that `servers.toml` gets as they are.
+    plain: Vec<(ServerName, String)>,
 }
 
 pub(crate) fn import(
@@ -114,6 +116,11 @@ pub(crate) fn import(
         }
     } else {
         print!("{}", escape_keeping_layout(&added));
+        for (server, values) in &plan.plain {
+            note(&escape_control(&format!(
+                "Stays plain text in {server}: {values}"
+            )));
+        }
         for name in plan.secrets.values.keys() {
             note(&format!("Would store secret {name}"));
         }
@@ -137,7 +144,10 @@ pub(crate) fn import(
 fn note_variables(secrets: &Secrets, vault: &Vault) -> anyhow::Result<()> {
     for name in secrets.variables.keys() {
         note(&match held(vault, name)? {
-            Held::Nothing => format!("Not set yet: toolweir secret set {name}"),
+            Held::Nothing => {
+                let set = vault.command(&format!("secret set {name}"));
+                format!("Not set yet: {}", escape_control(&set))
+            }
             Held::Value(_) | Held::Mapped => {
                 format!("Uses secret {name}, which already has a value")
             }
@@ -171,7 +181,7 @@ fn held(vault: &Vault, name: &SecretName) -> Result<Held, VaultError> {
     match vault.resolve(name) {
         Ok(Resolved::Value(value)) => Ok(Held::Value(value.expose().to_owned())),
         Ok(Resolved::Placeholder(_)) => Ok(Held::Mapped),
-        Err(VaultError::NotSet(_)) => Ok(Held::Nothing),
+        Err(VaultError::NotSet(_) | VaultError::NotSetInHome { .. }) => Ok(Held::Nothing),
         Err(err) => Err(err),
     }
 }
@@ -186,10 +196,14 @@ fn plan(
         let converted = server_name(raw, entry, existing, &plan).and_then(|server| {
             let mut entry = Entry::new(&server, entry, plan.secrets.clone())?;
             let text = entry.table_text()?;
+            let plain = entry.plain.iter();
+            let plain: Vec<_> = plain
+                .map(|(kind, names)| format!("{kind} {}", names.join(", ")))
+                .collect();
             let (secrets, left_out) = (entry.secrets, entry.left_out.join(", "));
-            Ok((server, text, secrets, left_out))
+            Ok((server, text, secrets, left_out, plain.join("; ")))
         });
-        let (server, text, secrets, left_out) = match converted {
+        let (server, text, secrets, left_out, plain) = match converted {
             Ok(converted) => converted,
             Err(reason) => {
                 plan.skipped.push((raw.clone(), reason));
@@ -202,6 +216,9 @@ fn plan(
         }
         if !left_out.is_empty() {
             plan.left_out.push((server.clone(), left_out));
+        }
+        if !plain.is_empty() {
+            plan.plain.push((server.clone(), plain));
         }
         plan.secrets = secrets;
         plan.servers.insert(server, text);
@@ -264,6 +281,8 @@ struct Entry<'a> {
     keys: &'a Map<String, Value>,
     secrets: Secrets,
     left_out: Vec<String>,
+    /// The names of the values kept as they are, or the arguments themselves, by kind.
+    plain: BTreeMap<&'static str, Vec<String>>,
 }
 
 impl<'a> Entry<'a> {
@@ -273,6 +292,7 @@ impl<'a> Entry<'a> {
             keys: entry.as_object().ok_or("it is not an object")?,
             secrets,
             left_out: Vec::new(),
+            plain: BTreeMap::new(),
         })
     }
 
@@ -338,9 +358,11 @@ impl<'a> Entry<'a> {
         let mut args = Vec::with_capacity(words.len());
         for (at, word) in words.iter().enumerate() {
             let before = at.checked_sub(1).and_then(|at| words.get(at));
-            args.push(self.carry("an argument", word, |text, _| {
+            let carried = self.carry("an argument", word, |text, _| {
                 detect::in_arg(text, before.map(String::as_str))
-            })?);
+            })?;
+            self.note_plain("args", &format!("{word:?}"), word, &carried);
+            args.push(carried);
         }
         let mut env = BTreeMap::new();
         for (key, text) in self
@@ -351,6 +373,7 @@ impl<'a> Entry<'a> {
             let value = self.carry(&key, &text, |text, is_filled| {
                 detect::in_env(&key, text, is_filled)
             })?;
+            self.note_plain("env", &key, &text, &value);
             env.insert(key, value);
         }
         Ok(Table {
@@ -374,6 +397,7 @@ impl<'a> Entry<'a> {
                 continue;
             }
             let value = self.carry(&key, &text, |text, _| detect::in_header(&key, text))?;
+            self.note_plain("headers", &key, &text, &value);
             headers.insert(key, value);
         }
         Ok(Table {
@@ -419,6 +443,7 @@ impl<'a> Entry<'a> {
             let text = self.carry("a query value of its url", &decoded, |text, _| {
                 detect::in_query(key, text)
             })?;
+            self.note_plain("query", key, &decoded, &text);
             if text == decoded {
                 carried.push(pair.to_owned());
                 continue;
@@ -444,6 +469,13 @@ impl<'a> Entry<'a> {
             Ok((name.clone(), value))
         });
         pairs.collect()
+    }
+
+    /// Remembers that the value `text` of `name` was `carried` over as it is.
+    fn note_plain(&mut self, kind: &'static str, name: &str, text: &str, carried: &str) {
+        if !text.is_empty() && text == carried {
+            self.plain.entry(kind).or_default().push(name.to_owned());
+        }
     }
 
     /// `text` with a reference for the credential `find` sees in it, or for its variables.

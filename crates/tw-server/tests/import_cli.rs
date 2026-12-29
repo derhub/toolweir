@@ -68,11 +68,13 @@ fn servers(home: &Home) -> String {
 }
 
 fn vault(home: &Home) -> Vault {
+    let dir = home.path().canonicalize().unwrap();
     Vault::new(
         Box::new(FileKeyStore::new(home.keystore())),
         home.path().join("keys.lock"),
         SecretsFile::default(),
     )
+    .in_home(Some(dir.to_str().unwrap().to_owned()))
 }
 
 fn secret(home: &Home, name: &str) -> Option<String> {
@@ -92,15 +94,19 @@ fn a_preview_writes_nothing_and_shows_no_value() {
         (stdout(&out), stderr(&out), out.status.code()),
         (
             CLAUDE_SERVERS.to_owned(),
-            "Skipped toolweir: it is toolweir itself\n\
+            format!(
+                "Skipped toolweir: it is toolweir itself\n\
+             Stays plain text in github_server: args \"-y\", \"server-github\", \"--api-key\"; env LOG_LEVEL, PORT\n\
+             Stays plain text in remote: query mode\n\
              Would store secret github_server_api_key\n\
              Would store secret github_server_arg\n\
              Would store secret github_server_github_token\n\
              Would store secret remote_api_key\n\
              Would store secret remote_authorization\n\
-             Not set yet: toolweir secret set team_id\n\
-             Nothing is written yet. Look for credentials left in the text above, then run it again with --apply.\n"
-                .to_owned(),
+             Not set yet: {} secret set team_id\n\
+             Nothing is written yet. Look for credentials left in the text above, then run it again with --apply.\n",
+                home.toolweir()
+            ),
             Some(0)
         )
     );
@@ -179,10 +185,9 @@ fn an_opencode_file_is_read_too() {
             "[servers.notes]\ntransport = \"stdio\"\ncommand = \"bun\"\nargs = [\n    \"x\",\n    \"notes\",\n]\n\n\
              [servers.notes.env]\nKEY = \"${secret:notes_key}\"\n"
                 .to_owned(),
-            "Skipped wiki: it is disabled\n\
-             Not set yet: toolweir secret set notes_key\n\
-             Look for credentials left in the servers added to servers.toml.\n"
-                .to_owned()
+            format!("Skipped wiki: it is disabled\n\
+             Not set yet: {} secret set notes_key\n\
+             Look for credentials left in the servers added to servers.toml.\n", home.toolweir())
         )
     );
 }
@@ -436,13 +441,112 @@ fn a_capitalised_scheme_is_kept_and_headers_toolweir_sets_are_left_out() {
              [servers.two]\ntransport = \"http\"\nurl = \"https://two.example/mcp\"\n\n\
              [servers.two.headers]\nAuthorization = \"Token ${secret:two_key}\"\n"
                 .to_owned(),
-            "Left out of one: header Accept, header content-type\n\
+            format!(
+                "Left out of one: header Accept, header content-type\n\
              Stored secret one_authorization\n\
-             Not set yet: toolweir secret set two_key\n\
+             Not set yet: {} secret set two_key\n\
              Look for credentials left in the servers added to servers.toml.\n\
-             The imported file still holds the values of the stored secrets.\n"
-                .to_owned(),
+             The imported file still holds the values of the stored secrets.\n",
+                home.toolweir()
+            ),
             Some("opaque-1".to_owned())
         )
+    );
+}
+
+#[test]
+fn settings_named_after_credentials_and_plain_headers_stay_text() {
+    let home = Home::servers("");
+    let json = r#"{"mcpServers": {
+        "local": {
+            "command": "x",
+            "env": {"API_KEY": "opaque-1", "KEY_VERSION": 2024, "MAX_TOKEN": "4096", "SSH_KEY_BITS": "4096", "TOKEN_EXPIRES_IN": "3600", "USE_API_KEY": "1"}
+        },
+        "remote": {
+            "url": "https://mcp.example/v1",
+            "headers": {"Authorization": "opaque-2", "X-Log": "info", "X-MCP-Toolsets": "issues", "X-Mode": "full", "X-Org": "Bearer ${ORG}", "X-Trace": "h7k2opaque"}
+        }
+    }}"#;
+
+    let preview = import(&home, json, &[]);
+    let applied = import(&home, json, &["--apply"]);
+    let answer = home
+        .mcp(&[], &[])
+        .initialize()
+        .execute("const issues = { mode: 'full', log: 'info' }; return 3600 + 4096;");
+
+    assert_eq!(answer["result"], json!(7696), "{answer}");
+    assert_eq!(
+        (stderr(&preview), servers(&home)),
+        (
+            format!(
+                "Stays plain text in local: env KEY_VERSION, MAX_TOKEN, SSH_KEY_BITS, TOKEN_EXPIRES_IN, USE_API_KEY\n\
+             Stays plain text in remote: headers X-Log, X-MCP-Toolsets, X-Mode\n\
+             Would store secret local_api_key\n\
+             Would store secret remote_authorization\n\
+             Would store secret remote_x_trace\n\
+             Not set yet: {} secret set org\n\
+             Nothing is written yet. Look for credentials left in the text above, then run it again with --apply.\n",
+                home.toolweir()
+            ),
+            r#"[servers.local]
+transport = "stdio"
+command = "x"
+
+[servers.local.env]
+API_KEY = "${secret:local_api_key}"
+KEY_VERSION = "2024"
+MAX_TOKEN = "4096"
+SSH_KEY_BITS = "4096"
+TOKEN_EXPIRES_IN = "3600"
+USE_API_KEY = "1"
+
+[servers.remote]
+transport = "http"
+url = "https://mcp.example/v1"
+
+[servers.remote.headers]
+Authorization = "${secret:remote_authorization}"
+X-Log = "info"
+X-MCP-Toolsets = "issues"
+X-Mode = "full"
+X-Org = "Bearer ${secret:org}"
+X-Trace = "${secret:remote_x_trace}"
+"#
+            .to_owned()
+        ),
+        "{}",
+        stderr(&applied)
+    );
+}
+
+#[test]
+fn a_numeric_credential_in_a_header_is_not_written() {
+    let home = Home::servers("");
+    let json = r#"{"mcpServers": {"one": {
+        "url": "https://one.example/mcp?session=482914",
+        "headers": {"X-Account": "12345678901234567890", "X-Org": "12345", "X-Pin": "482913", "X-Token-Expires-In": "3600"}
+    }}}"#;
+
+    let out = import(&home, json, &["--apply"]);
+
+    assert_eq!(
+        servers(&home),
+        r#"[servers.one]
+transport = "http"
+url = "https://one.example/mcp?session=${secret:one_session}"
+
+[servers.one.headers]
+X-Account = "${secret:one_x_account}"
+X-Org = "12345"
+X-Pin = "${secret:one_x_pin}"
+X-Token-Expires-In = "3600"
+"#,
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        ["one_session", "one_x_account", "one_x_pin"].map(|name| secret(&home, name)),
+        ["482914", "12345678901234567890", "482913"].map(|value| Some(value.to_owned()))
     );
 }

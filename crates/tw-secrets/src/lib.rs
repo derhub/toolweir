@@ -4,6 +4,7 @@
 
 #[cfg(feature = "insecure-file-keystore")]
 mod file_store;
+pub mod hint;
 mod scrub;
 mod varlock;
 mod vault;

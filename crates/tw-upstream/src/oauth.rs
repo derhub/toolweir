@@ -322,7 +322,10 @@ impl Logins<'_> {
     }
 
     pub(crate) fn needs_auth(&self) -> SendError {
-        SendError::NeedsAuth(self.server.clone())
+        SendError::NeedsAuth {
+            server: self.server.clone(),
+            login: login_command(self.vault, self.server),
+        }
     }
 
     fn not_sent(&self, reason: &str) -> SendError {
@@ -332,6 +335,11 @@ impl Logins<'_> {
             self.scrubber.borrow().scrub_str(reason)
         ))
     }
+}
+
+/// The command that makes a login to `server`.
+pub(crate) fn login_command(vault: &Vault, server: &ServerName) -> String {
+    vault.command(&format!("oauth login {server}"))
 }
 
 /// The login of `server`; one this toolweir cannot read counts as none.

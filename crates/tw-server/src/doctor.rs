@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, anyhow, bail};
 use tw_gateway::Gateway;
 use tw_model::{DigestKey, MasterKey, SecretName};
-use tw_secrets::{Vault, VaultError};
+use tw_secrets::{Vault, VaultError, hint};
 use tw_store::Store;
 
 use crate::approve::TerminalApprover;
@@ -101,12 +101,20 @@ fn check_secrets(vault: &Vault, names: &BTreeSet<SecretName>) -> Result<String> 
     for name in names.difference(&mapped) {
         match vault.resolve(name) {
             Ok(_) => {}
-            Err(VaultError::NotSet(name)) => missing.push(name.to_string()),
+            Err(VaultError::NotSet(name) | VaultError::NotSetInHome { name, .. }) => {
+                missing.push(name.to_string());
+            }
             Err(err) => bail!("{name}: {err}"),
         }
     }
     if !missing.is_empty() {
-        bail!("not set: {}", missing.join(", "));
+        let home = vault.home().map_or_else(String::new, |home| {
+            format!(
+                " (secrets are kept per home; this is {})",
+                hint::quoted(home)
+            )
+        });
+        bail!("not set: {}{home}", missing.join(", "));
     }
     Ok(match names.len() {
         0 => "none named".to_owned(),

@@ -7,7 +7,9 @@ use tw_secrets::MIN_SECRET_LEN;
 const SCHEMES: [&str; 3] = ["Bearer ", "Basic ", "token "];
 
 /// Words of configurations and scripts. As a secret, each would block every script with it.
-const FIXED_WORDS: [&str; 14] = [
+const FIXED_WORDS: [&str; 16] = [
+    "0",
+    "1",
     "true",
     "false",
     "on",
@@ -25,10 +27,75 @@ const FIXED_WORDS: [&str; 14] = [
 ];
 
 /// Last words of names that measure or switch what the words before them name.
-const SETTINGS: [&str; 15] = [
-    "BUDGET", "COUNT", "DAYS", "ENABLED", "EXPIRY", "HOURS", "LEN", "LENGTH", "LIMIT", "MINUTES",
-    "PORT", "SECONDS", "SIZE", "TIMEOUT", "TTL",
+const SETTINGS: [&str; 38] = [
+    "AGE",
+    "BITS",
+    "BUDGET",
+    "BYTES",
+    "COUNT",
+    "DAYS",
+    "DELAY",
+    "DURATION",
+    "ENABLED",
+    "EXPIRATION",
+    "EXPIRE",
+    "EXPIRES",
+    "EXPIRY",
+    "HOURS",
+    "INDEX",
+    "INTERVAL",
+    "ITERATIONS",
+    "LEN",
+    "LENGTH",
+    "LIFETIME",
+    "LIMIT",
+    "MAX",
+    "MILLISECONDS",
+    "MIN",
+    "MINUTES",
+    "MS",
+    "PORT",
+    "RETRIES",
+    "ROTATION",
+    "ROUNDS",
+    "SECONDS",
+    "SECS",
+    "SIZE",
+    "THRESHOLD",
+    "TIMEOUT",
+    "TTL",
+    "VERSION",
+    "WINDOW",
 ];
+
+/// Units a number of such a setting may end in.
+const UNITS: [&str; 16] = [
+    "b", "d", "days", "h", "hours", "hr", "k", "kb", "m", "mb", "min", "minutes", "ms", "s", "sec",
+    "w",
+];
+
+/// Words of header names that mean a credential, besides those [`is_sensitive`] knows. In a
+/// variable or an argument they often do not, unless its value is a number.
+const HEADER_CREDENTIALS: [&str; 14] = [
+    "CSRF",
+    "HMAC",
+    "JWT",
+    "LICENCE",
+    "LICENSE",
+    "LOGIN",
+    "OTP",
+    "PIN",
+    "SESSION",
+    "SESSIONID",
+    "SID",
+    "SIG",
+    "SIGNATURE",
+    "XSRF",
+];
+
+/// Longest run of letters that is taken for a word, and most digits taken for a date or version.
+const MAX_WORD: usize = 15;
+const MAX_DIGITS: usize = 8;
 
 const TOKEN_PREFIXES: [&str; 18] = [
     "ghp_",
@@ -71,12 +138,19 @@ pub(super) fn in_env<'a>(key: &str, text: &'a str, is_filled: bool) -> Option<Fo
     })
 }
 
-/// The credential in the header `key`: any value but an ordinary one, unless it is too short to
-/// be one and its name is not that of one.
+/// The credential in the header `key`. Any value but an ordinary one is, if the name means a
+/// credential. Under another name, one that is too short or made of [plain words](is_wording)
+/// is not, nor is a number of few digits.
 pub(super) fn in_header<'a>(key: &str, text: &'a str) -> Option<Found<'a>> {
-    let is_short = text.len() < MIN_SECRET_LEN && !is_sensitive(key, text);
     let (kept, value) = split_scheme(text);
-    (has_literal(text) && !is_short && !is_ordinary(key, text)).then_some(Found {
+    let has_word = || (words(key).iter()).any(|word| HEADER_CREDENTIALS.contains(&word.as_str()));
+    let looks_secret = || !kept.is_empty() || has_secret(text) || !is_wording(text);
+    let is_credential =
+        is_sensitive(key, text) || text.len() >= MIN_SECRET_LEN && (has_word() || looks_secret());
+    let is_long_number =
+        is_quantity(text) && count_digits(text) > MAX_DIGITS && !is_setting(&words(key));
+    let is_plain = is_ordinary(key, text) && !is_long_number;
+    (has_literal(text) && !is_plain && is_credential).then_some(Found {
         kept,
         hint: key.to_owned(),
         value,
@@ -247,10 +321,10 @@ pub(super) fn is_fixed_word(value: &str) -> bool {
         .any(|fixed| fixed.eq_ignore_ascii_case(word))
 }
 
-/// Whether `value` is plain text for `name`: a fixed word, or a number or short text whose name
-/// is not clearly that of a credential.
+/// Whether `value` is plain text for `name`: a fixed word, or a number, with a unit or not, or
+/// short text whose name is not clearly that of a credential.
 fn is_ordinary(name: &str, value: &str) -> bool {
-    let is_weak = is_number(value) || value.len() < MIN_SECRET_LEN;
+    let is_weak = is_quantity(value) || value.len() < MIN_SECRET_LEN;
     is_fixed_word(value) || is_weak && !names_credential(name, value)
 }
 
@@ -259,14 +333,51 @@ fn is_number(text: &str) -> bool {
     text.chars().all(is_part) && text.parse::<f64>().is_ok()
 }
 
+fn is_quantity(text: &str) -> bool {
+    let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &text[number.len()..];
+    let is_unit = |known: &str| known.eq_ignore_ascii_case(unit);
+    is_number(number) && (unit.is_empty() || UNITS.into_iter().any(is_unit))
+}
+
+/// Whether `text` reads as words, a date or a version: `issues,pull_requests`, `2022-11-28`. A
+/// credential of nothing but letters does too, if each run of them is short and in one case.
+fn is_wording(text: &str) -> bool {
+    let separators = [' ', ',', ';', '.', '/', '_', '-'];
+    let is_word = |part: &str| {
+        let number = part.strip_prefix(['v', 'V']).unwrap_or(part);
+        let has_one_case = part.bytes().skip(1).all(|b| b.is_ascii_lowercase())
+            || part.bytes().all(|b| b.is_ascii_uppercase());
+        let is_letters = part.bytes().all(|b| b.is_ascii_alphabetic());
+        number.bytes().all(|b| b.is_ascii_digit())
+            || is_letters && has_one_case && part.len() <= MAX_WORD
+    };
+    count_digits(text) <= MAX_DIGITS && text.split(separators).all(is_word)
+}
+
+fn count_digits(text: &str) -> usize {
+    text.bytes().filter(u8::is_ascii_digit).count()
+}
+
+/// The last of `words` that is not the `IN` or `AT` of `TOKEN_EXPIRES_IN`.
+fn last_word(words: &[String]) -> &str {
+    let is_last = |word: &&String| !matches!(word.as_str(), "IN" | "AT");
+    words.iter().rfind(is_last).map_or("", String::as_str)
+}
+
+/// Whether a name of these `words` measures or switches something.
+fn is_setting(words: &[String]) -> bool {
+    SETTINGS.contains(&last_word(words))
+}
+
 /// Whether a whole word of `name` says that a number or short text is a credential, as in
 /// `DB_PASSWORD` but not in `MAX_TOKENS`. [`is_sensitive`] looks for parts of words too.
 fn names_credential(name: &str, value: &str) -> bool {
     let words = words(name);
-    let last = words.last().map_or("", String::as_str);
-    if SETTINGS.contains(&last) {
+    if is_setting(&words) {
         return false;
     }
+    let last = last_word(&words);
     // `PGPASSWORD` and `GITHUBTOKEN` end in one too.
     let is_credential = |word: &String| {
         let ends = [
@@ -289,10 +400,22 @@ fn names_credential(name: &str, value: &str) -> bool {
         ];
         ends.iter().any(|end| word.ends_with(end)) || whole.contains(&word.as_str())
     };
+    // `MAX_TOKEN` counts them, but a `MAX_API_KEY` is the key of something called Max.
+    let is_limit = matches!(words.first().map(String::as_str), Some("MAX" | "MIN"));
+    if is_limit && last == "TOKEN" && is_number(value) {
+        return words.iter().filter(|word| is_credential(word)).count() > 1;
+    }
     // `REQUIRE_AUTH=1` and `BYPASS=1` are switches.
     let is_switch = is_number(value) && value.len() < MIN_SECRET_LEN;
     let ends = ["AUTH", "PASS", "KEY", "COOKIE", "BEARER"];
-    words.iter().any(is_credential) || !is_switch && ends.iter().any(|end| last.ends_with(end))
+    // `AUTH_CODE=482913` and `SESSION_ID=482913` are credentials, `SESSION_ID=1` is not.
+    let means_one = |word: &String| {
+        let word = word.as_str();
+        ends.contains(&word) || HEADER_CREDENTIALS.contains(&word)
+    };
+    words.iter().any(is_credential)
+        || !is_switch && ends.iter().any(|end| last.ends_with(end))
+        || !is_limit && value.len() >= MIN_SECRET_LEN && words.iter().any(means_one)
 }
 
 /// The words of `MAX_TOKENS`, `--max-tokens`, `maxTokens` or `-HMax-Tokens2`, in upper case and
@@ -344,7 +467,9 @@ fn is_sensitive(name: &str, value: &str) -> bool {
     .any(|needle| upper.contains(needle));
     // Too short to look for inside of a word.
     let has_word = upper.split('_').any(|word| word == "PAT");
-    let is_credential = is_named || has_word || upper == "SIG";
+    // An ordinary number was let go above, so the name of this one means a credential.
+    let is_number = value.len() >= MIN_SECRET_LEN && value.bytes().all(|b| b.is_ascii_digit());
+    let is_credential = is_named || has_word || upper == "SIG" || is_number;
 
     let is_webhook = upper.contains("WEBHOOK");
     let is_url = ends_with(&["URL", "ENDPOINT"]);
@@ -613,7 +738,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_is_a_credential_unless_it_is_too_short() {
+    fn a_header_is_a_credential_unless_it_is_plain_words_or_too_short() {
         let found =
             |key, text| in_header(key, text).map(|found| (found.kept, found.hint, found.value));
 
@@ -622,16 +747,70 @@ mod tests {
                 found("Authorization", "Basic dTpw"),
                 found("X-Org", "acme"),
                 found("X-Org", "42"),
+                found("X-Org", "h7k2"),
                 found("X-Api-Key", "42"),
+                found("X-Api-Key", "acme"),
                 found("X-Org", ""),
             ],
             [
                 Some(("Basic ", "Authorization".to_owned(), "dTpw")),
-                Some(("", "X-Org".to_owned(), "acme")),
                 None,
+                None,
+                Some(("", "X-Org".to_owned(), "h7k2")),
                 Some(("", "X-Api-Key".to_owned(), "42")),
+                Some(("", "X-Api-Key".to_owned(), "acme")),
                 None,
             ]
+        );
+    }
+
+    #[test]
+    fn a_header_with_a_harmless_name_is_a_credential_by_its_value() {
+        let plain = [
+            ("X-Mode", "full"),
+            ("X-Log", "info"),
+            ("X-MCP-Toolsets", "issues"),
+            ("X-MCP-Toolsets", "issues,pull_requests, repos"),
+            ("X-GitHub-Api-Version", "2022-11-28"),
+            ("X-Region", "eu-west-1"),
+            ("X-Stage", "Production"),
+            ("X-Api-Level", "v12"),
+            ("X-Org", "ACME"),
+            ("Accept-Language", "en-US"),
+            ("User-Agent", "my-client/1.0"),
+            ("X-Token-Expires-In", "3600"),
+        ];
+        let secrets = [
+            ("X-Mode", "hunter2"),
+            ("X-Mode", "Bearer opaque"),
+            ("X-Mode", "bearer opaque"),
+            ("X-Mode", "ghp_abcdefghijk1"),
+            ("X-Mode", "https://u:pw@api.example"),
+            ("X-Mode", "550e8400-e29b-41d4-a716-446655440000"),
+            ("X-Mode", "dGhpcyBpcyBh"),
+            ("X-Mode", "qwertyuiopasdfgh"),
+            ("X-Mode", "admin:opaque"),
+            ("X-Mode", "1234-5678-9012"),
+            ("Authorization", "opaque"),
+            ("Proxy-Authorization", "opaque"),
+            ("Cookie", "opaque"),
+            ("X-Auth", "opaque"),
+            ("X-Secret", "opaque"),
+            ("X-Session", "opaque"),
+            ("X-Session-Id", "opaque"),
+            ("X-Signature", "opaque"),
+            ("X-Hub-Signature-256", "opaque"),
+            ("X-CSRF", "opaque"),
+            ("X-Jwt", "opaque"),
+        ];
+
+        assert_eq!(
+            plain.map(|(key, text)| in_header(key, text)),
+            [const { None }; 12]
+        );
+        assert_eq!(
+            secrets.map(|(key, text)| in_header(key, text).is_some()),
+            [true; 21]
         );
     }
 
@@ -691,6 +870,20 @@ mod tests {
             ("TOKEN_TTL", "30s"),
             ("BYPASS", "1"),
             ("HOTKEY", "1"),
+            ("TOKEN_EXPIRES_IN", "3600"),
+            ("TOKEN_EXPIRES_IN", "31536000"),
+            ("tokenExpiresIn", "3600"),
+            ("TOKEN_EXPIRES_AT", "1767225600"),
+            ("TOKEN_EXPIRATION", "3600"),
+            ("TOKEN_EXPIRATION", "15min"),
+            ("TOKEN_REFRESH_INTERVAL", "3600s"),
+            ("TOKEN_TIMEOUT_MS", "30000"),
+            ("MAX_TOKEN", "4096"),
+            ("MAX_OUTPUT_TOKEN", "4096"),
+            ("SSH_KEY_BITS", "4096"),
+            ("KEY_VERSION", "2024"),
+            ("USE_API_KEY", "1"),
+            ("USE_API_KEY", "0"),
         ];
         let secrets = [
             ("PASSWORD", "12345678"),
@@ -712,15 +905,83 @@ mod tests {
             ("API_KEY", "42"),
             ("MAX_TOKENS", "opaque"),
             ("AUTH_ENABLED", "opaque"),
+            ("PASSWORD_SIGN_IN", "12345678"),
+            ("EXPIRES_TOKEN", "12345678"),
+            ("MAX_API_KEY", "12345678"),
+            ("MAX_PASSWORD", "12345678"),
+            ("MAX_TOKEN", "opaque"),
+            ("TOKEN_EXPIRATION", "opaque"),
+            ("KEY_VERSION", "h7k2opaque"),
+            ("PASSWORD", "3600s"),
+            ("API_KEY", "10"),
         ];
 
         assert_eq!(
             plain.map(|(name, text)| found_everywhere(name, text)),
-            [[false; 6]; 13]
+            [[false; 6]; 27]
         );
         assert_eq!(
             secrets.map(|(name, text)| found_everywhere(name, text)),
-            [[true; 6]; 19]
+            [[true; 6]; 28]
         );
+    }
+
+    #[test]
+    fn a_number_does_not_hide_a_name_that_means_a_credential() {
+        let secrets = [
+            ("X-Pin", "482913"),
+            ("X-Pin", "4829"),
+            ("X-Session-Id", "482913"),
+            ("X-OTP", "482913"),
+            ("X-Csrf", "482913"),
+            ("X-Login", "482913"),
+            ("X-License", "482913"),
+            ("X-Signature", "482913"),
+            ("X-Sig", "482913"),
+            ("X-Auth-Code", "482913"),
+            ("X-Api-Key", "482913"),
+            ("PIN", "482913"),
+            ("USER_PIN", "482913"),
+            ("OTP_CODE", "482913"),
+            ("sessionId", "482913"),
+            ("SID", "482913"),
+        ];
+        let plain = [
+            ("SESSION_TIMEOUT", "3600"),
+            ("SESSION_TTL", "3600s"),
+            ("JWT_EXPIRES_IN", "3600"),
+            ("LOGIN_PORT", "8080"),
+            ("MAX_SESSION", "1000"),
+            ("GPIO_PIN", "17"),
+            ("SESSION", "true"),
+            ("SPINNER", "482913"),
+        ];
+
+        assert_eq!(
+            secrets.map(|(name, text)| found_everywhere(name, text)),
+            [[true; 6]; 16]
+        );
+        assert_eq!(
+            plain.map(|(name, text)| found_everywhere(name, text)),
+            [[false; 6]; 8]
+        );
+    }
+
+    #[test]
+    fn a_number_in_a_header_that_says_nothing_is_text_only_if_it_is_short() {
+        let texts = [
+            ("X-Account", "12345678"),
+            ("X-Wait", "3600s"),
+            ("X-Token-Expires-In", "3600"),
+            ("X-Token-Expires-At", "1767225600000"),
+            ("X-Account", "123456789"),
+            ("X-Account", "12345678901234567890"),
+            ("X-Account", "123456789s"),
+            ("X-Pin", "4829d"),
+        ];
+
+        let found = texts.map(|(key, text)| in_header(key, text).is_some());
+
+        assert_eq!(found, [false, false, false, false, true, true, true, true]);
     }
 }

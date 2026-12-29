@@ -747,7 +747,7 @@ impl Gateway {
                 let is_http = config.is_some_and(|it| matches!(it.endpoint, Endpoint::Http(_)));
                 let conn = if is_http {
                     match self.connect(server).await {
-                        Err(SendError::NeedsAuth(_)) => return Listing::NeedsAuth,
+                        Err(SendError::NeedsAuth { .. }) => return Listing::NeedsAuth,
                         // The send tries again, and logs why it cannot connect.
                         conn => conn.ok(),
                     }
@@ -759,13 +759,13 @@ impl Gateway {
         };
         let conn = match self.connect(server).await {
             Ok(conn) => conn,
-            Err(SendError::NeedsAuth(_)) => return Listing::NeedsAuth,
+            Err(SendError::NeedsAuth { .. }) => return Listing::NeedsAuth,
             Err(_) => return Listing::Unlisted,
         };
         match listed(&conn, tool).await {
             Ok(Some((schema, annotations))) => Listing::Found(Some(conn), schema, annotations),
             Ok(None) => Listing::Absent,
-            Err(ListError::NeedsAuth(_)) => Listing::NeedsAuth,
+            Err(ListError::NeedsAuth { .. }) => Listing::NeedsAuth,
             Err(ListError::Failed(_)) => Listing::Unlisted,
         }
     }
@@ -976,7 +976,7 @@ impl Gateway {
                     break;
                 }
                 // Not a breaker failure, and a retry finds no login either.
-                Err(Failure::Send(err @ SendError::NeedsAuth(_))) => {
+                Err(Failure::Send(err @ SendError::NeedsAuth { .. })) => {
                     *conn = None;
                     let reason = err.to_string();
                     return self
@@ -1118,7 +1118,9 @@ impl Gateway {
                 "{} changed since it was classified; nothing was sent",
                 intent.target
             ))),
-            Err(ListError::NeedsAuth(server)) => Err(SendError::NeedsAuth(server).into()),
+            Err(ListError::NeedsAuth { server, login }) => {
+                Err(SendError::NeedsAuth { server, login }.into())
+            }
             Err(err) => Err(Failure::Changed(format!(
                 "{} could not be re-listed after reconnect ({err}); nothing was sent",
                 intent.target

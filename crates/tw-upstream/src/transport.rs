@@ -23,9 +23,9 @@ pub enum SendError {
     #[error("not sent: {0}")]
     NotSent(String),
     /// The server wants a login that is missing, expired, or refused; the `tools/call`
-    /// request was not written.
-    #[error("upstream server {0} needs a login; run toolweir oauth login {0}")]
-    NeedsAuth(ServerName),
+    /// request was not written. `login` is the command that makes one.
+    #[error("upstream server {server} needs a login; run {login}")]
+    NeedsAuth { server: ServerName, login: String },
     /// The request may have reached the server; its outcome is not known.
     #[error("outcome unknown ({cause:?}): {detail}")]
     Unknown { cause: UnknownCause, detail: String },
@@ -35,8 +35,8 @@ pub enum SendError {
 pub enum ListError {
     #[error("listing tools failed: {0}")]
     Failed(String),
-    #[error("upstream server {0} needs a login; run toolweir oauth login {0}")]
-    NeedsAuth(ServerName),
+    #[error("upstream server {server} needs a login; run {login}")]
+    NeedsAuth { server: ServerName, login: String },
 }
 
 /// The child's command: configured args and env, without the bearer tokens of the HTTP

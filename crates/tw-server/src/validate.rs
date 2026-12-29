@@ -112,6 +112,12 @@ pub(crate) fn check_config(paths: &Paths, report: &mut Report) -> Option<Config>
     let servers = read("servers.toml").and_then(|text| Ok(ServersFile::parse(&text)?));
     let policy = read("policy.toml").and_then(|text| Ok(Policy::parse(&text)?));
     let secrets = read("secrets.toml").and_then(|text| Ok(SecretsFile::parse(&text)?));
+    let policy = policy.and_then(|policy| {
+        if let Ok(servers) = &servers {
+            policy.check_tool_names(servers.servers.keys())?;
+        }
+        Ok(policy)
+    });
     let servers = report.keep("servers.toml", servers, |servers| {
         counted(servers.servers.len(), "server")
     });

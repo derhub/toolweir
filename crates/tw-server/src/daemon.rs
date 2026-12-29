@@ -460,7 +460,7 @@ impl ServerHandler for Attached {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(mcp::tools())
+        mcp::tools(&self.paths)
     }
 
     async fn call_tool(

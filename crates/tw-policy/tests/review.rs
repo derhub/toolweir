@@ -95,3 +95,33 @@ fn a_manifest_that_asks_for_something_odd_is_refused() {
         assert!(refusal(wrong).is_err(), "{wrong}");
     }
 }
+
+#[test]
+fn a_compensator_named_with_a_server_is_refused_with_the_name_to_write() {
+    let refusal = |tool: &str, compensator: &str| {
+        Manifest::parse(&format!(
+            "{HEAD}[[grant]]\ntool = \"{tool}\"\ncompensate = {{ tool = \"{compensator}\" }}\n\
+             [[grant]]\ntool = \"mail.send\"\n"
+        ))
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    };
+
+    assert_eq!(
+        [
+            refusal("bank.pay", "bank.refund"),
+            refusal("bank.pay", "mail.refund"),
+            refusal("bank.pay", "refund"),
+            refusal("bank.pay", "pay.refund"),
+            // The server itself puts its name in front.
+            refusal("bank.bank.pay", "bank.refund"),
+        ],
+        [
+            Err("invalid review manifest: compensate.tool \"bank.refund\" of bank.pay must be written without the server name, as \"refund\"".to_owned()),
+            Err("invalid review manifest: compensate.tool \"mail.refund\" of bank.pay must be a tool of bank, not of mail".to_owned()),
+            Ok(()),
+            Ok(()),
+            Ok(()),
+        ]
+    );
+}

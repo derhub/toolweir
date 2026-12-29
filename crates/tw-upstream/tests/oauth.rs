@@ -26,7 +26,10 @@ fn server() -> ServerName {
 }
 
 fn needs_auth() -> SendError {
-    SendError::NeedsAuth(server())
+    SendError::NeedsAuth {
+        server: server(),
+        login: "toolweir oauth login notes".to_owned(),
+    }
 }
 
 fn failed(reason: &str) -> Result<(), LoginError> {
@@ -404,7 +407,13 @@ async fn a_listing_the_server_refuses_asks_for_a_login() {
     let conn = fixture.connect().await.unwrap();
     fixture.fake.set_mode("revoked");
 
-    assert_eq!(conn.list_tools().await, Err(ListError::NeedsAuth(server())));
+    assert_eq!(
+        conn.list_tools().await,
+        Err(ListError::NeedsAuth {
+            server: server(),
+            login: "toolweir oauth login notes".to_owned(),
+        })
+    );
 }
 
 #[tokio::test]
