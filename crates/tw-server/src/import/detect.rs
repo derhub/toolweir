@@ -209,7 +209,7 @@ pub(super) fn in_query<'a>(key: &str, text: &'a str) -> Option<Found<'a>> {
 }
 
 /// The credential in one argument, which follows the argument `before`. A `--flag=`, `KEY=` or
-/// `Header:` in front of it is kept.
+/// `Header:` in front of it is kept. That of a header is found as [`in_header`] does.
 pub(super) fn in_arg<'a>(text: &'a str, before: Option<&str>) -> Option<Found<'a>> {
     let whole = |hint: &str| Found {
         kept: "",
@@ -219,6 +219,12 @@ pub(super) fn in_arg<'a>(text: &'a str, before: Option<&str>) -> Option<Found<'a
     let flag = before.filter(|before| is_secret_flag(before, text));
     if let Some(flag) = flag.filter(|_| !text.starts_with('-') && has_literal(text)) {
         return Some(whole(flag));
+    }
+    if let Some((name, value)) = split_header(text, before) {
+        return in_header(name, value).map(|found| Found {
+            kept: &text[..text.len() - found.value.len()],
+            ..found
+        });
     }
     let is_header = text.starts_with("-H") || before.is_some_and(ends_with_header_flag);
     let Some((prefix, name, value)) = split_assignment(text, is_header) else {
@@ -271,6 +277,28 @@ fn ends_with_header_flag(text: &str) -> bool {
     let text = text.trim_end_matches([' ', '=', '"', '\'']);
     let flag = text.rsplit(|c| !is_name_char(c)).next().unwrap_or_default();
     flag == "-H" || flag.starts_with("--") && flag.to_ascii_lowercase().ends_with("header")
+}
+
+/// The name and the value of the header in an argument: `-HName: value`, `--header=Name: value`,
+/// or `Name: value` after a header flag. An address (`tcp://host`) is no header, and what follows
+/// a flag that itself means a credential is one as a whole.
+fn split_header<'a>(text: &'a str, before: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let is_flag = |flag: &str| {
+        flag.starts_with("--") && flag.chars().all(is_name_char) && ends_with_header_flag(flag)
+    };
+    let inline = text
+        .split_once('=')
+        .filter(|(flag, rest)| is_flag(flag) && !is_secret_flag(flag, rest));
+    let header = match (text.strip_prefix("-H"), inline) {
+        (Some(rest), _) | (None, Some((_, rest))) => rest,
+        _ if before.is_some_and(ends_with_header_flag) => text,
+        _ => return None,
+    };
+    let header = header.trim_start_matches(' ');
+    let (name, rest) = header.split_at(header.find(|c| !is_name_char(c))?);
+    let value = rest.strip_prefix(':')?;
+    let is_header = !name.is_empty() && !name.starts_with('-') && !value.starts_with("//");
+    is_header.then(|| (name, value.trim_start_matches(' ')))
 }
 
 /// Splits `NAME=value` or `Name: value` into the prefix, the name and the value. The space is
@@ -667,15 +695,48 @@ mod tests {
                 )),
                 Some(("X-Api-Key:", "X-Api-Key".to_owned(), "v1")),
                 Some(("X-Api-Key:  ", "X-Api-Key".to_owned(), "v2")),
-                Some(("", "arg".to_owned(), "X-Team:Bearer opaque")),
-                Some(("--header=", "--header".to_owned(), "X-Api-Key:v3")),
-                Some(("-HX-Api-Key:", "-HX-Api-Key".to_owned(), "v4")),
+                Some(("X-Team:Bearer ", "X-Team".to_owned(), "opaque")),
+                Some(("--header=X-Api-Key:", "X-Api-Key".to_owned(), "v3")),
+                Some(("-HX-Api-Key:", "X-Api-Key".to_owned(), "v4")),
                 Some(("", "arg".to_owned(), "curl -H X-Api-Key:v5 x")),
                 Some(("", "arg".to_owned(), "curl -H 'X-Api-Key:v6' x")),
                 None,
                 None,
                 None,
                 None,
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_name_with_a_colon_after_a_header_flag_is_a_header() {
+        let found =
+            |text, before| in_arg(text, before).map(|found| (found.kept, found.hint, found.value));
+
+        assert_eq!(
+            [
+                found("-H X-Code: opaque", None),
+                found("--extra-header=X-Code: opaque", None),
+                found("X-Code://opaque", Some("-H")),
+                found("X-Code=opaque", Some("-H")),
+                found("-Host=db.example:5432", None),
+                found("--verbose:h7k2opaque", Some("--header")),
+                found("--mode=X-Code: opaque", None),
+                found("X-Code: opaque", Some("--mode")),
+                found("--auth-header=X-Mode: full", None),
+                found("X-Mode: full", Some("--auth-header")),
+            ],
+            [
+                Some(("-H X-Code: ", "X-Code".to_owned(), "opaque")),
+                Some(("--extra-header=X-Code: ", "X-Code".to_owned(), "opaque")),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(("", "arg".to_owned(), "--auth-header=X-Mode: full")),
+                Some(("", "--auth-header".to_owned(), "X-Mode: full")),
             ]
         );
     }
@@ -801,7 +862,7 @@ mod tests {
                 Some(("API_KEY=", "API_KEY".to_owned(), "v2")),
                 Some(("--header=Bearer ", "--header".to_owned(), "v3")),
                 Some(("Authorization: Bearer ", "Authorization".to_owned(), "v4")),
-                Some(("", "arg".to_owned(), "--header=X-Key: v5")),
+                Some(("--header=X-Key: ", "X-Key".to_owned(), "v5")),
                 Some(("", "--token".to_owned(), "v6")),
                 None,
                 None,

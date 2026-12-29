@@ -201,7 +201,8 @@ stay plain text again. Existing servers and secrets are never overwritten.
 
 - `${VAR}`, `${env:VAR}` and `{env:VAR}` become `${secret:var}`. The environment is not read;
   set each one listed as `Not set yet`.
-- A header is stored as a secret if its name means a credential, or if its value is anything but
+- A header, under `headers` or as `Name: value` in an argument with or after `--header` or `-H`,
+  is stored as a secret if its name means a credential, or if its value is anything but
   plain words, a date, a version or a number of up to 8 digits. `X-Mode: full` stays text,
   `X-Pin: 482913` and `X-Access: opaque` do not. `X-Country-Code` and `X-Access-Level` do not
   count as names of credentials. Values under 4 bytes stay text unless the name has a word such as
@@ -209,7 +210,7 @@ stay plain text again. Existing servers and secrets are never overwritten.
 - Three or more words of 3 letters or more in a header are stored as a passphrase:
   `correct-horse-battery`. A list with commas (`issues,pull_requests`), a path (`acme/web/api`)
   and the value of a header whose name ends in `Tools` or `Toolsets` stay text.
-- `env` values and arguments are stored if their name or value looks like a credential. Numbers
+- `env` values and other arguments are stored if their name or value looks like a credential. Numbers
   that measure something, such as `TOKEN_EXPIRES_IN=3600`, stay text; a number of 4 digits or
   more under a name such as `PIN`, `OTP` or `SESSION_ID` is stored.
 - **It can miss credentials.** One that does not look like one stays in `servers.toml` as plain

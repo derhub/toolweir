@@ -34,7 +34,7 @@ args = [
     "server-github",
     "--api-key",
     "${secret:github_server_api_key}",
-    "${secret:github_server_arg}",
+    "--header=Authorization: Bearer ${secret:github_server_authorization}",
 ]
 
 [servers.github_server.env]
@@ -99,7 +99,7 @@ fn a_preview_writes_nothing_and_shows_no_value() {
              Stays plain text in github_server: args \"-y\", \"server-github\", \"--api-key\"; env LOG_LEVEL, PORT\n\
              Stays plain text in remote: query mode\n\
              Would store secret github_server_api_key\n\
-             Would store secret github_server_arg\n\
+             Would store secret github_server_authorization\n\
              Would store secret github_server_github_token\n\
              Would store secret remote_api_key\n\
              Would store secret remote_authorization\n\
@@ -138,7 +138,7 @@ fn apply_stores_the_values_and_appends_the_servers_once() {
     );
     let names = [
         "github_server_api_key",
-        "github_server_arg",
+        "github_server_authorization",
         "github_server_github_token",
         "remote_api_key",
         "remote_authorization",
@@ -148,7 +148,7 @@ fn apply_stores_the_values_and_appends_the_servers_once() {
         names.map(|name| secret(&home, name)),
         [
             Some("literal-flag-1".to_owned()),
-            Some("--header=Authorization: Bearer literal-arg-2".to_owned()),
+            Some("literal-arg-2".to_owned()),
             Some("ghp_literal123".to_owned()),
             Some("literal+query".to_owned()),
             Some("literal-header".to_owned()),
@@ -325,6 +325,134 @@ MYSQL_PWD = "${secret:one_mysql_pwd}"
     assert_eq!(
         names.map(|name| secret(&home, name)),
         ["opaque-1", "opaque-2", "opaque-3", "opaque-4"].map(|value| Some(value.to_owned()))
+    );
+}
+
+#[test]
+fn a_header_in_an_argument_is_stored_by_the_rules_for_headers() {
+    let home = Home::servers("");
+    let json = r#"{"mcpServers": {"one": {
+        "command": "npx",
+        "args": [
+            "mcp-remote",
+            "--header", "X-Invite-Code: opaqueone",
+            "--header=X-Access-Code: opaquetwo",
+            "-H", "X-Seed:opaquethree",
+            "-HX-Pin: 482913",
+            "--header", "X-Team: correct horse battery staple",
+            "--header=X-Account: 12345678901234567890",
+            "-H", "X-Trace: Bearer h7k2opaque"
+        ]
+    }}}"#;
+
+    let out = import(&home, json, &["--apply"]);
+
+    assert_eq!(
+        servers(&home),
+        r#"[servers.one]
+transport = "stdio"
+command = "npx"
+args = [
+    "mcp-remote",
+    "--header",
+    "X-Invite-Code: ${secret:one_x_invite_code}",
+    "--header=X-Access-Code: ${secret:one_x_access_code}",
+    "-H",
+    "X-Seed:${secret:one_x_seed}",
+    "-HX-Pin: ${secret:one_x_pin}",
+    "--header",
+    "X-Team: ${secret:one_x_team}",
+    "--header=X-Account: ${secret:one_x_account}",
+    "-H",
+    "X-Trace: Bearer ${secret:one_x_trace}",
+]
+"#,
+        "{}",
+        stderr(&out)
+    );
+    let names = [
+        "one_x_invite_code",
+        "one_x_access_code",
+        "one_x_seed",
+        "one_x_pin",
+        "one_x_team",
+        "one_x_account",
+        "one_x_trace",
+    ];
+    let values = [
+        "opaqueone",
+        "opaquetwo",
+        "opaquethree",
+        "482913",
+        "correct horse battery staple",
+        "12345678901234567890",
+        "h7k2opaque",
+    ];
+    assert_eq!(
+        names.map(|name| secret(&home, name)),
+        values.map(|value| Some(value.to_owned()))
+    );
+}
+
+#[test]
+fn an_ordinary_header_stays_text_in_an_argument_too() {
+    let home = Home::servers("");
+    let json = r#"{"mcpServers": {
+        "local": {
+            "command": "npx",
+            "args": [
+                "--header", "X-Mode: full",
+                "--header=X-MCP-Toolsets: issues,pull_requests",
+                "-H", "X-Country-Code: Denmark",
+                "-HX-Org: 12345",
+                "--header=X-Token-Expires-In: 3600",
+                "-H", "X-MCP-Readonly: true",
+                "--invite-code", "opaque", "INVITE_CODE=opaque", "X-Invite-Code: opaque"
+            ]
+        },
+        "remote": {
+            "url": "https://mcp.example/v1",
+            "headers": {"X-Country-Code": "Denmark", "X-MCP-Readonly": "true", "X-MCP-Toolsets": "issues,pull_requests", "X-Mode": "full", "X-Org": "12345", "X-Token-Expires-In": "3600"}
+        }
+    }}"#;
+
+    let out = import(&home, json, &["--apply"]);
+
+    assert_eq!(
+        servers(&home),
+        r#"[servers.local]
+transport = "stdio"
+command = "npx"
+args = [
+    "--header",
+    "X-Mode: full",
+    "--header=X-MCP-Toolsets: issues,pull_requests",
+    "-H",
+    "X-Country-Code: Denmark",
+    "-HX-Org: 12345",
+    "--header=X-Token-Expires-In: 3600",
+    "-H",
+    "X-MCP-Readonly: true",
+    "--invite-code",
+    "opaque",
+    "INVITE_CODE=opaque",
+    "X-Invite-Code: opaque",
+]
+
+[servers.remote]
+transport = "http"
+url = "https://mcp.example/v1"
+
+[servers.remote.headers]
+X-Country-Code = "Denmark"
+X-MCP-Readonly = "true"
+X-MCP-Toolsets = "issues,pull_requests"
+X-Mode = "full"
+X-Org = "12345"
+X-Token-Expires-In = "3600"
+"#,
+        "{}",
+        stderr(&out)
     );
 }
 
