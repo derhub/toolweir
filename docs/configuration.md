@@ -196,20 +196,28 @@ varlock = "TRACKER_TOKEN"
 
 `toolweir import-mcp <file>` reads the `mcpServers` or `mcp` table of a JSON file. It prints the
 `servers.toml` text, the values in it that stay plain text, the secrets it would store, and what
-it skipped and why. `--apply` appends the servers and stores the secrets. Existing servers and secrets are never overwritten.
+it skipped and why. `--apply` appends the servers, stores the secrets and lists the values that
+stay plain text again. Existing servers and secrets are never overwritten.
 
 - `${VAR}`, `${env:VAR}` and `{env:VAR}` become `${secret:var}`. The environment is not read;
   set each one listed as `Not set yet`.
 - A header is stored as a secret if its name means a credential, or if its value is anything but
   plain words, a date, a version or a number of up to 8 digits. `X-Mode: full` stays text,
-  `X-Pin: 482913` does not.
+  `X-Pin: 482913` and `X-Access: opaque` do not. `X-Country-Code` and `X-Access-Level` do not
+  count as names of credentials. Values under 4 bytes stay text unless the name has a word such as
+  `KEY` or `TOKEN`.
+- Three or more words of 3 letters or more in a header are stored as a passphrase:
+  `correct-horse-battery`. A list with commas (`issues,pull_requests`), a path (`acme/web/api`)
+  and the value of a header whose name ends in `Tools` or `Toolsets` stay text.
 - `env` values and arguments are stored if their name or value looks like a credential. Numbers
   that measure something, such as `TOKEN_EXPIRES_IN=3600`, stay text; a number of 4 digits or
   more under a name such as `PIN`, `OTP` or `SESSION_ID` is stored.
 - **It can miss credentials.** One that does not look like one stays in `servers.toml` as plain
-  text: a password of only letters in a header such as `X-Team`, or one in a URL path. Read the
-  lines `Stays plain text in <server>` of the preview.
-- It can also store too much, such as `AUTH_MODE=oauth`; scripts with that word are then refused.
+  text: a password of one or two plain words in a header such as `X-Team`, a passphrase with
+  commas or slashes for spaces, or one in a URL path. Read the lines
+  `Stays plain text in <server>`, which the preview and `--apply` print.
+- It can also store too much, such as `AUTH_MODE=oauth`, `X-Access: read` or
+  `X-Title: My Great Application`; scripts with that text are then refused.
   Replace such a reference with the plain value before the first use.
 - The imported file keeps its credentials. Remove them there yourself.
 - Skipped: disabled servers, the `sse` transport, servers with `cwd`, `envFile` or

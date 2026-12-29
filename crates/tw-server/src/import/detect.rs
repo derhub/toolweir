@@ -93,6 +93,43 @@ const HEADER_CREDENTIALS: [&str; 14] = [
     "XSRF",
 ];
 
+/// Words that mean a credential in the name of a header only. Elsewhere they name too much else.
+const HEADER_ACCESS: [&str; 13] = [
+    "ACCESS",
+    "ACCESSCODE",
+    "CODE",
+    "CREDS",
+    "INVITATION",
+    "INVITE",
+    "INVITECODE",
+    "MFA",
+    "MNEMONIC",
+    "PHRASE",
+    "PINCODE",
+    "SEED",
+    "TOTP",
+];
+
+/// Last words of names that describe what a word of [`HEADER_ACCESS`] is about, as in
+/// `X-Access-Level` and `Access-Control-Request-Method`.
+const LABELS: [&str; 14] = [
+    "CONTROL", "FORMAT", "HEADERS", "LANG", "LANGUAGE", "LEVEL", "METHOD", "METHODS", "MODE",
+    "ORIGIN", "POLICY", "SCOPE", "STATUS", "TYPE",
+];
+
+/// What a `CODE` is of when it is no credential, as in `X-Country-Code`.
+const CODE_KINDS: [&str; 14] = [
+    "AREA", "COUNTRY", "CURRENCY", "ERROR", "EXIT", "HTTP", "LANG", "LANGUAGE", "LOCALE", "POSTAL",
+    "REGION", "SOURCE", "STATUS", "ZIP",
+];
+
+/// Last words of header names whose value names tools, `get_file_contents`, which scripts call.
+const TOOL_NAMES: [&str; 4] = ["TOOL", "TOOLS", "TOOLSET", "TOOLSETS"];
+
+/// Fewest letters of a word, and fewest such words, that are taken for a passphrase.
+const MIN_PHRASE_WORD: usize = 3;
+const MIN_PHRASE: usize = 3;
+
 /// Longest run of letters that is taken for a word, and most digits taken for a date or version.
 const MAX_WORD: usize = 15;
 const MAX_DIGITS: usize = 8;
@@ -140,16 +177,20 @@ pub(super) fn in_env<'a>(key: &str, text: &'a str, is_filled: bool) -> Option<Fo
 
 /// The credential in the header `key`. Any value but an ordinary one is, if the name means a
 /// credential. Under another name, one that is too short or made of [plain words](is_wording)
-/// is not, nor is a number of few digits.
+/// is not, nor is a number of few digits. Several words are, as a [passphrase](is_passphrase).
 pub(super) fn in_header<'a>(key: &str, text: &'a str) -> Option<Found<'a>> {
     let (kept, value) = split_scheme(text);
-    let has_word = || (words(key).iter()).any(|word| HEADER_CREDENTIALS.contains(&word.as_str()));
-    let looks_secret = || !kept.is_empty() || has_secret(text) || !is_wording(text);
-    let is_credential =
-        is_sensitive(key, text) || text.len() >= MIN_SECRET_LEN && (has_word() || looks_secret());
+    let words = words(key);
+    let is_access = text.len() >= MIN_SECRET_LEN && names_access(&words);
+    let has_word = || (words.iter()).any(|word| HEADER_CREDENTIALS.contains(&word.as_str()));
+    let is_phrase = || is_passphrase(text) && !TOOL_NAMES.contains(&last_word(&words));
+    let looks_secret = || !kept.is_empty() || has_secret(text) || !is_wording(text) || is_phrase();
+    let is_credential = is_access
+        || is_sensitive(key, text)
+        || text.len() >= MIN_SECRET_LEN && (has_word() || looks_secret());
     let is_long_number =
-        is_quantity(text) && count_digits(text) > MAX_DIGITS && !is_setting(&words(key));
-    let is_plain = is_ordinary(key, text) && !is_long_number;
+        is_quantity(text) && count_digits(text) > MAX_DIGITS && !is_setting(&words);
+    let is_plain = is_fixed_word(text) || is_ordinary(key, text) && !is_long_number && !is_access;
     (has_literal(text) && !is_plain && is_credential).then_some(Found {
         kept,
         hint: key.to_owned(),
@@ -355,6 +396,27 @@ fn is_wording(text: &str) -> bool {
     count_digits(text) <= MAX_DIGITS && text.split(separators).all(is_word)
 }
 
+/// Whether `text` reads as several words chosen as a password: `correct horse battery staple`,
+/// also with `-`, `_` or `.` between them. Items of a list with commas are settings unless they
+/// have spaces inside, and `a/b` without spaces is a path or a media type.
+fn is_passphrase(text: &str) -> bool {
+    let items: Vec<_> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    let is_list = items.len() > 1;
+    let is_phrase = |item: &&str| {
+        let is_word = |part: &&str| {
+            part.len() >= MIN_PHRASE_WORD && part.bytes().all(|b| b.is_ascii_alphabetic())
+        };
+        let parts = item.split(|c: char| !c.is_ascii_alphanumeric());
+        let is_setting = !item.contains(' ') && (is_list || item.contains('/'));
+        !is_setting && parts.filter(is_word).count() >= MIN_PHRASE
+    };
+    items.iter().any(is_phrase)
+}
+
 fn count_digits(text: &str) -> usize {
     text.bytes().filter(u8::is_ascii_digit).count()
 }
@@ -368,6 +430,16 @@ fn last_word(words: &[String]) -> &str {
 /// Whether a name of these `words` measures or switches something.
 fn is_setting(words: &[String]) -> bool {
     SETTINGS.contains(&last_word(words))
+}
+
+/// Whether a header name of these `words` has one of [`HEADER_ACCESS`] and is not about it only.
+fn names_access(words: &[String]) -> bool {
+    let is_kind = |at: usize| at > 0 && CODE_KINDS.contains(&words[at - 1].as_str());
+    let is_access = |(at, word): (usize, &String)| {
+        HEADER_ACCESS.contains(&word.as_str()) && !(word == "CODE" && is_kind(at))
+    };
+    let is_about = is_setting(words) || LABELS.contains(&last_word(words));
+    !is_about && words.iter().enumerate().any(is_access)
 }
 
 /// Whether a whole word of `name` says that a number or short text is a credential, as in
@@ -812,6 +884,112 @@ mod tests {
             secrets.map(|(key, text)| in_header(key, text).is_some()),
             [true; 21]
         );
+    }
+
+    #[test]
+    fn a_header_named_after_a_way_in_is_a_credential_whatever_its_words() {
+        let secrets = [
+            ("X-Access", "opaque"),
+            ("X-Access", "482913"),
+            ("X-Access-Code", "opaque"),
+            ("X-Access-Id", "opaque"),
+            ("X-Code", "opaque"),
+            ("X-Invite-Code", "opaque"),
+            ("X-Passcode", "opaque"),
+            ("X-Pin", "opaque"),
+            ("X-Pincode", "opaque"),
+            ("X-Invite", "opaque"),
+            ("X-Invite", "482913"),
+            ("inviteCode", "opaque"),
+            ("X-Invitation", "opaque"),
+            ("X-Seed", "opaque"),
+            ("X-Seed-Phrase", "opaque"),
+            ("X-Mnemonic", "opaque"),
+            ("X-Passphrase", "opaque"),
+            ("X-Creds", "opaque"),
+            ("X-TOTP", "opaque"),
+            ("X-MFA", "opaque"),
+        ];
+        let plain = [
+            ("Accept-Encoding", "gzip, deflate, br"),
+            ("Access-Control-Request-Method", "POST"),
+            ("Access-Control-Request-Headers", "content-type"),
+            ("X-Access-Level", "read"),
+            ("X-Access-Mode", "full"),
+            ("X-Access", "true"),
+            ("X-Access", "abc"),
+            ("X-Country-Code", "Denmark"),
+            ("X-Language-Code", "english"),
+            ("X-Currency-Code", "euro"),
+            ("X-Zip-Code", "90210"),
+            ("X-Status-Code", "2000"),
+            ("X-Claude-Code-Version", "2.1.0"),
+            ("X-Invite-Expires-In", "3600"),
+            ("X-Encoder", "fast"),
+            ("X-Accessibility", "high"),
+        ];
+
+        assert_eq!(
+            secrets.map(|(key, text)| in_header(key, text).is_some()),
+            [true; 20]
+        );
+        assert_eq!(
+            plain.map(|(key, text)| in_header(key, text)),
+            [const { None }; 16]
+        );
+    }
+
+    #[test]
+    fn several_words_in_a_header_are_a_credential_unless_they_list_settings() {
+        let secrets = [
+            ("X-Team", "correct horse battery staple"),
+            ("X-Team", "correct-horse-battery"),
+            ("X-Team", "correct_horse_battery_staple"),
+            ("X-Team", "correct.horse.battery.staple"),
+            ("X-Team", "Correct-Horse-Battery-7"),
+            ("X-Team", "correct horse battery/staple"),
+            ("X-Team", "correct horse battery staple,"),
+            ("X-Team", "correct-horse-battery,"),
+            ("X-Team", "issues, correct horse battery staple"),
+        ];
+        let plain = [
+            (
+                "X-MCP-Toolsets",
+                "issues,pull_requests, repos, code_security",
+            ),
+            ("X-MCP-Features", "get_file_contents, create_pull_request"),
+            ("X-MCP-Tools", "get_file_contents"),
+            ("X-Region", "us-gov-west-1"),
+            ("X-Org", "Acme Corp"),
+            ("X-Media", "application/vnd.github.raw"),
+            ("X-Project", "acme/platform/api"),
+        ];
+
+        assert_eq!(
+            secrets.map(|(key, text)| in_header(key, text).is_some()),
+            [true; 9]
+        );
+        assert_eq!(
+            plain.map(|(key, text)| in_header(key, text)),
+            [const { None }; 7]
+        );
+    }
+
+    #[test]
+    fn the_names_of_a_way_in_mean_nothing_outside_of_headers() {
+        let names = ["ACCESS", "INVITE_CODE", "SEED"];
+
+        let found = names.map(|name| {
+            ["opaque", "482913"].map(|text| {
+                [
+                    in_env(name, text, false).is_some(),
+                    in_query(name, text).is_some(),
+                    in_arg(&format!("{name}={text}"), None).is_some(),
+                ]
+            })
+        });
+
+        assert_eq!(found, [[[false; 3]; 2]; 3]);
     }
 
     /// Whether each way to give `name` the value `text` finds a credential.

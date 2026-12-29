@@ -186,6 +186,7 @@ fn an_opencode_file_is_read_too() {
              [servers.notes.env]\nKEY = \"${secret:notes_key}\"\n"
                 .to_owned(),
             format!("Skipped wiki: it is disabled\n\
+             Stays plain text in notes: args \"x\", \"notes\"\n\
              Not set yet: {} secret set notes_key\n\
              Look for credentials left in the servers added to servers.toml.\n", home.toolweir())
         )
@@ -408,7 +409,9 @@ X-Org = "12345"
     );
     assert_eq!(
         stderr(&out),
-        "Stored secret local_api_key\n\
+        "Stays plain text in local: args \"--max-tokens\", \"512\", \"--auth=Bearer false\", \"--token\", \"true\", \"--password\"; env API_TOKEN, AUTH_ENABLED, MAX_TOKENS, TOKENIZERS_PARALLELISM\n\
+         Stays plain text in remote: headers X-MCP-Readonly, X-Mode, X-Org; query max_tokens, token\n\
+         Stored secret local_api_key\n\
          Stored secret local_password\n\
          Stored secret remote_x_api_key\n\
          Look for credentials left in the servers added to servers.toml.\n\
@@ -476,6 +479,20 @@ fn settings_named_after_credentials_and_plain_headers_stay_text() {
         .execute("const issues = { mode: 'full', log: 'info' }; return 3600 + 4096;");
 
     assert_eq!(answer["result"], json!(7696), "{answer}");
+    assert_eq!(
+        stderr(&applied),
+        format!(
+            "Stays plain text in local: env KEY_VERSION, MAX_TOKEN, SSH_KEY_BITS, TOKEN_EXPIRES_IN, USE_API_KEY\n\
+             Stays plain text in remote: headers X-Log, X-MCP-Toolsets, X-Mode\n\
+             Stored secret local_api_key\n\
+             Stored secret remote_authorization\n\
+             Stored secret remote_x_trace\n\
+             Not set yet: {} secret set org\n\
+             Look for credentials left in the servers added to servers.toml.\n\
+             The imported file still holds the values of the stored secrets.\n",
+            home.toolweir()
+        )
+    );
     assert_eq!(
         (stderr(&preview), servers(&home)),
         (

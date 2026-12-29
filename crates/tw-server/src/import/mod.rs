@@ -103,6 +103,11 @@ pub(crate) fn import(
     for (server, keys) in &plan.left_out {
         note(&escape_control(&format!("Left out of {server}: {keys}")));
     }
+    for (server, values) in &plan.plain {
+        note(&escape_control(&format!(
+            "Stays plain text in {server}: {values}"
+        )));
+    }
     if is_applied {
         for (name, value) in &plan.secrets.values {
             vault.set_secret(name, value)?;
@@ -116,11 +121,6 @@ pub(crate) fn import(
         }
     } else {
         print!("{}", escape_keeping_layout(&added));
-        for (server, values) in &plan.plain {
-            note(&escape_control(&format!(
-                "Stays plain text in {server}: {values}"
-            )));
-        }
         for name in plan.secrets.values.keys() {
             note(&format!("Would store secret {name}"));
         }
