@@ -175,7 +175,7 @@ validated_string!(
     validate_identifier
 );
 validated_string!(
-    /// What `tw.signal(name)` waits for and `tw signal` sends.
+    /// What `tw.signal(name)` waits for and `toolweir signal` sends.
     SignalName,
     "signal name",
     validate_token

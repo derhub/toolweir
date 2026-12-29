@@ -371,7 +371,7 @@ async fn unknown_compensator_is_never_sent_again() {
             }),
             format!(
                 "run {run} cannot be rolled back: whether c-2 (fake.make_thing) was compensated is \
-                 unknown; settle it first with tw resolve {by} c-2 done|not-done"
+                 unknown; settle it first with toolweir resolve {by} c-2 done|not-done"
             ),
             Some(EffectState::Compensated),
             compensated(&["c-1"]),
@@ -425,7 +425,7 @@ async fn rollback_that_cannot_reverse_every_write_sends_nothing() {
                 ),
                 format!(
                     "run {unknown} cannot be rolled back: the outcome of c-2 (fake.die_after_read) \
-                     is unknown; settle it first with tw resolve {unknown} <call> done|not-done"
+                     is unknown; settle it first with toolweir resolve {unknown} <call> done|not-done"
                 ),
             ],
             true,
@@ -724,7 +724,7 @@ async fn run_with_a_stuck_write_is_not_forked() {
         forked.unwrap_err().to_string(),
         format!(
             "run {run} cannot be forked: the compensation of c-2 (fake.make_thing) is stuck; \
-             settle it first with tw rollback {run}"
+             settle it first with toolweir rollback {run}"
         )
     );
 }

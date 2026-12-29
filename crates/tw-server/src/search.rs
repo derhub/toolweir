@@ -1,6 +1,4 @@
-//! Full-text search over the upstream tools an agent may call. Ranking and query rules
-//! are adapted from the legacy `src/store/index.rs`, signatures from
-//! `src/upstream/signature.rs`.
+//! Full-text search over the upstream tools an agent may call.
 
 use rusqlite::{Connection, Row, params};
 use serde::Serialize;

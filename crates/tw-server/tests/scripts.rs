@@ -40,7 +40,7 @@ fn ask(mcp: &mut Mcp, tool: &str, args: Value) -> Value {
 }
 
 /// Starts `pay`, does `meanwhile` while it waits between its writes, then lets it go on: the
-/// first line `tw resume` prints, without the run id, and what was sent.
+/// first line `toolweir resume` prints, without the run id, and what was sent.
 fn pay_and(meanwhile: impl FnOnce(&Home)) -> (String, Vec<String>) {
     let home = Home::fake("");
     review(&home, "pay", PAY, GRANT);
@@ -111,7 +111,7 @@ fn only_an_answer_on_a_terminal_records_a_review() {
     assert_eq!(
         stderr(&piped),
         format!(
-            "\n--- tw approval request ---\nApprove the script pay?\n\
+            "\n--- toolweir approval request ---\nApprove the script pay?\n\
              Any agent may then run exactly this text, with any input it chooses. The granted calls are sent without asking you, with whatever arguments the script makes of that input.\n\
              Description: About pay.\nText hash: {hash}\n\
              Grant: fake.write_once schema={schema} undo={{\"tool\":\"undo_thing\",\"args\":{{}}}}\n\
@@ -237,7 +237,7 @@ fn reviews_are_listed_shown_and_withdrawn() {
             format!("{line}Description: About one.\nText hash: {text_hash}\nText:\nreturn 1;\n\n"),
             "withdrawn name=one\n".to_owned(),
             Some(1),
-            "tw: one has no review\n".to_owned()
+            "toolweir: one has no review\n".to_owned()
         )
     );
 }
@@ -255,7 +255,7 @@ fn a_text_holding_a_secret_value_is_not_reviewed() {
     assert_eq!(
         (stderr(&refused), stdout(&home.tw(&["scripts", "list"]))),
         (
-            "tw: the script lines hold the value of secret bank; pass {\"$secret\": \"bank\"} instead\n"
+            "toolweir: the script lines hold the value of secret bank; pass {\"$secret\": \"bank\"} instead\n"
                 .to_owned(),
             String::new()
         )

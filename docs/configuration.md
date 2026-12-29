@@ -16,8 +16,6 @@ The config directory is `~/.config/toolweir/` on Linux and `~/Library/Applicatio
 `-- toolweir.db          # Local search index, call-sequence telemetry, durable workflow runs and step journal
 ```
 
-Starter templates: [examples/config.toml](../examples/config.toml) and [examples/env.schema.example](../examples/env.schema.example) (copy to `.env.schema` in the config directory).
-
 ## Upstream Servers
 
 Configure upstream MCP servers under `[servers.<name>]` in `config.toml`. Server names must match `^[a-z][a-z0-9_]{0,63}$` so they map cleanly to `mcp.<server>.<tool>(args)`.

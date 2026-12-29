@@ -112,7 +112,7 @@ fn bind_of_unset_secret_names_it() {
 
     assert_eq!(
         err.to_string(),
-        "secret github is not set; run tw secret set github"
+        "secret github is not set; run toolweir secret set github"
     );
 }
 

@@ -1,4 +1,4 @@
-//! `tw oauth login`.
+//! `toolweir oauth login`.
 
 use std::io::IsTerminal;
 use std::process::{Command, ExitCode, Stdio};

@@ -271,7 +271,7 @@ async fn unset_secret_is_not_sent() {
     assert_eq!(
         (reason, not_sent, fx.call_log()),
         (
-            "secret binding failed, nothing was sent: secret github is not set; run tw secret set github"
+            "secret binding failed, nothing was sent: secret github is not set; run toolweir secret set github"
                 .to_owned(),
             1,
             Vec::<String>::new()

@@ -180,7 +180,9 @@ fn running(gateway: &Gateway, run: &RunId, dry_run: bool) -> ExecuteResult {
         result: None,
         error: None,
         waiting_for: None,
-        next: Some("A tw process is running it now. Ask again later with the same run.".to_owned()),
+        next: Some(
+            "A toolweir process is running it now. Ask again later with the same run.".to_owned(),
+        ),
         writes: writes_so_far(gateway, run),
         dry_run,
     }
@@ -188,7 +190,7 @@ fn running(gateway: &Gateway, run: &RunId, dry_run: bool) -> ExecuteResult {
 
 fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError, dry_run: bool) -> ExecuteResult {
     let next = format!(
-        "Do not execute the script again: that would repeat the writes it sent. Ask the user to run: tw resume {run}"
+        "Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"
     );
     ExecuteResult {
         status: "interrupted",
@@ -206,7 +208,9 @@ fn writes_so_far(gateway: &Gateway, run: &RunId) -> Option<Vec<Write>> {
     match gateway.store().read_run(run) {
         Ok(events) => Some(runs::writes(&events)),
         Err(err) => {
-            note(&format!("tw: cannot read the writes of run {run}: {err}"));
+            note(&format!(
+                "toolweir: cannot read the writes of run {run}: {err}"
+            ));
             None
         }
     }
@@ -231,13 +235,13 @@ pub(crate) fn note_signals_left(gateway: &Gateway, parent: &RunId, fork: &RunId)
         Ok(left) => left,
         Err(err) => {
             return note(&format!(
-                "tw: cannot read the signals run {parent} did not take: {err}"
+                "toolweir: cannot read the signals run {parent} did not take: {err}"
             ));
         }
     };
     for (id, name) in left {
         note(&format!(
-            "Signal {id} ({name}) was sent to {parent}, which did not take it, and does not go to the fork. Send it again with: tw signal {fork} {name} <json>"
+            "Signal {id} ({name}) was sent to {parent}, which did not take it, and does not go to the fork. Send it again with: toolweir signal {fork} {name} <json>"
         ));
     }
 }
@@ -274,30 +278,34 @@ pub(crate) fn print(report: &Report) -> ExitCode {
         }
         End::Suspended(Waiting::Approval(call)) => {
             println!("{status} run={run} call={call}");
-            eprintln!("Decide with: tw approve {run} {call}, or tw deny {run} {call}");
+            eprintln!("Decide with: toolweir approve {run} {call}, or toolweir deny {run} {call}");
             ExitCode::SUCCESS
         }
         End::Suspended(Waiting::Resolution(call)) => {
             println!("{status} run={run} call={call}");
             eprintln!(
-                "This call may have been applied. Check it, then run: tw resolve {run} {call} done|not-done\nWith done, --result <json> gives the script the result it had."
+                "This call may have been applied. Check it, then run: toolweir resolve {run} {call} done|not-done\nWith done, --result <json> gives the script the result it had."
             );
             ExitCode::from(EXIT_UNKNOWN)
         }
         End::Suspended(Waiting::Timer { wake_at, .. }) => {
             println!("{status} run={run} wake_at={}", rfc3339(*wake_at));
-            eprintln!("It goes on by itself while a tw mcp runs, or then with: tw resume {run}");
+            eprintln!(
+                "It goes on by itself while a toolweir mcp runs, or then with: toolweir resume {run}"
+            );
             ExitCode::SUCCESS
         }
         End::Suspended(Waiting::Signal { name, wake_at, .. }) => {
             let until = wake_at.map_or_else(String::new, |at| format!(" wake_at={}", rfc3339(at)));
             println!("{status} run={run} signal={name}{until}");
-            eprintln!("Send it with: tw signal {run} {name} <json>");
+            eprintln!("Send it with: toolweir signal {run} {name} <json>");
             ExitCode::SUCCESS
         }
         End::Suspended(Waiting::Auth { server, .. }) => {
             println!("{status} run={run} server={server}");
-            eprintln!("Log in with: tw oauth login {server}, then run: tw resume {run}");
+            eprintln!(
+                "Log in with: toolweir oauth login {server}, then run: toolweir resume {run}"
+            );
             ExitCode::SUCCESS
         }
     }

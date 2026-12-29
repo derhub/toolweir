@@ -1,4 +1,4 @@
-//! `tw scripts`: the scripts `tw.run` may start and the skills `search` lists. A review is
+//! `toolweir scripts`: the scripts `tw.run` may start and the skills `search` lists. A review is
 //! recorded only by an answer typed on a terminal. No option stands in for it, and no MCP tool
 //! reaches this command.
 
@@ -19,7 +19,8 @@ use crate::cli::{escape_control, escape_keeping_layout, refuse_plaintext_secrets
 /// Largest skill text; an agent reads all of it at once.
 const MAX_SKILL: usize = 64 << 10;
 
-pub(crate) async fn review(gateway: &Gateway, path: &Path) -> anyhow::Result<ExitCode> {
+/// The manifest at `path` and the text of the script or skill it names.
+pub(crate) fn read(path: &Path) -> anyhow::Result<(Manifest, String)> {
     let read = |path: &Path| {
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
     };
@@ -28,6 +29,11 @@ pub(crate) async fn review(gateway: &Gateway, path: &Path) -> anyhow::Result<Exi
     if manifest.kind == ReviewKind::Skill && source.len() > MAX_SKILL {
         bail!("the skill is longer than 64 KiB");
     }
+    Ok((manifest, source))
+}
+
+pub(crate) async fn review(gateway: &Gateway, path: &Path) -> anyhow::Result<ExitCode> {
+    let (manifest, source) = read(path)?;
     refuse_plaintext_secrets(gateway, "script lines", &Value::from(source.as_str()))?;
     let review = gateway.draft_review(&manifest, &source).await?;
     // Stored and shown to agents as well.

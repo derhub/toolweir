@@ -25,11 +25,12 @@ use tw_policy::ReviewKind;
 use tw_sandbox::{Sandbox, SandboxError};
 
 use crate::cli::{
-    Paths, escape_control, note, open_gateway, read_optional, refuse_plaintext_secrets,
+    self, Paths, escape_control, note, open_gateway, read_optional, refuse_plaintext_secrets,
 };
+use crate::http::Front;
+use crate::script;
 use crate::search::{Hit, Index, ReviewHit, search_reviews};
 use crate::wake::{Scheduler, Wakes};
-use crate::{http, script};
 
 /// How long a listing of the upstream servers is reused.
 const CATALOG_TTL: Duration = Duration::from_secs(60);
@@ -42,7 +43,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// Answers for work whose thread panicked. The sandbox catches a panic of a started run and
 /// names it; what is left here is a panic outside of that.
 const SEARCH_LOST: &str = "the search ended unexpectedly";
-const RUN_LOST: &str = "the run ended unexpectedly. Do not execute the script again: that would repeat the writes it sent. Ask the user to find the run with tw runs list and continue it with: tw resume <run>";
+const RECOVERY_LOST: &str = "settling the calls an earlier process left ended unexpectedly";
+const RUN_LOST: &str = "the run ended unexpectedly. Do not execute the script again: that would repeat the writes it sent. Ask the user to find the run with toolweir runs list and continue it with: toolweir resume <run>";
 
 const INSTRUCTIONS: &str = "Use `search` to find upstream tools and their call signatures, then `execute` one JavaScript program that calls them with tw.call. `search` also lists scripts and skills the user reviewed: prefer a reviewed script that does the job, since its granted calls need no approval.";
 const EXECUTE: &str = "Run JavaScript as the body of an async function; `return` a JSON value. \
@@ -50,7 +52,7 @@ Available: await tw.call(\"server.tool\", args, { step? }), tw.read(server, uri)
 tw.prompt(server, name, args), tw.fs.read(root, path) and tw.fs.write(root, path, text, { step? }) for \
 text files in the roots the user's policy names, tw.secret(name) as an argument value, console.log, \
 tw.sleep(ms), and tw.signal(name, { timeoutMs? }), which gives the JSON payload the user sends with \
-`tw signal <run> <name> <json>`, or undefined after the timeout. await tw.run(name, input) runs a \
+`toolweir signal <run> <name> <json>`, or undefined after the timeout. await tw.run(name, input) runs a \
 script the user reviewed, which sees `input`, and gives what it returns; step labels are shared by the \
 whole run, so running a script twice repeats its labels. There is no other I/O. An integer beyond \
 2^53 - 1 in a result, a signal or `input` is a string of its digits: pass it on as it is. One over 64 bits \
@@ -59,10 +61,10 @@ that range is refused in arguments and in what you return, so write such an id a
 text rounds it as in any JavaScript. Failed calls throw: \
 ToolError (.result holds the reply), ToolDenied, NotSent, DuplicateBlocked, and ScriptError when a \
 reviewed script threw. The answer has the run id and a status. For awaiting_approval ask the \
-user to run `tw approve <run> <call>`, for needs_resolution `tw resolve <run> <call> done|not-done`; \
+user to run `toolweir approve <run> <call>`, for needs_resolution `toolweir resolve <run> <call> done|not-done`; \
 the script then continues where it stopped, so do not execute it again. For needs_auth ask the user to \
-run `tw oauth login <waitingFor.login>`, then pass { run }. For interrupted ask the \
-user to run the `tw resume <run>` it names; executing again would repeat the writes. \
+run `toolweir oauth login <waitingFor.login>`, then pass { run }. For interrupted ask the \
+user to run the `toolweir resume <run>` it names; executing again would repeat the writes. \
 sleeping and awaiting_signal are not errors: the run goes on by itself at waitingFor.wakeAt or once the \
 signal is sent. Pass { script, input? } instead of { code } to run one reviewed script, or { run } to get what became of a run, or to continue one that can go on. \
 With dryRun: true reads are sent and writes are not: `writes` lists each write that would have been \
@@ -160,7 +162,7 @@ impl Indexed {
     fn new(catalog: &Catalog, config: [String; 2]) -> Result<Self> {
         for (server, reason) in &catalog.unavailable {
             let reason = escape_control(reason);
-            note(&format!("tw: cannot list {server}: {reason}"));
+            note(&format!("toolweir: cannot list {server}: {reason}"));
         }
         let unavailable = catalog.unavailable.iter();
         Ok(Self {
@@ -211,15 +213,18 @@ pub(crate) struct Server {
     indexed: Arc<Mutex<Option<Indexed>>>,
     runs: Arc<Semaphore>,
     wakes: Wakes,
-    /// Set when the server stops; no run is woken from then on.
+    /// Set when the server stops; no run is woken and no lost call settled from then on.
     stopping: Arc<AtomicBool>,
 }
 
-/// Serves until the client disconnects (stdio) or a shutdown signal arrives (HTTP).
+/// Serves until the client disconnects (stdio) or a shutdown signal arrives (HTTP), once the
+/// calls an earlier process left are settled. Over HTTP it says so meanwhile, and a shutdown
+/// signal then waits for the call being settled: one that is cut off may stay unknown for good.
 pub(crate) async fn serve(
     paths: Paths,
     http: Option<SocketAddr>,
     allow_non_loopback: bool,
+    daemon_id: Option<String>,
 ) -> Result<()> {
     let server = Server {
         paths,
@@ -229,29 +234,42 @@ pub(crate) async fn serve(
         wakes: Wakes::default(),
         stopping: Arc::default(),
     };
+    let front = match http {
+        Some(addr) => {
+            let token = std::env::var(HTTP_TOKEN_ENV).ok();
+            let mut front = Front::bind(addr, allow_non_loopback, token, daemon_id).await?;
+            if front.wait_for(server.recover(), &server.stopping).await? {
+                return Ok(());
+            }
+            Some(front)
+        }
+        None => {
+            server.recover().await?;
+            None
+        }
+    };
     let scheduler = {
         let server = server.clone();
         let (server_paths, wakes) = (server.paths.clone(), server.wakes.clone());
         let wake = move |run| server.clone().wake(run);
         Scheduler::start(server_paths, wakes, wake)?
     };
-    let served = match http {
-        Some(addr) => {
-            let token = std::env::var(HTTP_TOKEN_ENV).ok();
-            http::serve(addr, allow_non_loopback, token, server.clone()).await
-        }
+    let served = match front {
+        Some(front) => front.serve(server.clone()).await,
         None => serve_stdio(server.clone()).await,
     };
     server.stopping.store(true, Ordering::Relaxed);
     scheduler.stop();
     let idle = server.runs.acquire_many(MAX_RUNS);
     if tokio::time::timeout(SHUTDOWN_GRACE, idle).await.is_err() {
-        note("tw: stopping while scripts still run; continue them with tw resume <run>");
+        note(
+            "toolweir: stopping while scripts still run; continue them with toolweir resume <run>",
+        );
     }
     served
 }
 
-async fn serve_stdio(server: Server) -> Result<()> {
+pub(crate) async fn serve_stdio(server: impl ServerHandler) -> Result<()> {
     let service = server
         .serve(rmcp::transport::stdio())
         .await
@@ -261,6 +279,17 @@ async fn serve_stdio(server: Server) -> Result<()> {
 }
 
 impl Server {
+    /// Settles what can be of the calls an earlier process left.
+    async fn recover(&self) -> Result<()> {
+        let (paths, stopping) = (self.paths.clone(), Arc::clone(&self.stopping));
+        on_own_thread(None, RECOVERY_LOST, move || async move {
+            let gateway = open_gateway(&paths, false)?.stopping_on(stopping);
+            cli::recover(&gateway).await?;
+            cli::settle_unknowns(&gateway, None).await
+        })
+        .await
+    }
+
     async fn search(&self, args: SearchArgs) -> Result<Value> {
         let paths = self.paths.clone();
         if let Some(name) = args.query.trim().strip_prefix("skill:") {
@@ -352,13 +381,15 @@ impl Server {
             Ok(status) => {
                 self.wakes.succeeded(&run);
                 if let Some(status) = status {
-                    note(&format!("tw: woke run {run}: {status}"));
+                    note(&format!("toolweir: woke run {run}: {status}"));
                 }
             }
             Err(err) => {
                 self.wakes.failed(&run, Instant::now());
                 let err = escape_control(&format!("{err:#}"));
-                note(&format!("tw: cannot wake run {run}, will try again: {err}"));
+                note(&format!(
+                    "toolweir: cannot wake run {run}, will try again: {err}"
+                ));
             }
         }
     }
@@ -391,12 +422,49 @@ where
     finished.await.map_err(|_| anyhow!(lost))?
 }
 
+/// What the server says of itself.
+pub(crate) fn info() -> InitializeResult {
+    let mut info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+        .with_instructions(INSTRUCTIONS);
+    info.server_info = Implementation::new("toolweir", env!("CARGO_PKG_VERSION"));
+    info
+}
+
+pub(crate) fn tools() -> ListToolsResult {
+    ListToolsResult::with_all_items(vec![
+        Tool::new(
+            "search",
+            "Find upstream tools, reviewed scripts and skills by words in their name or description. `server:<name>` narrows to the tools of one server, `skill:<name>` gives the text of a skill; an empty query lists all.",
+            object(json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+                },
+                "additionalProperties": false,
+            })),
+        ),
+        Tool::new(
+            "execute",
+            EXECUTE,
+            object(json!({
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string" },
+                    "script": { "type": "string", "description": "name of a reviewed script to run, instead of code" },
+                    "input": { "type": "object", "description": "what the reviewed script gets as input" },
+                    "run": { "type": "string", "description": "id of an earlier run to go on with, instead of code" },
+                    "dryRun": { "type": "boolean", "default": false },
+                },
+                "additionalProperties": false,
+            })),
+        ),
+    ])
+}
+
 impl ServerHandler for Server {
     fn get_info(&self) -> InitializeResult {
-        let mut info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(INSTRUCTIONS);
-        info.server_info = Implementation::new("tw", env!("CARGO_PKG_VERSION"));
-        info
+        info()
     }
 
     async fn list_tools(
@@ -404,35 +472,7 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![
-            Tool::new(
-                "search",
-                "Find upstream tools, reviewed scripts and skills by words in their name or description. `server:<name>` narrows to the tools of one server, `skill:<name>` gives the text of a skill; an empty query lists all.",
-                object(json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
-                    },
-                    "additionalProperties": false,
-                })),
-            ),
-            Tool::new(
-                "execute",
-                EXECUTE,
-                object(json!({
-                    "type": "object",
-                    "properties": {
-                        "code": { "type": "string" },
-                        "script": { "type": "string", "description": "name of a reviewed script to run, instead of code" },
-                        "input": { "type": "object", "description": "what the reviewed script gets as input" },
-                        "run": { "type": "string", "description": "id of an earlier run to go on with, instead of code" },
-                        "dryRun": { "type": "boolean", "default": false },
-                    },
-                    "additionalProperties": false,
-                })),
-            ),
-        ]))
+        Ok(tools())
     }
 
     async fn call_tool(
@@ -493,7 +533,7 @@ mod tests {
 
         assert_eq!(
             answer,
-            "the run ended unexpectedly. Do not execute the script again: that would repeat the writes it sent. Ask the user to find the run with tw runs list and continue it with: tw resume <run>"
+            "the run ended unexpectedly. Do not execute the script again: that would repeat the writes it sent. Ask the user to find the run with toolweir runs list and continue it with: toolweir resume <run>"
         );
     }
 }

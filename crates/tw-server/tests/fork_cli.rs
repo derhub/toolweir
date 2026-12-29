@@ -47,13 +47,13 @@ fn fork_refuses_unknown_and_missing_disposition() {
         (
             Some(1),
             format!(
-                "tw: run {undecided} cannot be forked: say what to do with c-2 (fake.write_once), \
+                "toolweir: run {undecided} cannot be forked: say what to do with c-2 (fake.write_once), \
                  sent after the fork point: --keep or --rerun\n"
             ),
             Some(1),
             format!(
-                "tw: run {unknown} cannot be forked: the outcome of c-2 (fake.die_after_read, step \
-                 \"charge\") is unknown; settle it first with tw resolve {unknown} <call> done|not-done\n"
+                "toolweir: run {unknown} cannot be forked: the outcome of c-2 (fake.die_after_read, step \
+                 \"charge\") is unknown; settle it first with toolweir resolve {unknown} <call> done|not-done\n"
             ),
             2,
             sent,
@@ -163,8 +163,8 @@ fn fork_does_not_resend_the_unknown_write_it_decides_about() {
             (
                 Some(1),
                 format!(
-                    "tw: run {run} cannot be forked: the outcome of c-2 (fake.undo_thing) is \
-                     unknown; settle it first with tw resolve {run} <call> done|not-done\n"
+                    "toolweir: run {run} cannot be forked: the outcome of c-2 (fake.undo_thing) is \
+                     unknown; settle it first with toolweir resolve {run} <call> done|not-done\n"
                 ),
                 sent,
             ),

@@ -1,18 +1,21 @@
 //! `servers.toml`: one `[servers.<name>]` table per upstream. Unknown keys, and keys of
 //! the other transport, are refused, so a typo never silently drops a limit.
 //!
-//! What a query value in `url` costs is said at [`HttpServer::url`].
+//! What a query value in `url` costs is said at [`HttpServer::url`]. Values of `env` and
+//! `headers`, `args`, and query values of `url` may hold `${secret:<name>}`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tw_model::ServerName;
+use tw_model::{SecretName, ServerName};
+use tw_secrets::Vault;
 use url::{Host, Url};
 
+use crate::reference::{self, Filled};
 use crate::transport::child_env;
 
 #[derive(Debug, Error)]
@@ -126,7 +129,7 @@ impl HttpServer {
     }
 }
 
-/// `[servers.<name>.oauth]`: what `tw oauth login` does not find out by itself.
+/// `[servers.<name>.oauth]`: what `toolweir oauth login` does not find out by itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthConfig {
@@ -154,6 +157,8 @@ pub struct ServerConfig {
     pub max_calls_per_minute: u32,
     /// Bounds connect and each `tools/call`; a call past it is `Unknown(Timeout)`.
     pub call_timeout_ms: u64,
+    /// What its references stood for, once bound.
+    filled: Filled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -220,6 +225,7 @@ impl TryFrom<ServerTable> for ServerConfig {
                 })
             }
         };
+        check_references(&endpoint)?;
         Ok(Self {
             endpoint,
             max_retries: table.max_retries,
@@ -228,6 +234,7 @@ impl TryFrom<ServerTable> for ServerConfig {
             circuit_breaker_cooldown_ms: table.circuit_breaker_cooldown_ms,
             max_calls_per_minute: table.max_calls_per_minute,
             call_timeout_ms: table.call_timeout_ms,
+            filled: Filled::default(),
         })
     }
 }
@@ -241,8 +248,51 @@ fn refuse_foreign(transport: &str, keys: [(&str, bool); 3]) -> Result<(), String
     }
 }
 
+/// Refuses a malformed reference, and one where nothing puts the value in its place.
+fn check_references(endpoint: &Endpoint) -> Result<(), String> {
+    let elsewhere = match endpoint {
+        Endpoint::Stdio(server) => reference::is_in(&server.command).then_some("command"),
+        Endpoint::Http(server) => {
+            let client = server.oauth.client_id.iter();
+            let mut oauth = client.chain(&server.oauth.scopes);
+            oauth.any(|text| reference::is_in(text)).then_some("oauth")
+        }
+    };
+    if let Some(key) = elsewhere {
+        return Err(format!("`{key}` cannot refer to a secret"));
+    }
+    for text in referring(endpoint) {
+        reference::names(text)?;
+    }
+    Ok(())
+}
+
+/// The texts of `endpoint` in which a reference is replaced.
+fn referring(endpoint: &Endpoint) -> Vec<&str> {
+    match endpoint {
+        Endpoint::Stdio(server) => {
+            let texts = server.args.iter().chain(server.env.values());
+            texts.map(String::as_str).collect()
+        }
+        Endpoint::Http(server) => {
+            let headers = server.headers.values().map(String::as_str);
+            headers.chain(server.url.query()).collect()
+        }
+    }
+}
+
 /// Credentials go to it, so it is https, or a loopback host.
 fn server_url(text: &str) -> Result<Url, String> {
+    // Looked for in the text: parsing encodes the braces outside of the query.
+    let (before, query) = text.split_once('?').unwrap_or((text, ""));
+    let (query, fragment) = query.split_once('#').unwrap_or((query, ""));
+    let mut names = query.split('&').map(|pair| pair.split('=').next());
+    if reference::is_in(before)
+        || reference::is_in(fragment)
+        || names.any(|name| name.is_some_and(reference::is_in))
+    {
+        return Err("`url` can refer to a secret only in the values of its query".to_owned());
+    }
     let url = Url::parse(text).map_err(|err| format!("`url` is not a URL: {err}"))?;
     if !is_https(&url) && !is_loopback(&url) {
         return Err("`url` must be https, or http to a loopback host".to_owned());
@@ -268,19 +318,24 @@ fn checked_headers(headers: BTreeMap<String, String>) -> Result<BTreeMap<String,
         let parsed = HeaderName::try_from(name.as_str())
             .map_err(|_| "a key of `headers` is not a header name")?;
         if let Some(reserved) = RESERVED.into_iter().find(|it| *it == parsed.as_str()) {
-            return Err(format!("header `{reserved}` is set by tw"));
+            return Err(format!("header `{reserved}` is set by toolweir"));
         }
         if parsed.as_str().starts_with("mcp-") {
-            return Err("headers that start with `mcp-` are set by tw".to_owned());
+            return Err("headers that start with `mcp-` are set by toolweir".to_owned());
         }
-        if HeaderValue::try_from(value.as_str()).is_err() {
-            return Err("a value in `headers` cannot be sent".to_owned());
-        }
+        check_header_value(&value)?;
         if checked.insert(parsed.as_str().to_owned(), value).is_some() {
             return Err("a header is set twice".to_owned());
         }
     }
     Ok(checked)
+}
+
+fn check_header_value(value: &str) -> Result<(), String> {
+    match HeaderValue::try_from(value) {
+        Ok(_) => Ok(()),
+        Err(_) => Err("a value in `headers` cannot be sent".to_owned()),
+    }
 }
 
 pub(crate) fn is_https(url: &Url) -> bool {
@@ -303,7 +358,7 @@ pub(crate) fn has_userinfo(url: &Url) -> bool {
 }
 
 impl ServerConfig {
-    /// Whether `tw oauth login` can make a login that a connection then uses.
+    /// Whether `toolweir oauth login` can make a login that a connection then uses.
     pub fn takes_login(&self) -> bool {
         matches!(&self.endpoint, Endpoint::Http(server) if !server.sets_authorization())
     }
@@ -312,13 +367,58 @@ impl ServerConfig {
         Duration::from_millis(self.call_timeout_ms)
     }
 
+    /// The secrets it refers to.
+    pub(crate) fn secret_names(&self) -> BTreeSet<SecretName> {
+        // Parsing refused every malformed reference.
+        let names = referring(&self.endpoint).into_iter();
+        names
+            .filter_map(|text| reference::names(text).ok())
+            .flatten()
+            .collect()
+    }
+
+    /// This server with the vault's values in place of its references.
+    pub(crate) fn bind(&self, vault: &Vault) -> Result<Self, String> {
+        let mut filled = Filled::default();
+        let mut bound = self.clone();
+        match &mut bound.endpoint {
+            Endpoint::Stdio(server) => {
+                for text in server.args.iter_mut().chain(server.env.values_mut()) {
+                    *text = filled.fill(text, vault, str::to_owned)?;
+                }
+            }
+            Endpoint::Http(server) => {
+                for value in server.headers.values_mut() {
+                    *value = filled.fill(value, vault, str::to_owned)?;
+                    check_header_value(value)?;
+                }
+                let query = server.url.query().filter(|query| reference::is_in(query));
+                if let Some(query) = query.map(str::to_owned) {
+                    let query = filled.fill(&query, vault, reference::query_encoded)?;
+                    server.url.set_query(Some(&query));
+                }
+            }
+        }
+        bound.filled = filled;
+        Ok(bound)
+    }
+
+    /// The values [`Self::bind`] put in.
+    pub(crate) fn bound_values(&self) -> impl Iterator<Item = &str> {
+        self.filled.values.iter().map(|value| value.expose())
+    }
+
     /// What selects the program and the account a request reaches. Limits and timeouts do
     /// not, so changing them leaves it as it was. Holds credentials.
     ///
     /// Of a child: the command, and the environment and working directory it gets from this
     /// process when started now, but not the files it reads; `None` when the working
     /// directory cannot be read. Over HTTP: the URL, the headers, and the id of the `login`.
+    /// `None` also when a proxy puts in a value this process does not know.
     pub(crate) fn identity(&self, login: Option<&str>) -> Option<Value> {
+        if self.filled.has_placeholder {
+            return None;
+        }
         let server = match &self.endpoint {
             Endpoint::Stdio(server) => server,
             Endpoint::Http(server) => {
@@ -349,10 +449,12 @@ impl ServerConfig {
 
     /// Configured values that may be credentials; scrubbed from error text.
     pub(crate) fn sensitive_values(&self) -> Vec<String> {
-        match &self.endpoint {
+        let mut values = match &self.endpoint {
             Endpoint::Stdio(server) => server.env.values().cloned().collect(),
             Endpoint::Http(server) => server.credentials(),
-        }
+        };
+        values.extend(self.bound_values().map(str::to_owned));
+        values
     }
 }
 
@@ -439,7 +541,7 @@ mod tests {
             &format!("line 3: unknown field, expected one of {table_keys}"),
             &format!("line 3: unknown field, expected one of {table_keys}"),
             "line 1: a key of `headers` is not a header name",
-            "line 1: headers that start with `mcp-` are set by tw",
+            "line 1: headers that start with `mcp-` are set by toolweir",
             "line 1: a value in `headers` cannot be sent",
             "line 1: a header is set twice",
             "line 3: unknown variant, expected `stdio` or `http`",
@@ -478,6 +580,41 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_is_referred_to_only_where_its_value_is_put_in() {
+        let malformed = "line 1: a secret is referred to as ${secret:<name>}";
+        let outside = "line 1: `url` can refer to a secret only in the values of its query";
+        let refused = [
+            ("url = \"https://${secret:a}.example/\"", outside),
+            ("url = \"https://mcp.example/${secret:a}\"", outside),
+            ("url = \"https://mcp.example/?${secret:a}=b\"", outside),
+            ("url = \"https://mcp.example/?a=b#${secret:a}\"", outside),
+            (
+                "url = \"https://mcp.example/?a=${secret:s3cret-}\"",
+                malformed,
+            ),
+            (
+                "url = \"https://mcp.example/\"\nheaders = { x = \"${secret:S3cret}\" }",
+                malformed,
+            ),
+            (
+                "url = \"https://mcp.example/\"\noauth = { client_id = \"${secret:a}\" }",
+                "line 1: `oauth` cannot refer to a secret",
+            ),
+        ];
+        let command = "[servers.s]\ntransport = \"stdio\"\ncommand = \"${secret:a}\"";
+
+        let got = refused.map(|(keys, _)| http(keys).unwrap_err());
+        let in_command = ServersFile::parse(command).unwrap_err().to_string();
+
+        let expected = refused.map(|(_, error)| format!("invalid servers file: {error}"));
+        assert_eq!(got, expected);
+        assert_eq!(
+            in_command,
+            "invalid servers file: line 1: `command` cannot refer to a secret"
+        );
+    }
+
+    #[test]
     fn unsafe_or_foreign_http_keys_are_refused() {
         let refused = [
             ("", "missing field `url`"),
@@ -495,7 +632,7 @@ mod tests {
             ),
             (
                 "url = \"https://mcp.example/\"\nheaders = { Mcp-Session-Id = \"x\" }",
-                "headers that start with `mcp-` are set by tw",
+                "headers that start with `mcp-` are set by toolweir",
             ),
             (
                 "url = \"https://mcp.example/\"\nheaders = { a = \"1\", A = \"2\" }",

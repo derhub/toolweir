@@ -24,7 +24,7 @@ pub enum SendError {
     NotSent(String),
     /// The server wants a login that is missing, expired, or refused; the `tools/call`
     /// request was not written.
-    #[error("upstream server {0} needs a login; run tw oauth login {0}")]
+    #[error("upstream server {0} needs a login; run toolweir oauth login {0}")]
     NeedsAuth(ServerName),
     /// The request may have reached the server; its outcome is not known.
     #[error("outcome unknown ({cause:?}): {detail}")]
@@ -35,7 +35,7 @@ pub enum SendError {
 pub enum ListError {
     #[error("listing tools failed: {0}")]
     Failed(String),
-    #[error("upstream server {0} needs a login; run tw oauth login {0}")]
+    #[error("upstream server {0} needs a login; run toolweir oauth login {0}")]
     NeedsAuth(ServerName),
 }
 

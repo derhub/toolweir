@@ -8,7 +8,7 @@
 //!   its undo puts that back if the file still holds what the write left.
 //!
 //! A path is resolved under its root through `cap-std`, and only the directory handle that
-//! gave is used from there on, so neither `..` nor a symlink leads out. The files tw itself
+//! gave is used from there on, so neither `..` nor a symlink leads out. The files toolweir itself
 //! runs on are refused under every name, because they are compared by identity, and before
 //! they are opened: closing any handle to the open database would drop the locks this process
 //! holds on it. The programs of its servers may be read but not written.
@@ -64,7 +64,7 @@ const SYMLINK: Rule = "fs:symlink";
 /// Most symlinks followed from the last name of a path.
 const MAX_LINKS: usize = 40;
 
-/// What tw itself runs on. Whatever root policy grants, `tw.fs` touches none of it, except
+/// What toolweir itself runs on. Whatever root policy grants, `tw.fs` touches none of it, except
 /// that it may read `programs`.
 #[derive(Debug, Clone, Default)]
 pub struct OwnPaths {
@@ -642,7 +642,7 @@ impl Spot {
         let changed = || "another program changed it meanwhile".to_owned();
         let unreadable = |rule| format!("it can no longer be read ({rule})");
         let there = self.metadata().map_err(unreadable)?;
-        // Another file was not checked to be none of tw's own, so it is not opened.
+        // Another file was not checked to be none of toolweir's own, so it is not opened.
         if there.as_ref().map(id) != old.map(|old| old.id) {
             return Err(changed());
         }
@@ -657,7 +657,7 @@ impl Spot {
 
 /// Resolves `path` under `root`, symlinks included. Its last name may be missing, unless a
 /// symlink led to it. Only directories are opened, never what the last name stands for: that
-/// may be a file of tw itself, or a pipe, which would wait for its other end.
+/// may be a file of toolweir itself, or a pipe, which would wait for its other end.
 fn locate(root: &Path, path: &str) -> Result<Spot, Rule> {
     let root = Dir::open_ambient_dir(root, ambient_authority()).map_err(|_| ROOT_UNAVAILABLE)?;
     let mut path = PathBuf::from(path);

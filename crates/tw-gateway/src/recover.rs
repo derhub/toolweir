@@ -58,6 +58,9 @@ impl Gateway {
         }
         let mut recovered = Vec::new();
         for (call, _) in open.into_iter().filter(|(_, open)| *open) {
+            if self.is_stopping() {
+                break;
+            }
             let crash = Body::Effect(EffectEvent::Unknown {
                 call: call.clone(),
                 cause: UnknownCause::Crash,

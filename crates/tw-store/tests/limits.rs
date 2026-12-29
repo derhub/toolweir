@@ -15,7 +15,7 @@ fn at(ms: i64) -> WallMs {
     WallMs::new(ms)
 }
 
-/// Every step uses its own connection, as separate `tw` processes would.
+/// Every step uses its own connection, as separate `toolweir` processes would.
 #[test]
 fn breaker_opens_across_processes_and_half_opens_after_the_cooldown() {
     let dir = tempfile::tempdir().unwrap();

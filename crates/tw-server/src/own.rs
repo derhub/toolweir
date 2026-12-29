@@ -1,4 +1,4 @@
-//! The paths tw itself runs on, which no script may touch through `tw.fs`.
+//! The paths toolweir itself runs on, which no script may touch through `tw.fs`.
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -15,7 +15,7 @@ pub(crate) fn own_paths(
     servers: &ServersFile,
     varlock: Option<&VarlockSource>,
 ) -> anyhow::Result<OwnPaths> {
-    let mut files = vec![std::env::current_exe().context("cannot tell where tw itself is")?];
+    let mut files = vec![std::env::current_exe().context("cannot tell where toolweir itself is")?];
     let mut env_directories = Vec::new();
     let search = std::env::var_os("PATH").unwrap_or_default();
     if let Some(varlock) = varlock {

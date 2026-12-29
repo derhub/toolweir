@@ -70,7 +70,7 @@ impl Home {
         self.dir.path()
     }
 
-    /// The test build of `tw` keeps its keychain entries here, never in the OS keychain.
+    /// The test build of `toolweir` keeps its keychain entries here, never in the OS keychain.
     pub fn keystore(&self) -> PathBuf {
         self.shared_keystore
             .clone()
@@ -84,7 +84,7 @@ impl Home {
         self
     }
 
-    /// The store, opened with the master key `tw` created in [`Self::keystore`].
+    /// The store, opened with the master key `toolweir` created in [`Self::keystore`].
     pub fn store(&self) -> Store {
         let vault = Vault::new(
             Box::new(FileKeyStore::new(self.keystore())),
@@ -104,7 +104,7 @@ impl Home {
         unkeyed.unlock(&master, &digest).unwrap()
     }
 
-    /// Runs `tw` with `input` on stdin.
+    /// Runs `toolweir` with `input` on stdin.
     pub fn tw_with_stdin(&self, args: &[&str], input: &str) -> Output {
         let mut child = self
             .command_for(args)
@@ -122,7 +122,7 @@ impl Home {
         child.wait_with_output().unwrap()
     }
 
-    /// Runs `tw` with a terminal on stdin where the user types `answer`.
+    /// Runs `toolweir` with a terminal on stdin where the user types `answer`.
     #[cfg(unix)]
     pub fn tw_on_terminal(&self, args: &[&str], answer: &str) -> Output {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -141,7 +141,7 @@ impl Home {
     }
 
     pub fn command_for(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tw"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_toolweir"));
         cmd.args(args)
             .env("TW_HOME", self.dir.path())
             .env("TW_INSECURE_FILE_KEYSTORE", self.keystore())
@@ -213,7 +213,7 @@ impl Home {
         std::fs::write(&path, policy + &entry).unwrap();
     }
 
-    /// `tw mcp <args>` with piped stdio.
+    /// `toolweir mcp <args>` with piped stdio.
     pub fn mcp(&self, args: &[&str], env: &[(&str, &str)]) -> Mcp {
         self.mcp_writing_to(Stdio::piped(), args, env)
     }
@@ -274,7 +274,7 @@ impl Home {
         .unwrap();
     }
 
-    /// The id of the only run `tw runs list` shows.
+    /// The id of the only run `toolweir runs list` shows.
     pub fn only_run(&self) -> String {
         let list = stdout(&self.tw(&["runs", "list"]));
         let runs: Vec<&str> = list.lines().collect();
@@ -282,7 +282,7 @@ impl Home {
         runs[0].split(' ').next().unwrap().to_owned()
     }
 
-    /// Each call line of `tw runs show <run>` without its `call=<id> ` prefix.
+    /// Each call line of `toolweir runs show <run>` without its `call=<id> ` prefix.
     pub fn calls(&self, run: &str) -> Vec<String> {
         let shown = self.tw(&["runs", "show", run]);
         assert!(shown.status.success(), "{}", stderr(&shown));
@@ -318,7 +318,7 @@ impl Home {
     }
 }
 
-/// A `tw mcp` process, killed on drop.
+/// A `toolweir mcp` process, killed on drop.
 pub struct Mcp {
     pub child: Child,
     stdin: Option<ChildStdin>,
@@ -334,7 +334,7 @@ impl Drop for Mcp {
 }
 
 impl Mcp {
-    fn spawn(mut command: Command) -> Self {
+    pub fn spawn(mut command: Command) -> Self {
         let mut child = command.spawn().unwrap();
         Self {
             stdin: child.stdin.take(),
@@ -439,13 +439,27 @@ pub fn field(out: &Output, key: &str) -> String {
 
 pub const WRITE_ARGS: &str = r#"{"n":1}"#;
 
-/// The address in the line a `tw mcp --http` server prints once it listens.
+/// The address in the line a `toolweir mcp --http` server prints once it listens.
 pub fn http_address(line: &str) -> String {
     line.trim()
-        .strip_prefix("tw: serving MCP at http://")
+        .strip_prefix("toolweir: serving MCP at http://")
         .and_then(|rest| rest.strip_suffix("/mcp"))
         .unwrap_or_else(|| panic!("{line}"))
         .to_owned()
+}
+
+/// Status code and body of a GET.
+pub fn get(addr: &str, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    format!("{} {body}", head.split(' ').nth(1).unwrap())
 }
 
 /// Status code of a POST of `initialize`.

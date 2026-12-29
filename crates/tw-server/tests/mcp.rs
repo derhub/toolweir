@@ -268,7 +268,7 @@ fn interrupted_run_answers_with_its_id_and_writes_and_is_not_sent_again_on_resum
             "run": run,
             "status": "interrupted",
             "error": "sqlite error: disk full",
-            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: tw resume {run}"),
+            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"),
             "writes": [
                 { "step": "pay", "tool": "fake.write_once", "state": "done" },
                 { "step": "look", "tool": "fake.read_thing", "state": "intended" },
@@ -420,7 +420,7 @@ fn http_keeps_serving_after_a_failed_accept() {
     assert_eq!(
         (failure.as_str(), post(&addr, &addr, None).as_str()),
         (
-            "tw: cannot accept a connection: Too many open files (os error 24)",
+            "toolweir: cannot accept a connection: Too many open files (os error 24)",
             "200"
         )
     );
@@ -436,7 +436,7 @@ fn http_refuses_an_open_address_without_the_flag() {
         (refused.status.code(), stderr(&refused)),
         (
             Some(1),
-            "tw: refusing to listen on 0.0.0.0:0, which other hosts can reach, without --allow-non-loopback\n"
+            "toolweir: refusing to listen on 0.0.0.0:0, which other hosts can reach, without --allow-non-loopback\n"
                 .to_owned()
         )
     );

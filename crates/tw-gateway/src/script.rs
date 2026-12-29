@@ -169,7 +169,7 @@ impl Gateway {
             return Err(StoreError::UnknownRun(run.clone()).into());
         };
         if events.iter().any(|event| event.v != MODEL_VERSION) {
-            return Err(refuse("another version of tw wrote it"));
+            return Err(refuse("another version of toolweir wrote it"));
         }
         let Body::RunStarted {
             runtime: Some(runtime),

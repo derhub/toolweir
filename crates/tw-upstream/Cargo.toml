@@ -12,8 +12,6 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 http = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset", "system-proxy"] }
-# 3.16 is the version the legacy crate locks; a 3.17 requirement would move the
-# legacy binary's client too.
 rmcp = { version = "3.16", default-features = false, features = [
     "client",
     "transport-child-process",

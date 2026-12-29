@@ -45,7 +45,7 @@ impl Login {
     }
 }
 
-/// The OAuth client tw is to an authorization server.
+/// The OAuth client toolweir is to an authorization server.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct App {
     pub(crate) token_endpoint: String,
@@ -334,7 +334,7 @@ impl Logins<'_> {
     }
 }
 
-/// The login of `server`; one this tw cannot read counts as none.
+/// The login of `server`; one this toolweir cannot read counts as none.
 pub(crate) fn stored(vault: &Vault, server: &ServerName) -> Result<Option<Login>, String> {
     let text = vault.login(server).map_err(|err| err.to_string())?;
     Ok(text.and_then(|text| serde_json::from_str(text.expose()).ok()))

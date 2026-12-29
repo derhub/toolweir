@@ -201,6 +201,9 @@ impl Gateway {
         let unknown = self.store.borrow().unknown_writes()?;
         let mut silent = Silent::new();
         for (run, call) in unknown {
+            if self.is_stopping() {
+                break;
+            }
             if deciding == Some((&run, &call)) {
                 continue;
             }

@@ -1,4 +1,4 @@
-//! Plaintext key store for tests that run the `tw` binary as a child process, where the
+//! Plaintext key store for tests that run the `toolweir` binary as a child process, where the
 //! in-memory mock store cannot persist between runs. Compiled only with
 //! `insecure-file-keystore`.
 

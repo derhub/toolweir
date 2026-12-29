@@ -34,7 +34,7 @@ fn call_with_plaintext_secret_is_refused() {
         ),
         (
             Some(1),
-            "tw: the arguments hold the value of secret github; pass {\"$secret\": \"github\"} instead\n"
+            "toolweir: the arguments hold the value of secret github; pass {\"$secret\": \"github\"} instead\n"
                 .to_owned(),
             Vec::<String>::new(),
             true
@@ -71,7 +71,7 @@ fn secret_value_is_bound_and_not_shown() {
 fn test_build_without_file_keystore_never_reaches_the_keychain() {
     let home = Home::fake("");
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_tw"))
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_toolweir"))
         .args(["runs", "list"])
         .env("TW_HOME", home.path())
         .env_remove("TW_INSECURE_FILE_KEYSTORE")
@@ -82,7 +82,7 @@ fn test_build_without_file_keystore_never_reaches_the_keychain() {
         (out.status.code(), stderr(&out)),
         (
             Some(1),
-            "tw: this tw was built with insecure-file-keystore; set TW_INSECURE_FILE_KEYSTORE\n"
+            "toolweir: this toolweir was built with insecure-file-keystore; set TW_INSECURE_FILE_KEYSTORE\n"
                 .to_owned()
         )
     );
@@ -92,7 +92,7 @@ fn test_build_without_file_keystore_never_reaches_the_keychain() {
 fn short_secret_blocks_calls_by_name_but_not_runs() {
     let home = Home::fake("");
     policy_with_secret(&home);
-    // Written past `tw secret set`, which refuses it, as another tool could.
+    // Written past `toolweir secret set`, which refuses it, as another tool could.
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     std::fs::create_dir_all(home.keystore()).unwrap();
     std::fs::write(
@@ -110,7 +110,7 @@ fn short_secret_blocks_calls_by_name_but_not_runs() {
         (
             Some(0),
             Some(1),
-            "tw: cannot check the arguments against secret github: secret github must be at least 4 bytes, or scrubbing could not find it\n"
+            "toolweir: cannot check the arguments against secret github: secret github must be at least 4 bytes, or scrubbing could not find it\n"
                 .to_owned()
         )
     );

@@ -155,7 +155,7 @@ fn bad_secret_does_not_block_settling_an_open_intent() {
         "after_intent_commit",
         &["call", "fake.read_thing", WRITE_ARGS],
     );
-    // A secret too short to scrub, written past `tw secret set`, which refuses it.
+    // A secret too short to scrub, written past `toolweir secret set`, which refuses it.
     let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
     std::fs::write(
         home.keystore()
@@ -256,7 +256,7 @@ fn a_txt(dir: &tempfile::TempDir) -> String {
     std::fs::read_to_string(dir.path().join("a.txt")).unwrap()
 }
 
-/// Runs `code` on a file `a.txt` that holds "old", crashing at `failpoint`. No `tw` command
+/// Runs `code` on a file `a.txt` that holds "old", crashing at `failpoint`. No `toolweir` command
 /// has seen the run it returns since.
 fn crash_on_a_file(code: &str, failpoint: &str) -> (Home, tempfile::TempDir, String) {
     let home = Home::fake("");
@@ -272,7 +272,7 @@ fn crash_on_a_file(code: &str, failpoint: &str) -> (Home, tempfile::TempDir, Str
 }
 
 /// What the file holds after [`crash_on_a_file`], the names beside it, and the call as the
-/// next `tw` command left it.
+/// next `toolweir` command left it.
 fn crashed_file_call(code: &str, failpoint: &str) -> (String, Vec<String>, Vec<String>) {
     let (home, files, run) = crash_on_a_file(code, failpoint);
     let calls = home.calls(&run);
@@ -333,7 +333,7 @@ fn a_file_write_that_reached_the_file_cannot_be_resolved_as_not_done() {
             Some(1),
             String::new(),
             format!(
-                "recovered run={run} call=c-1 unknown cause=crash\ntw: run {run} call c-1 cannot be resolved as not done: file work/a.txt is as that write was to leave it; resolve it as done\n"
+                "recovered run={run} call=c-1 unknown cause=crash\ntoolweir: run {run} call c-1 cannot be resolved as not done: file work/a.txt is as that write was to leave it; resolve it as done\n"
             )
         )
     );

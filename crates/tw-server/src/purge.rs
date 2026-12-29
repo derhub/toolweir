@@ -1,4 +1,4 @@
-//! `tw purge`, and the purge a serving `tw mcp` makes by itself.
+//! `toolweir purge`, and the purge a serving `toolweir mcp` makes by itself.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -17,12 +17,12 @@ pub(crate) fn run(gateway: &Gateway) -> anyhow::Result<ExitCode> {
     println!("{}", counts(&purged));
     for (run, call) in &purged.held {
         note(&format!(
-            "Run {run} and those it belongs with are kept: call {call} is not settled. Settle it with tw resolve {run} {call} done|not-done, or tw rollback {run}."
+            "Run {run} and those it belongs with are kept: call {call} is not settled. Settle it with toolweir resolve {run} {call} done|not-done, or toolweir rollback {run}."
         ));
     }
     if purged.wal_held {
         note(
-            "Another process is reading the store, so its log file may still hold what was deleted. Run tw purge again later.",
+            "Another process is reading the store, so its log file may still hold what was deleted. Run toolweir purge again later.",
         );
         return Ok(ExitCode::FAILURE);
     }
@@ -54,12 +54,12 @@ impl Schedule {
         let pause = match gateway.purge() {
             Ok(purged) => {
                 if (purged.shredded, purged.events, purged.ledger) != (0, 0, 0) {
-                    note(&format!("tw: {}", counts(&purged)));
+                    note(&format!("toolweir: {}", counts(&purged)));
                 }
                 if purged.wal_held { RETRY } else { DAILY }
             }
             Err(err) => {
-                note(&format!("tw: cannot purge old runs: {err}"));
+                note(&format!("toolweir: cannot purge old runs: {err}"));
                 RETRY
             }
         };

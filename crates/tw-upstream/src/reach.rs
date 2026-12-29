@@ -1,5 +1,5 @@
-//! Which addresses a server may lead tw to with the URLs of its login. One at a public
-//! address may name public addresses only; else it could use tw to reach what only this
+//! Which addresses a server may lead toolweir to with the URLs of its login. One at a public
+//! address may name public addresses only; else it could use toolweir to reach what only this
 //! machine or its network can.
 //!
 //! An IP literal is checked before a request, a host name by what it resolves to for the

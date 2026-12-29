@@ -1,4 +1,4 @@
-//! What a run's events say about it: `tw runs list|show` and the writes `execute`
+//! What a run's events say about it: `toolweir runs list|show` and the writes `execute`
 //! reports.
 
 use std::fmt::{self, Write as _};

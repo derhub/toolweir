@@ -1,4 +1,4 @@
-//! A server that wants a login, from `tw call`, `tw mcp`, `tw oauth login` and `tw resume`.
+//! A server that wants a login, from `toolweir call`, `toolweir mcp`, `toolweir oauth login` and `toolweir resume`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -46,7 +46,7 @@ impl Notes {
         }
     }
 
-    /// What `tw oauth login notes` prints after the URL, which a browser opens.
+    /// What `toolweir oauth login notes` prints after the URL, which a browser opens.
     fn login(&self) -> String {
         let mut tw = self
             .home
@@ -136,7 +136,7 @@ fn a_waiting_run_is_resumed_from_the_command_line() {
         (stdout(&early), stderr(&early), early.status.code()),
         (
             format!("needs_auth run={run} server=notes\n"),
-            format!("Log in with: tw oauth login notes, then run: tw resume {run}\n"),
+            format!("Log in with: toolweir oauth login notes, then run: toolweir resume {run}\n"),
             Some(0),
         )
     );
@@ -165,7 +165,7 @@ fn a_single_call_is_denied_until_the_login() {
                 "denied run={} call=c-1 rule=upstream:needs_auth\n",
                 field(&denied, "run")
             ),
-            "The server needs a login. Run: tw oauth login notes\n".to_owned(),
+            "The server needs a login. Run: toolweir oauth login notes\n".to_owned(),
             Some(1),
         )
     );
@@ -191,7 +191,7 @@ fn a_single_call_with_the_redaction_marker_is_denied_and_says_why() {
                 "denied run={} call=c-1 rule=args:redacted\n",
                 field(&denied, "run")
             ),
-            "Nothing was sent: the arguments hold [REDACTED], which tw puts in results in the \
+            "Nothing was sent: the arguments hold [REDACTED], which toolweir puts in results in the \
              place of a secret or of a credential in servers.toml.\n"
                 .to_owned(),
             Some(1),
@@ -216,10 +216,10 @@ fn a_login_that_cannot_be_made_is_an_error() {
             unknown.status.code()
         ),
         (
-            "tw: login to notes failed: the authorization server does not offer PKCE with S256\n"
+            "toolweir: login to notes failed: the authorization server does not offer PKCE with S256\n"
                 .to_owned(),
             Some(1),
-            "tw: login to other failed: no such server in servers.toml\n".to_owned(),
+            "toolweir: login to other failed: no such server in servers.toml\n".to_owned(),
             Some(1)
         )
     );

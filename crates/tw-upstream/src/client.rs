@@ -2,7 +2,7 @@
 //! before the `tools/call` request is written fails as `NotSent` or `NeedsAuth`.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rmcp::ServiceExt;
 use rmcp::model::{
@@ -14,7 +14,7 @@ use rmcp::transport::TokioChildProcess;
 use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use tw_model::{SchemaHash, ServerName, Target, UnknownCause};
+use tw_model::{SchemaHash, SecretName, ServerName, Target, UnknownCause};
 use tw_secrets::{Scrubber, Vault};
 
 use crate::config::{Endpoint, HttpServer, ServerConfig, StdioServer};
@@ -45,14 +45,20 @@ impl Upstream {
         self.servers.keys()
     }
 
+    /// Every secret a server refers to.
+    pub fn secret_names(&self) -> BTreeSet<SecretName> {
+        let servers = self.servers.values();
+        servers.flat_map(ServerConfig::secret_names).collect()
+    }
+
     pub fn server(&self, name: &ServerName) -> Option<&ServerConfig> {
         self.servers.get(name)
     }
 
     /// Reaches the server and runs the MCP handshake, bounded by its call timeout. Every
     /// failure here happens before any `tools/call` is written, so it is `NotSent`, or
-    /// `NeedsAuth` when only a login helps. Credentials used on the way are in `scrubber`
-    /// before the server sees them.
+    /// `NeedsAuth` when only a login helps. Secrets and credentials used on the way are in
+    /// `scrubber` before the server sees them.
     pub async fn connect(
         &self,
         name: &ServerName,
@@ -63,9 +69,17 @@ impl Upstream {
             .servers
             .get(name)
             .ok_or_else(|| SendError::NotSent(format!("unknown upstream server {name}")))?;
+        let config = config.bind(vault).map_err(|reason| {
+            SendError::NotSent(format!(
+                "failed to connect to upstream server {name}: {reason}"
+            ))
+        })?;
+        for value in config.bound_values() {
+            scrubber.borrow_mut().add(value);
+        }
         let link = Link {
             name,
-            config,
+            config: &config,
             net: &self.net,
         };
         match &config.endpoint {
@@ -86,27 +100,39 @@ impl Upstream {
         vault: &Vault,
         conn: Option<&Connection>,
     ) -> Option<Value> {
-        let config = self.server(name)?;
-        let login = match (conn.filter(|conn| !conn.is_closed()), &config.endpoint) {
-            (_, Endpoint::Stdio(_)) => None,
-            (Some(open), _) => open.login.as_ref().map(|login| login.id.clone()),
-            (None, Endpoint::Http(_)) => self.login_id(name, vault).ok()?,
-        };
+        if let Some(open) = conn.filter(|conn| !conn.is_closed()) {
+            let login = open.login.as_ref().map(|login| login.id.as_str());
+            return open.config.identity(login);
+        }
+        let config = self.server(name)?.bind(vault).ok()?;
+        let login = stored_login(name, &config, vault).ok()?;
         config.identity(login.as_deref())
     }
 
-    /// The id of the stored login a connection to `name` uses: another one after each `tw
+    /// The id of the stored login a connection to `name` uses: another one after each `toolweir
     /// oauth login`, the same after a refresh. `None` when its headers take the place of one.
     pub fn login_id(&self, name: &ServerName, vault: &Vault) -> Result<Option<String>, String> {
-        let Some(Endpoint::Http(server)) = self.server(name).map(|config| &config.endpoint) else {
-            return Ok(None);
-        };
-        if server.sets_authorization() {
-            return Ok(None);
+        match self.server(name).filter(|config| config.takes_login()) {
+            Some(config) => stored_login(name, &config.bind(vault)?, vault),
+            None => Ok(None),
         }
-        let login = oauth::stored(vault, name)?.filter(|login| login.is_for(server));
-        Ok(login.map(|login| login.id))
     }
+}
+
+/// [`Upstream::login_id`] of the bound `config`.
+fn stored_login(
+    name: &ServerName,
+    config: &ServerConfig,
+    vault: &Vault,
+) -> Result<Option<String>, String> {
+    let Endpoint::Http(server) = &config.endpoint else {
+        return Ok(None);
+    };
+    if server.sets_authorization() {
+        return Ok(None);
+    }
+    let login = oauth::stored(vault, name)?.filter(|login| login.is_for(server));
+    Ok(login.map(|login| login.id))
 }
 
 /// One server being connected to.
@@ -119,7 +145,7 @@ struct Link<'a> {
 impl Link<'_> {
     async fn spawn(&self, server: &StdioServer) -> Result<Session, SendError> {
         // stderr goes nowhere: an upstream could otherwise write terminal escapes or a
-        // fake approval prompt into tw's terminal. Null cannot fill and block the child.
+        // fake approval prompt into toolweir's terminal. Null cannot fill and block the child.
         let (transport, _) = TokioChildProcess::builder(session_command(server))
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -377,14 +403,14 @@ fn reply(is_error: bool, result: &impl Serialize) -> Result<CallReply, SendError
 fn input_required() -> CallReply {
     CallReply {
         is_error: true,
-        result: json!({ "error": "upstream replied with an input_required result, which tw does not drive" }),
+        result: json!({ "error": "upstream replied with an input_required result, which toolweir does not drive" }),
     }
 }
 
 fn unfinished(kind: &str) -> SendError {
     SendError::Unknown {
         cause: UnknownCause::TransportLost,
-        detail: format!("upstream replied with a {kind} result, which tw does not drive"),
+        detail: format!("upstream replied with a {kind} result, which toolweir does not drive"),
     }
 }
 

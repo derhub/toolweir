@@ -44,7 +44,7 @@ pub enum Body {
         mode: Mode,
         seed: Seed,
         policy: PolicyHash,
-        /// The guest module the run executes on. `None` for `tw call` runs and runs
+        /// The guest module the run executes on. `None` for `toolweir call` runs and runs
         /// older than the sandbox, which are never replayed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runtime: Option<ModuleHash>,
@@ -74,13 +74,13 @@ pub enum Body {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Waiting {
-    /// `tw approve` or `tw deny` on this call.
+    /// `toolweir approve` or `toolweir deny` on this call.
     Approval(CallId),
-    /// `tw resolve` on this call, whose outcome is unknown.
+    /// `toolweir resolve` on this call, whose outcome is unknown.
     Resolution(CallId),
     /// The time `tw.sleep` ends at, the earliest when several do.
     Timer { call: CallId, wake_at: WallMs },
-    /// `tw signal` with this name.
+    /// `toolweir signal` with this name.
     Signal {
         call: CallId,
         name: SignalName,
@@ -88,7 +88,7 @@ pub enum Waiting {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         wake_at: Option<WallMs>,
     },
-    /// `tw oauth login` to the server of this call, of which nothing is logged.
+    /// `toolweir oauth login` to the server of this call, of which nothing is logged.
     Auth {
         call: CallId,
         server: ServerName,
@@ -326,7 +326,7 @@ pub struct SentKey {
     pub key: UpstreamKey,
     /// JSON Pointer into the arguments.
     pub arg: String,
-    /// `None` when tw could not know all that was sent, and in older events; the write is
+    /// `None` when toolweir could not know all that was sent, and in older events; the write is
     /// then never resent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<SendDigest>,

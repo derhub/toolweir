@@ -18,7 +18,7 @@ use tw_model::{RuleId, RunId, Waiting};
 use tw_sandbox::{End, Report};
 use tw_store::EffectState;
 
-/// Files a script may use, and tw's own directory beside them.
+/// Files a script may use, and toolweir's own directory beside them.
 struct Files {
     dir: tempfile::TempDir,
 }
@@ -53,7 +53,7 @@ impl Files {
         self.dir.path().join("work").join(name)
     }
 
-    /// Root `work` with `rules`, and root `all`, which holds tw's own directory too.
+    /// Root `work` with `rules`, and root `all`, which holds toolweir's own directory too.
     fn gateway_asking(&self, rules: &str, approver: impl Approver + 'static) -> Gateway {
         let all = self.dir.path();
         let policy = format!(

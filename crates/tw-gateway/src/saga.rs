@@ -192,7 +192,7 @@ impl Gateway {
             match outcome {
                 Delivered::Ok { .. } => compensated.push(write),
                 Delivered::Unknown { .. } => {
-                    // The run stays open: it needs `tw resolve`, not a guess.
+                    // The run stays open: it needs `toolweir resolve`, not a guess.
                     self.release(handle)?;
                     return Ok((
                         compensated,
@@ -274,7 +274,7 @@ impl Gateway {
             .filter(|call| matches!(call.fate, Fate::Unknown) && call.class != Some(Class::Read));
         if let Some(names) = names(unknown) {
             let reason = format!(
-                "the outcome of {names} is unknown; settle it first with tw resolve {run} <call> done|not-done"
+                "the outcome of {names} is unknown; settle it first with toolweir resolve {run} <call> done|not-done"
             );
             return Err(refused(run, reason));
         }
@@ -379,7 +379,7 @@ impl Gateway {
             return Ok(next);
         };
         let reason = format!(
-            "whether {} was compensated is unknown; settle it first with tw resolve {} {} done|not-done",
+            "whether {} was compensated is unknown; settle it first with toolweir resolve {} {} done|not-done",
             name(call),
             open.run,
             open.call

@@ -26,7 +26,7 @@ machine path, but its bytes depend on the C compiler, and with them its hash.
 ## Modules and resume
 
 Each run records the hash of its guest module and the store keeps the bytes. A resumed run
-uses its recorded module, so upgrading `tw` does not change a suspended run. A script that
+uses its recorded module, so upgrading `toolweir` does not change a suspended run. A script that
 does not repeat its recorded calls ends as `Diverged` and nothing is sent.
 
 ## Forks and dry runs
@@ -66,7 +66,7 @@ two writes of one script share a label, and it cannot be forked.
   run suspends.
 - `ToolError`, `ToolDenied`, `DuplicateBlocked` and `NotSent` are the names of the errors
   a call rejects with.
-- JavaScript holds no integer beyond 9007199254740991 exactly. In whatever `tw` gives a script
+- JavaScript holds no integer beyond 9007199254740991 exactly. In whatever `toolweir` gives a script
   (results, also reused ones and those of errors, results of `tw.run`, `input`, signal
   payloads) such an integer is the string of its digits, the same on replay and in a fork.
 - A number beyond that range may already be rounded, so a request that holds one throws a
@@ -74,12 +74,12 @@ two writes of one script share a label, and it cannot be forked.
   host checks the JSON it receives, so it does not matter how the script held the number.
 - `JSON` and `BigInt` are those of any JavaScript: a `BigInt` has no JSON form.
 
-What `tw` cannot see:
+What `toolweir` cannot see:
 
 - A script that parses a text itself, such as the text content of a result, gets rounded
   numbers from `JSON.parse`. Sent as numbers they are refused, but once the script turns one
-  into a string, `tw` cannot tell that its digits are wrong.
-- An integer of more than 64 bits in a result from a server is already rounded when `tw` reads
+  into a string, `toolweir` cannot tell that its digits are wrong.
+- An integer of more than 64 bits in a result from a server is already rounded when `toolweir` reads
   it. It arrives as a number, and its text is not to be used as an id.
 
 ## Limits

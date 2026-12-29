@@ -100,7 +100,7 @@ async fn panic_names_the_run_and_releases_it() {
     assert_eq!(
         (stopped.to_string(), resumed, fx.call_log()),
         (
-            format!("run {run} was interrupted: the run stopped on an internal error in tw"),
+            format!("run {run} was interrupted: the run stopped on an internal error in toolweir"),
             End::Completed(json!("ok")),
             vec![
                 r#"write_once {"n": 1}"#.to_owned(),

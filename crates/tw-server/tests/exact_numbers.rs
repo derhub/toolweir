@@ -68,7 +68,7 @@ fn a_call_sends_every_digit_or_nothing() {
         (refused.status.code(), stderr(&refused), home.call_log()),
         (
             Some(1),
-            "tw: arguments hold a number too large to pass on exactly (read as 1.2345678901234569e+23); pass it as a string\n".to_owned(),
+            "toolweir: arguments hold a number too large to pass on exactly (read as 1.2345678901234569e+23); pass it as a string\n".to_owned(),
             vec![
                 r#"write_once {"id": 9007199254740993}"#.to_owned(),
                 r#"write_once {"id": 9007199254740992}"#.to_owned()
@@ -96,7 +96,7 @@ fn what_the_user_approves_is_what_is_sent_and_returned() {
 
     assert_eq!(
         stderr(&huge),
-        "tw: the payload holds a number too large to pass on exactly (read as 1.2345678901234569e+23); pass it as a string\n"
+        "toolweir: the payload holds a number too large to pass on exactly (read as 1.2345678901234569e+23); pass it as a string\n"
     );
     assert!(
         stderr(&approved).contains("Args:\n{\n  \"id\": \"9007199254740993\"\n}"),

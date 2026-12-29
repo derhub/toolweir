@@ -33,7 +33,7 @@ const DIGEST_KEY: &str = "digest-key";
 pub enum VaultError {
     #[error("keychain: {0}")]
     Keychain(String),
-    #[error("secret {0} is not set; run tw secret set {0}")]
+    #[error("secret {0} is not set; run toolweir secret set {0}")]
     NotSet(SecretName),
     #[error(
         "secret {name} must be at least {MIN_SECRET_LEN} bytes, or scrubbing could not find it"
@@ -51,7 +51,7 @@ pub enum VaultError {
         "{path} does not hold the digest key this store was created with; it was kept and not imported"
     )]
     LegacyKeyMismatch { path: PathBuf },
-    #[error("this tw was built with insecure-file-keystore; set TW_INSECURE_FILE_KEYSTORE")]
+    #[error("this toolweir was built with insecure-file-keystore; set TW_INSECURE_FILE_KEYSTORE")]
     TestKeystoreUnset,
     #[error("{path}: {source}")]
     Io {
@@ -127,7 +127,7 @@ fn keychain(err: keyring_core::Error) -> VaultError {
     VaultError::Keychain(err.to_string())
 }
 
-/// The store the `tw` binary uses: the OS keychain. Built with
+/// The store the `toolweir` binary uses: the OS keychain. Built with
 /// `insecure-file-keystore`, it is instead the plaintext directory named by
 /// `TW_INSECURE_FILE_KEYSTORE`, and nothing else, so a test build never reaches the
 /// user's keychain.
@@ -244,7 +244,7 @@ impl Vault {
     }
 
     /// The HMAC key of store `store`'s digests. When the keychain has none, a `legacy`
-    /// key file (written by the first tw release next to that store) is imported, so
+    /// key file (written by the first toolweir release next to that store) is imported, so
     /// its effect keys still match; a new key is created only when `may_create` (nothing
     /// logged yet). A file whose key does not match the store's recorded `check` is
     /// neither imported nor deleted. The file is deleted only once the keychain holds

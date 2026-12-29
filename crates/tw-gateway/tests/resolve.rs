@@ -106,7 +106,7 @@ impl Fixture {
     }
 
     /// Makes the log say that the lost write `run` sent `args`, and a key at `/key`, as only
-    /// a `tw` without today's checks would have.
+    /// a `toolweir` without today's checks would have.
     fn pretend_sent(&self, run: &RunId, args: Value) {
         let digest_key = || DigestKey::from_bytes([9; 32]);
         let master = MasterKey::from_bytes([8; 32]);
@@ -157,7 +157,7 @@ impl Fixture {
         run.run
     }
 
-    /// What every `tw` command does first, in a new process.
+    /// What every `toolweir` command does first, in a new process.
     async fn restart(&self, policy: &str) -> Vec<Recovered> {
         let gw = self.gateway(policy);
         let mut settled = gw.recover().await.unwrap();
@@ -177,7 +177,7 @@ impl Fixture {
         lines(&self.path("spawns")).len()
     }
 
-    /// Runs `sql` on the store, as no `tw` would.
+    /// Runs `sql` on the store, as no `toolweir` would.
     fn tamper(&self, sql: &str) {
         let db = rusqlite::Connection::open(self.path("tw.db")).unwrap();
         assert_ne!(db.execute(sql, []).unwrap(), 0, "{sql}");
@@ -251,6 +251,32 @@ fn settled(run: &RunId, result: Value) -> Vec<Recovered> {
         call: c1(),
         outcome,
     }]
+}
+
+#[tokio::test]
+async fn a_stopping_process_takes_up_no_call_another_left() {
+    let fixture = Fixture::new();
+    let policy = entry("slow", "write", "allow", "");
+    let died = fixture.gateway(&policy);
+    let run = died.start_run(None, &Value::Null).unwrap();
+    tokio::select! {
+        ended = died.invoke(&run, request("slow", json!({}))) => panic!("{ended:?}"),
+        () = async {
+            while fixture.sends_of("slow").is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
+    died.release(&run).unwrap();
+
+    let stopping = fixture.gateway(&policy).stopping_on(Arc::new(true.into()));
+    let taken_up = stopping.recover().await.unwrap();
+    let left = fixture.last_effect(&run.run);
+    let recovered = fixture.restart(&policy).await;
+
+    assert_eq!(taken_up, []);
+    assert!(matches!(left, EffectEvent::Intended { .. }), "{left:?}");
+    assert_eq!(recovered.len(), 1);
 }
 
 #[tokio::test]
@@ -747,7 +773,7 @@ fn ways_to_settle() -> [String; 3] {
     ]
 }
 
-/// Server starts after each of three `tw` starts that find three unknown writes on a
+/// Server starts after each of three `toolweir` starts that find three unknown writes on a
 /// server that hangs.
 async fn spawns_of_three_starts(fx: &Fixture, policy: &str, settings: &str) -> Vec<usize> {
     for n in 0..3 {

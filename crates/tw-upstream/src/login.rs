@@ -1,4 +1,4 @@
-//! `tw oauth login`: finds the authorization server of an upstream (RFC 9728, RFC 8414),
+//! `toolweir oauth login`: finds the authorization server of an upstream (RFC 9728, RFC 8414),
 //! registers a client there (RFC 7591), and runs the authorization code flow with PKCE
 //! over a loopback redirect. A step that cannot be checked stops it; nothing a server
 //! answers enters an error, except an OAuth error code.
@@ -116,6 +116,10 @@ impl Upstream {
                 reason: "no such server in servers.toml".to_owned(),
             });
         };
+        let config = &config.bind(vault).map_err(|reason| LoginError {
+            server: server.clone(),
+            reason,
+        })?;
         let failed = |reason: String| LoginError {
             server: server.clone(),
             reason: scrub(config, &reason),
@@ -393,7 +397,9 @@ impl Flow<'_> {
             // What RFC 7591 says without a method.
             (Some(secret), Some("client_secret_basic") | None) => Some(AppSecret::Basic(secret)),
             (Some(_), Some(_)) => {
-                return Err("registration: a client authentication tw does not know".to_owned());
+                return Err(
+                    "registration: a client authentication toolweir does not know".to_owned(),
+                );
             }
         };
         Ok(App {
@@ -539,11 +545,11 @@ async fn serve(mut stream: TcpStream, expected: &Expected) -> Option<Redirect> {
     };
     let (status, text, redirect) = match redirect(target, expected) {
         Some(Redirect::Code(code)) => {
-            let text = "The login is on its way to tw. You can close this window.";
+            let text = "The login is on its way to toolweir. You can close this window.";
             ("200 OK", text, Some(Redirect::Code(code)))
         }
-        Some(error) => ("200 OK", "The login failed. See tw.", Some(error)),
-        None => ("400 Bad Request", "Not the login tw waits for.", None),
+        Some(error) => ("200 OK", "The login failed. See toolweir.", Some(error)),
+        None => ("400 Bad Request", "Not the login toolweir waits for.", None),
     };
     let answer = format!(
         "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",

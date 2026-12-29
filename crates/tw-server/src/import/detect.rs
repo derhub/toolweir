@@ -1,0 +1,726 @@
+//! Finds credentials in the text of an MCP client's configuration, by the name a value has
+//! and by the shape of the value itself. It cannot know every kind of credential.
+
+use tw_secrets::MIN_SECRET_LEN;
+
+/// Text a client keeps in front of a credential in an `Authorization` header, in any case.
+const SCHEMES: [&str; 3] = ["Bearer ", "Basic ", "token "];
+
+/// Words of configurations and scripts. As a secret, each would block every script with it.
+const FIXED_WORDS: [&str; 14] = [
+    "true",
+    "false",
+    "on",
+    "off",
+    "yes",
+    "no",
+    "null",
+    "none",
+    "nil",
+    "undefined",
+    "enabled",
+    "disabled",
+    "default",
+    "auto",
+];
+
+/// Last words of names that measure or switch what the words before them name.
+const SETTINGS: [&str; 15] = [
+    "BUDGET", "COUNT", "DAYS", "ENABLED", "EXPIRY", "HOURS", "LEN", "LENGTH", "LIMIT", "MINUTES",
+    "PORT", "SECONDS", "SIZE", "TIMEOUT", "TTL",
+];
+
+const TOKEN_PREFIXES: [&str; 18] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "AKIA",
+    "AIza",
+    "npm_",
+    "hf_",
+];
+
+/// A credential in a text: what stands before it and stays, what it is for, and itself.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Found<'a> {
+    pub(super) kept: &'a str,
+    pub(super) hint: String,
+    pub(super) value: &'a str,
+}
+
+/// The credential in the environment variable `key`. With `is_filled`, `text` lacks the
+/// variables the client puts in, so the address of a host may be left with a sensitive name.
+pub(super) fn in_env<'a>(key: &str, text: &'a str, is_filled: bool) -> Option<Found<'a>> {
+    let is_address = is_filled && is_plain_url(text, true);
+    let is_named = is_sensitive(key, text) && has_literal(text) && !is_address;
+    (is_named || has_secret(text)).then_some(Found {
+        kept: "",
+        hint: key.to_owned(),
+        value: text,
+    })
+}
+
+/// The credential in the header `key`: any value but an ordinary one, unless it is too short to
+/// be one and its name is not that of one.
+pub(super) fn in_header<'a>(key: &str, text: &'a str) -> Option<Found<'a>> {
+    let is_short = text.len() < MIN_SECRET_LEN && !is_sensitive(key, text);
+    let (kept, value) = split_scheme(text);
+    (has_literal(text) && !is_short && !is_ordinary(key, text)).then_some(Found {
+        kept,
+        hint: key.to_owned(),
+        value,
+    })
+}
+
+/// The credential in the query value `key` of a URL.
+pub(super) fn in_query<'a>(key: &str, text: &'a str) -> Option<Found<'a>> {
+    let is_named = is_sensitive(key, text) && has_literal(text);
+    (is_named || has_secret(text)).then_some(Found {
+        kept: "",
+        hint: key.to_owned(),
+        value: text,
+    })
+}
+
+/// The credential in one argument, which follows the argument `before`. A `--flag=`, `KEY=` or
+/// `Header:` in front of it is kept.
+pub(super) fn in_arg<'a>(text: &'a str, before: Option<&str>) -> Option<Found<'a>> {
+    let whole = |hint: &str| Found {
+        kept: "",
+        hint: hint.to_owned(),
+        value: text,
+    };
+    let flag = before.filter(|before| is_secret_flag(before, text));
+    if let Some(flag) = flag.filter(|_| !text.starts_with('-') && has_literal(text)) {
+        return Some(whole(flag));
+    }
+    let is_header = text.starts_with("-H") || before.is_some_and(ends_with_header_flag);
+    let Some((prefix, name, value)) = split_assignment(text, is_header) else {
+        return has_secret(text).then(|| whole("arg"));
+    };
+    let is_named = is_sensitive(name, value);
+    if !(is_named && has_literal(value) || has_secret(value) || has_secret(text)) {
+        return None;
+    }
+    let (scheme, value) = split_scheme(value);
+    if !(is_named || prefix.starts_with('-')) || value.contains(char::is_whitespace) {
+        return Some(whole("arg"));
+    }
+    Some(Found {
+        kept: &text[..prefix.len() + scheme.len()],
+        hint: name.to_owned(),
+        value,
+    })
+}
+
+/// Whether `value`, the argument after `arg`, is a credential.
+fn is_secret_flag(arg: &str, value: &str) -> bool {
+    arg.starts_with('-') && !arg.contains(['=', ' ']) && is_sensitive(arg, value)
+}
+
+pub(super) fn has_secret(text: &str) -> bool {
+    url_has_credentials(text)
+        || has_sensitive_assignment(text)
+        || has_known_token(text)
+        || text
+            .strip_prefix("Bearer ")
+            .is_some_and(|token| !token.trim().is_empty())
+}
+
+fn split_scheme(text: &str) -> (&str, &str) {
+    let starts_with = |scheme: &&str| {
+        let start = text.get(..scheme.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    };
+    let scheme = SCHEMES.into_iter().find(starts_with);
+    text.split_at(scheme.map_or(0, str::len))
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+/// Whether what follows `text` is a header, as after `-H`, `--header=` or `--header '`.
+fn ends_with_header_flag(text: &str) -> bool {
+    let text = text.trim_end_matches([' ', '=', '"', '\'']);
+    let flag = text.rsplit(|c| !is_name_char(c)).next().unwrap_or_default();
+    flag == "-H" || flag.starts_with("--") && flag.to_ascii_lowercase().ends_with("header")
+}
+
+/// Splits `NAME=value` or `Name: value` into the prefix, the name and the value. The space is
+/// asked for unless `is_header`: `name:value` can be an image or an address too.
+fn split_assignment(text: &str, is_header: bool) -> Option<(&str, &str, &str)> {
+    let (name, rest) = text.split_at(text.find(|c| !is_name_char(c))?);
+    let value = match rest.strip_prefix(':') {
+        Some(value) if is_header || value.starts_with(' ') => value.trim_start_matches(' '),
+        _ => rest.strip_prefix('=')?,
+    };
+    (!name.is_empty()).then(|| (&text[..text.len() - value.len()], name, value))
+}
+
+/// Whether `text` holds more than the name of an authorization scheme.
+fn has_literal(text: &str) -> bool {
+    let text = text.trim();
+    let is_scheme = |scheme: &str| scheme.trim_end().eq_ignore_ascii_case(text);
+    !text.is_empty() && !SCHEMES.into_iter().any(is_scheme)
+}
+
+pub(super) fn url_has_credentials(text: &str) -> bool {
+    text.match_indices("://").any(|(at, sep)| {
+        let scheme = text[..at]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '+'))
+            .next()
+            .unwrap_or_default();
+        let rest = text[at + sep.len()..]
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let Some((userinfo, _)) = authority.rsplit_once('@') else {
+            // An unencoded `/`, `?` or `#` in a password ends the authority early.
+            let port = authority.split_once(':').map(|(_, port)| port);
+            return rest.contains('@')
+                && port.is_some_and(|port| port.bytes().any(|b| !b.is_ascii_digit()));
+        };
+        match userinfo.split_once(':') {
+            Some((_, password)) => !password.is_empty(),
+            // A bare HTTP userinfo is a token; elsewhere it is a username.
+            None => scheme.contains("http") && !userinfo.is_empty(),
+        }
+    })
+}
+
+/// Finds `password=x`, `?token=x`, `"secret": "x"`, `Api-Key: x` and `-H Api-Key:x` anywhere in
+/// `text`.
+fn has_sensitive_assignment(text: &str) -> bool {
+    text.match_indices(['=', ':']).any(|(at, sep)| {
+        let tail = &text[at + 1..];
+        let named = text[..at].trim_end_matches(['"', '\'']);
+        let name = named
+            .rsplit(|c| !is_name_char(c))
+            .next()
+            .unwrap_or_default();
+        let is_header =
+            || name.starts_with("-H") || ends_with_header_flag(&named[..named.len() - name.len()]);
+        if sep == ":" && !tail.starts_with([' ', '"', '\'']) && !is_header() {
+            return false;
+        }
+        let value = tail.trim_start_matches([' ', '"', '\'']);
+        let quote = tail
+            .trim_start_matches(' ')
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''));
+        let ends = |c: char| quote.map_or(c.is_whitespace(), |quote| c == quote);
+        let word = value.split(ends).next().unwrap_or_default();
+        is_sensitive(name, word) && !value.starts_with([';', '&', ',']) && has_literal(value)
+    })
+}
+
+fn has_known_token(text: &str) -> bool {
+    text.split(|c| !is_name_char(c)).any(|word| {
+        word.starts_with("eyJ") && word.matches('.').count() == 2
+            || TOKEN_PREFIXES.iter().any(|prefix| {
+                word.strip_prefix(prefix).is_some_and(|rest| {
+                    rest.len() >= 12 && rest.contains(|c: char| c.is_ascii_digit())
+                })
+            })
+    })
+}
+
+/// Whether `value` is a word that is never kept as a secret, whatever its name.
+pub(super) fn is_fixed_word(value: &str) -> bool {
+    let word = value.trim_matches([' ', '"', '\'']);
+    FIXED_WORDS
+        .iter()
+        .any(|fixed| fixed.eq_ignore_ascii_case(word))
+}
+
+/// Whether `value` is plain text for `name`: a fixed word, or a number or short text whose name
+/// is not clearly that of a credential.
+fn is_ordinary(name: &str, value: &str) -> bool {
+    let is_weak = is_number(value) || value.len() < MIN_SECRET_LEN;
+    is_fixed_word(value) || is_weak && !names_credential(name, value)
+}
+
+fn is_number(text: &str) -> bool {
+    let is_part = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+');
+    text.chars().all(is_part) && text.parse::<f64>().is_ok()
+}
+
+/// Whether a whole word of `name` says that a number or short text is a credential, as in
+/// `DB_PASSWORD` but not in `MAX_TOKENS`. [`is_sensitive`] looks for parts of words too.
+fn names_credential(name: &str, value: &str) -> bool {
+    let words = words(name);
+    let last = words.last().map_or("", String::as_str);
+    if SETTINGS.contains(&last) {
+        return false;
+    }
+    // `PGPASSWORD` and `GITHUBTOKEN` end in one too.
+    let is_credential = |word: &String| {
+        let ends = [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "PASSWD",
+            "PASSPHRASE",
+            "PASSCODE",
+            "APIKEY",
+        ];
+        let whole = [
+            "KEY",
+            "PWD",
+            "PAT",
+            "SIG",
+            "CREDENTIAL",
+            "CREDENTIALS",
+            "AUTHORIZATION",
+        ];
+        ends.iter().any(|end| word.ends_with(end)) || whole.contains(&word.as_str())
+    };
+    // `REQUIRE_AUTH=1` and `BYPASS=1` are switches.
+    let is_switch = is_number(value) && value.len() < MIN_SECRET_LEN;
+    let ends = ["AUTH", "PASS", "KEY", "COOKIE", "BEARER"];
+    words.iter().any(is_credential) || !is_switch && ends.iter().any(|end| last.ends_with(end))
+}
+
+/// The words of `MAX_TOKENS`, `--max-tokens`, `maxTokens` or `-HMax-Tokens2`, in upper case and
+/// without a number at the end.
+fn words(name: &str) -> Vec<String> {
+    let name = name.strip_prefix("-H").unwrap_or(name);
+    let mut spaced = String::with_capacity(name.len());
+    let mut was_lower = false;
+    for c in name.chars() {
+        if was_lower && c.is_ascii_uppercase() {
+            spaced.push(' ');
+        }
+        was_lower = c.is_ascii_lowercase();
+        spaced.push(if c.is_ascii_alphanumeric() { c } else { ' ' });
+    }
+    spaced
+        .split_whitespace()
+        .map(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+/// Whether `value` is a credential by its `name`, that of a variable, flag, header or field. A
+/// name that says where a credential is (`TOKEN_FILE`) excuses only a value that is plainly a
+/// place. The address of a webhook is itself a credential.
+fn is_sensitive(name: &str, value: &str) -> bool {
+    if is_ordinary(name, value) {
+        return false;
+    }
+    let upper = name
+        .trim_start_matches('-')
+        .to_ascii_uppercase()
+        .replace('-', "_");
+    let ends_with = |suffixes: &[&str]| suffixes.iter().any(|suffix| upper.ends_with(suffix));
+    let is_named = [
+        "TOKEN",
+        "SECRET",
+        "KEY",
+        "PASSWORD",
+        "PASS",
+        "PWD",
+        "AUTH",
+        "CREDENTIAL",
+        "BEARER",
+        "COOKIE",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle));
+    // Too short to look for inside of a word.
+    let has_word = upper.split('_').any(|word| word == "PAT");
+    let is_credential = is_named || has_word || upper == "SIG";
+
+    let is_webhook = upper.contains("WEBHOOK");
+    let is_url = ends_with(&["URL", "ENDPOINT"]);
+    let is_path = ends_with(&["PATH"]);
+    let is_webhook_address = is_webhook && (is_url || is_path || value.contains('/'));
+    if !is_credential && !is_webhook_address {
+        return false;
+    }
+    if ends_with(&["TYPE"]) {
+        return is_opaque(value);
+    }
+    let is_file = ends_with(&["FILE", "DIR"]) || is_path && !is_webhook;
+    let is_plain = is_file && is_plain_path(value)
+        || (is_file || is_url || !is_credential) && is_plain_url(value, false);
+    !is_plain
+}
+
+/// Whether `text` is a rooted path of a file with no part that looks like a credential. Any
+/// other path cannot be told from one.
+fn is_plain_path(text: &str) -> bool {
+    let has_drive = text.starts_with(|c: char| c.is_ascii_alphabetic());
+    let path = match text.get(1..2) {
+        Some(":") if has_drive => &text[2..],
+        _ => text.trim_start_matches(['~', '.']),
+    };
+    let is_separator = |c| matches!(c, '/' | '\\');
+    path.starts_with(is_separator)
+        && !path[1..].starts_with(is_separator)
+        && path
+            .split(is_separator)
+            .all(|part| part.chars().all(is_name_char) && !is_opaque(part))
+}
+
+/// Whether `text` is the address of a host and nothing more. With `is_filled` it lacks the
+/// variables the client puts in, which leaves `:@` of a login and `key=` of a query.
+fn is_plain_url(text: &str, is_filled: bool) -> bool {
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return false;
+    };
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let authority = match authority.rsplit_once('@') {
+        Some(("" | ":", host)) if is_filled => host,
+        _ => authority,
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, port),
+        _ => (authority, ""),
+    };
+    let tail = tail.strip_prefix('/').unwrap_or(tail);
+    let is_empty_query = |query: &str| query.split('&').all(|pair| pair.ends_with('='));
+    scheme.chars().all(is_name_char)
+        && host
+            .chars()
+            .all(|c| is_name_char(c) || matches!(c, '[' | ']' | ':'))
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && (tail.is_empty() || is_filled && tail.strip_prefix('?').is_some_and(is_empty_query))
+}
+
+/// Whether `word` looks random rather than like a name.
+fn is_opaque(word: &str) -> bool {
+    let has = |is: fn(&char) -> bool| word.chars().any(|c| is(&c));
+    let is_mixed = has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase);
+    word.len() >= 16 && (is_mixed || has(char::is_ascii_digit))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_found_by_name_and_by_shape() {
+        let secrets = [
+            "postgres://u:pw@db/x",
+            "https://token@api.example/",
+            "postgres://u:p/w@db/x",
+            "Server=db;Password=x",
+            "{\"secret\": \"x\"}",
+            "Api-Key: x",
+            "run ghp_abcdefghijk1",
+            "eyJhbGci.eyJzdWIi.c2ln",
+            "Bearer x",
+        ];
+        let plain = [
+            "postgres://user@db/x",
+            "https://api.example:8080/a@b",
+            "ghp_docs",
+            "TOKEN_FILE=/run/x",
+            "Password=;User=x",
+            "Bearer ",
+            "debug",
+        ];
+
+        assert_eq!(secrets.map(has_secret), [true; 9]);
+        assert_eq!(plain.map(has_secret), [false; 7]);
+    }
+
+    #[test]
+    fn a_header_argument_needs_no_space_after_its_colon() {
+        let found =
+            |text, before| in_arg(text, before).map(|found| (found.kept, found.hint, found.value));
+
+        assert_eq!(
+            [
+                found("Authorization:Bearer opaque", Some("--header")),
+                found("X-Api-Key:v1", Some("-H")),
+                found("X-Api-Key:  v2", Some("-H")),
+                found("X-Team:Bearer opaque", Some("-H")),
+                found("--header=X-Api-Key:v3", None),
+                found("-HX-Api-Key:v4", None),
+                found("curl -H X-Api-Key:v5 x", Some("-c")),
+                found("curl -H 'X-Api-Key:v6' x", Some("-c")),
+                found("Accept:text/html", Some("-H")),
+                found("tcp://127.0.0.1:2375", Some("-H")),
+                found("registry/token-server:1.2", Some("run")),
+                found("token-server:1.2", Some("run")),
+            ],
+            [
+                Some((
+                    "Authorization:Bearer ",
+                    "Authorization".to_owned(),
+                    "opaque"
+                )),
+                Some(("X-Api-Key:", "X-Api-Key".to_owned(), "v1")),
+                Some(("X-Api-Key:  ", "X-Api-Key".to_owned(), "v2")),
+                Some(("", "arg".to_owned(), "X-Team:Bearer opaque")),
+                Some(("--header=", "--header".to_owned(), "X-Api-Key:v3")),
+                Some(("-HX-Api-Key:", "-HX-Api-Key".to_owned(), "v4")),
+                Some(("", "arg".to_owned(), "curl -H X-Api-Key:v5 x")),
+                Some(("", "arg".to_owned(), "curl -H 'X-Api-Key:v6' x")),
+                None,
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_means_the_same_in_the_environment_and_in_an_argument() {
+        let names = [
+            "MYSQL_PWD",
+            "AZURE_PAT",
+            "AZURE_DEVOPS_EXT_PAT",
+            "API_KEY",
+            "PAT",
+            "TOKEN_FILE",
+            "SSH_KEY_PATH",
+            "WEBHOOK_URL",
+            "WEBHOOK_ID",
+            "PATH",
+            "FILE_PATTERN",
+            "LOG_LEVEL",
+        ];
+
+        let in_env = names.map(|name| in_env(name, "opaque", false).is_some());
+        let in_arg = names.map(|name| in_arg(&format!("{name}=opaque"), None).is_some());
+
+        let secret = [
+            true, true, true, true, true, true, true, true, false, false, false, false,
+        ];
+        assert_eq!((in_env, in_arg), (secret, secret));
+    }
+
+    #[test]
+    fn a_name_that_says_where_a_credential_is_excuses_only_a_plain_place() {
+        let secrets = [
+            (
+                "WEBHOOK_SECRET_URL",
+                "https://hooks.example/services/T0/B0/opaque",
+            ),
+            (
+                "SLACK_WEBHOOK_URL",
+                "https://hooks.example/services/T0/B0/opaque",
+            ),
+            ("SLACK_WEBHOOK", "https://hooks.example/services/opaque"),
+            ("WEBHOOK_PATH", "/services/opaque"),
+            ("TOKEN_URL", "https://api.example/?code=opaque"),
+            ("TOKEN_URL", "https://api.example?opaque"),
+            ("TOKEN_URL", "https://api.example/#opaque"),
+            ("TOKEN_URL", "https://opaque@api.example"),
+            ("TOKEN_URL", "ssh://opaque@api.example"),
+            ("TOKEN_URL", "https://api.example:opaque"),
+            ("TOKEN_URL", "/services/opaque"),
+            ("TOKEN_ENDPOINT", "opaque"),
+            ("SECRET_PATH", "opaque"),
+            ("SECRET_PATH", "/9j/4AAQSkZJRgABAQAAAQ"),
+            ("SECRET_PATH", "//hooks.example/opaque"),
+            ("SECRET_PATH", "/run/x opaque"),
+            ("KEY_DIR", "opaque"),
+            ("TOKEN_TYPE", "a1b2c3d4e5f6a7b8"),
+        ];
+        let plain = [
+            ("TOKEN_FILE", "/run/secrets/token"),
+            ("SSH_KEY_PATH", "~/.ssh/id_ed25519"),
+            ("KEY_DIR", "./keys"),
+            ("KEY_PATH", "C:\\keys\\my.pem"),
+            ("WEBHOOK_SECRET_FILE", "/run/secrets/hook"),
+            ("TOKEN_URL", "https://api.example"),
+            ("TOKEN_ENDPOINT", "http://127.0.0.1:8080/"),
+            ("TOKEN_URL", "http://[::1]:8080"),
+            ("WEBHOOK_URL", "https://hooks.example/"),
+            ("WEBHOOK_PORT", "8080"),
+            ("AUTH_TYPE", "oauth2"),
+        ];
+        let is_found = |(name, text): (&str, &str)| {
+            let flag = format!("--{}", name.to_ascii_lowercase().replace('_', "-"));
+            [
+                in_env(name, text, false).is_some(),
+                in_query(name, text).is_some(),
+                in_arg(&format!("{name}={text}"), None).is_some(),
+                in_arg(text, Some(&flag)).is_some(),
+                has_secret(&format!("run {name}='{text}'")),
+            ]
+        };
+
+        assert_eq!(secrets.map(is_found), [[true; 5]; 18]);
+        assert_eq!(plain.map(is_found), [[false; 5]; 11]);
+    }
+
+    #[test]
+    fn an_address_with_variables_is_plain_when_nothing_else_is_in_it() {
+        // What is left of the text once its variables are taken out.
+        let texts = [
+            "https:///",
+            "https://api.example/?key=",
+            "https://:@api.example",
+            "https:///services/opaque",
+            "https://api.example/?key=&code=opaque",
+            "https://api.example/?opaque",
+            "https://opaque:@api.example",
+        ];
+
+        let found = texts.map(|text| in_env("API_KEY_URL", text, true).is_some());
+
+        assert_eq!(found, [false, false, false, true, true, true, true]);
+    }
+
+    #[test]
+    fn what_stands_before_the_credential_of_an_argument_is_kept() {
+        let found =
+            |text, flag| in_arg(text, flag).map(|found| (found.kept, found.hint, found.value));
+
+        assert_eq!(
+            [
+                found("--api-key=v1", None),
+                found("API_KEY=v2", None),
+                found("--header=Bearer v3", None),
+                found("Authorization: Bearer v4", None),
+                found("--header=X-Key: v5", None),
+                found("v6", Some("--token")),
+                found("--verbose", Some("--token")),
+                found("--mode=full", None),
+            ],
+            [
+                Some(("--api-key=", "--api-key".to_owned(), "v1")),
+                Some(("API_KEY=", "API_KEY".to_owned(), "v2")),
+                Some(("--header=Bearer ", "--header".to_owned(), "v3")),
+                Some(("Authorization: Bearer ", "Authorization".to_owned(), "v4")),
+                Some(("", "arg".to_owned(), "--header=X-Key: v5")),
+                Some(("", "--token".to_owned(), "v6")),
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_header_is_a_credential_unless_it_is_too_short() {
+        let found =
+            |key, text| in_header(key, text).map(|found| (found.kept, found.hint, found.value));
+
+        assert_eq!(
+            [
+                found("Authorization", "Basic dTpw"),
+                found("X-Org", "acme"),
+                found("X-Org", "42"),
+                found("X-Api-Key", "42"),
+                found("X-Org", ""),
+            ],
+            [
+                Some(("Basic ", "Authorization".to_owned(), "dTpw")),
+                Some(("", "X-Org".to_owned(), "acme")),
+                None,
+                Some(("", "X-Api-Key".to_owned(), "42")),
+                None,
+            ]
+        );
+    }
+
+    /// Whether each way to give `name` the value `text` finds a credential.
+    fn found_everywhere(name: &str, text: &str) -> [bool; 6] {
+        let flag = format!("--{}", name.to_ascii_lowercase().replace('_', "-"));
+        [
+            in_env(name, text, false).is_some(),
+            in_header(name, text).is_some(),
+            in_query(name, text).is_some(),
+            in_arg(&format!("{flag}={text}"), None).is_some(),
+            in_arg(text, Some(&flag)).is_some(),
+            has_secret(&format!("run {name}='{text}'")),
+        ]
+    }
+
+    #[test]
+    fn a_fixed_word_is_a_credential_under_no_name() {
+        let words = [
+            "true",
+            "false",
+            "True",
+            "FALSE",
+            "on",
+            "off",
+            "yes",
+            "no",
+            "null",
+            "none",
+            "undefined",
+            "enabled",
+            "disabled",
+            "default",
+            "\"true\"",
+            " true ",
+        ];
+
+        for name in ["X_MCP_READONLY", "TOKENIZERS_PARALLELISM", "API_TOKEN"] {
+            let found = words.map(|word| found_everywhere(name, word));
+            assert_eq!(found, [[false; 6]; 16], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_number_is_a_credential_only_when_a_whole_word_of_its_name_says_so() {
+        let plain = [
+            ("TOKENIZERS_COUNT", "1234"),
+            ("MAX_TOKENS", "800"),
+            ("MAX_TOKENS", "32000"),
+            ("maxTokens", "32000"),
+            ("AUTH_ENABLED", "1"),
+            ("REQUIRE_AUTH", "1"),
+            ("TOKEN_LIMIT", "4096"),
+            ("PASSWORD_MIN_LENGTH", "12"),
+            ("KEYBOARD_DELAY", "-0.25"),
+            ("AUTH_MODE", "jwt"),
+            ("TOKEN_TTL", "30s"),
+            ("BYPASS", "1"),
+            ("HOTKEY", "1"),
+        ];
+        let secrets = [
+            ("PASSWORD", "12345678"),
+            ("PGPASSWORD", "12345678"),
+            ("DB_PASSWORD_PROD", "12345678"),
+            ("API_KEY", "12345678"),
+            ("apiKey", "12345678"),
+            ("accessToken", "12345678"),
+            ("CLIENT_SECRET", "12345678"),
+            ("REDIS_AUTH", "12345678"),
+            ("DB_PASS", "12345678"),
+            ("AZURE_PAT", "12345678"),
+            ("PASSWORD_2", "12345678"),
+            ("PASSWORD2", "12345678"),
+            ("SSH_PASSPHRASE", "12345678"),
+            ("PASSCODE", "1234"),
+            ("SSHPASS", "12345678"),
+            ("accesskey", "12345678"),
+            ("API_KEY", "42"),
+            ("MAX_TOKENS", "opaque"),
+            ("AUTH_ENABLED", "opaque"),
+        ];
+
+        assert_eq!(
+            plain.map(|(name, text)| found_everywhere(name, text)),
+            [[false; 6]; 13]
+        );
+        assert_eq!(
+            secrets.map(|(name, text)| found_everywhere(name, text)),
+            [[true; 6]; 19]
+        );
+    }
+}

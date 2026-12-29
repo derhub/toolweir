@@ -16,7 +16,7 @@ use tw_policy::Manifest;
 use tw_sandbox::End;
 
 const REFUSED: &str = "nothing was sent: refused by args:redacted: the arguments hold [REDACTED], \
-                       which tw puts in results in the place of a secret or of a credential in \
+                       which toolweir puts in results in the place of a secret or of a credential in \
                        servers.toml";
 
 /// The server `notes`, whose URL makes `full` a credential, and the file root `work`.

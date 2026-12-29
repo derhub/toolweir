@@ -1,4 +1,4 @@
-"""Stdio MCP server for tw tests. Appends one CALL_LOG line per tools/call,
+"""Stdio MCP server for toolweir tests. Appends one CALL_LOG line per tools/call,
 resources/read, and prompts/get it reads.
 
 Tools: write_once and read_thing answer at once; slow answers after SLOW_SECONDS

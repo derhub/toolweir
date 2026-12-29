@@ -1,12 +1,12 @@
-"""Stdio MCP server for tw tests. Appends one CALL_LOG line per tools/call,
+"""Stdio MCP server for toolweir tests. Appends one CALL_LOG line per tools/call,
 resources/read, and prompts/get it reads.
 
 Tools: write_once and read_thing answer at once; slow answers after SLOW_SECONDS
 (default 3); die_after_read exits without answering; echo_encoded answers with its
 arguments plus each string argument base64- and URL-encoded. keyed_write appends its
 "key" to the APPLIED file and exits without answering; a repeat of a key is not applied
-again and is answered, or per its "on_repeat" argument is an "error" or "die"s. find_key
-says whether APPLIED holds its "key". make_thing answers with the structured id
+again and is answered, or per its "on_repeat" argument is an "error", "die"s, or "wait"s for
+the GATE file to exist, at most 30 seconds. find_key says whether APPLIED holds its "key". make_thing answers with the structured id
 "thing-<n>"; undo_thing answers unless a line "<its id> error" or "<its id> die" of the UNDO
 file makes it report an error or exit without answering.
 STDERR_NOISE is written to stderr at start. Each start appends a line to SPAWNS and then
@@ -41,6 +41,12 @@ def content_of(env_key):
         return ""
     with open(path) as f:
         return f.read().strip()
+
+
+def wait_for_gate():
+    deadline = time.time() + 30
+    while not os.path.exists(os.environ["GATE"]) and time.time() < deadline:
+        time.sleep(0.02)
 
 
 def send(resp):
@@ -101,6 +107,8 @@ for raw in sys.stdin:
                 append("APPLIED", str(args.get("key")))
             if not repeated or args.get("on_repeat") == "die":
                 sys.exit(1)
+            if args.get("on_repeat") == "wait":
+                wait_for_gate()
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "content": [{"type": "text", "text": "paid"}],
                 "isError": args.get("on_repeat") == "error"}})

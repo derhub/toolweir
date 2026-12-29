@@ -1,7 +1,6 @@
-//! Redaction of secret values from text and JSON. Adapted from the legacy
-//! `src/config/scrubber.rs` (exact match), with each value's base64 and URL-encoded
-//! forms and its JSON string escape (a value inside JSON text a tool returned as a
-//! string) redacted too. A value transformed any other way (hashed, truncated, hex,
+//! Redaction of secret values from text and JSON: exact matches, each value's base64 and
+//! URL-encoded forms, and its JSON string escape (a value inside JSON text a tool returned
+//! as a string). A value transformed any other way (hashed, truncated, hex,
 //! or encoded together with other bytes, as in HTTP Basic credentials) is not found.
 
 use std::fmt;

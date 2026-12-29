@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::*;
 
 /// Closing any handle to a file drops every lock the process holds on it. Without its locks
-/// the database looks unused to the next `tw`, which then removes the live log beside it.
+/// the database looks unused to the next `toolweir`, which then removes the live log beside it.
 #[test]
 fn a_refused_read_of_the_database_keeps_its_locks() {
     let home = Home::fake("");
@@ -67,7 +67,7 @@ fn a_refused_read_of_the_database_keeps_its_locks() {
     );
 }
 
-/// What tw runs to get at secrets and servers lies in a directory a script may use.
+/// What toolweir runs to get at secrets and servers lies in a directory a script may use.
 #[test]
 fn programs_and_secret_files_of_tw_in_a_granted_root_are_refused() {
     let files = tempfile::tempdir().unwrap();
@@ -135,7 +135,7 @@ fn programs_and_secret_files_of_tw_in_a_granted_root_are_refused() {
     );
 }
 
-/// Whoever may write to one of these paths decides what tw runs next, also where there is no
+/// Whoever may write to one of these paths decides what toolweir runs next, also where there is no
 /// file yet.
 #[test]
 fn programs_named_inside_an_argument_or_not_there_yet_cannot_be_written() {

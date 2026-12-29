@@ -16,7 +16,7 @@ When a workflow proves useful, the agent can propose saving it via `toolweir.pro
 Requires a Rust 2024 toolchain (`cargo`) and a system C compiler for bundled [SQLite](https://sqlite.org). The compiled binary has zero external runtime dependencies.
 
 ```bash
-cargo install --path .
+cargo install --path crates/tw-server
 ```
 
 ### 2. Initialize config and secrets

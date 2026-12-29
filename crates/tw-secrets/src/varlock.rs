@@ -1,7 +1,7 @@
-//! Varlock as a source of secret values, adapted from the legacy `src/config/varlock.rs`.
+//! Varlock as a source of secret values.
 //! A secret mapped to a varlock variable resolves from `varlock load --format json`, or
 //! in proxy mode to the placeholder `<prefix><VAR>__`, which the varlock proxy swaps
-//! for the value on the wire, so tw never holds the plaintext.
+//! for the value on the wire, so toolweir never holds the plaintext.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

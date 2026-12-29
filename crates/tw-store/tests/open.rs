@@ -24,7 +24,7 @@ fn legacy_database_is_refused_and_left_untouched() {
     assert_eq!(
         (err.to_string(), std::fs::read(&path).unwrap() == before),
         (
-            "database is not a tw event store (application_id 0, user_version 1); refusing to open it"
+            "database is not a toolweir event store (application_id 0, user_version 1); refusing to open it"
                 .to_owned(),
             true
         )
@@ -71,14 +71,14 @@ fn older_store_with_events_is_refused_and_left_untouched() {
         assert_eq!(
             err.to_string(),
             format!(
-                "the store {shown} was written by an older tw (schema {version}, this tw needs 6) and holds runs. This tw compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the tw that wrote it, or move {shown}, {shown}-wal and {shown}-shm away to start with an empty store, which does not know what was sent before"
+                "the store {shown} was written by an older toolweir (schema {version}, this toolweir needs 6) and holds runs. This toolweir compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the toolweir that wrote it, or move {shown}, {shown}-wal and {shown}-shm away to start with an empty store, which does not know what was sent before"
             )
         );
         assert!(bytes() == before, "schema {version} was changed");
     }
 }
 
-/// A tw that knows version 6 alone must not open the store once this one has.
+/// A toolweir that knows version 6 alone must not open the store once this one has.
 #[test]
 fn version_6_store_keeps_its_log_and_is_stamped_7() {
     let dir = tempfile::tempdir().unwrap();

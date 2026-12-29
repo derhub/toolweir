@@ -33,12 +33,12 @@ pub use waits::{Queued, Signal};
 /// held plaintext blobs; opening one seals them (version 2). Version 3 adds the
 /// suspended and approval states to the projections, version 4 `superseded` and `dry_run`,
 /// version 5 `sleeping` and `awaiting_signal`. Version 6 adds reviewed scripts, whose events an
-/// older tw cannot read, and digests integers by all their digits; an older store that logged
+/// older toolweir cannot read, and digests integers by all their digits; an older store that logged
 /// anything is refused. Version 7 adds runs that wait for a login and runs whose events retention
-/// deleted, which an older tw would take for runs that sent nothing; what version 6 logged
+/// deleted, which an older toolweir would take for runs that sent nothing; what version 6 logged
 /// means the same in it.
 const SCHEMA_VERSION: i64 = 7;
-/// First version whose log this tw reads.
+/// First version whose log this toolweir reads.
 const LOG_VERSION: i64 = 6;
 /// First version whose blobs are sealed.
 const SEALED_VERSION: i64 = 2;
@@ -69,7 +69,7 @@ pub enum StoreError {
     )]
     SchemaTooNew { found: i64, supported: i64 },
     #[error(
-        "the store {path} was written by an older tw (schema {found}, this tw needs {LOG_VERSION}) and holds runs. This tw compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the tw that wrote it, or move {path}, {path}-wal and {path}-shm away to start with an empty store, which does not know what was sent before"
+        "the store {path} was written by an older toolweir (schema {found}, this toolweir needs {LOG_VERSION}) and holds runs. This toolweir compares arguments in another way, so it could send a write of that store again without asking, or roll one back with a rounded id. Nothing in the store was changed. Finish or inspect its runs with the toolweir that wrote it, or move {path}, {path}-wal and {path}-shm away to start with an empty store, which does not know what was sent before"
     )]
     Outdated { path: PathBuf, found: i64 },
     #[error("run {run} is leased by {owner} until {expires_at} ms")]
@@ -129,7 +129,7 @@ pub enum StoreError {
     #[error("stored {what} {value:?} is invalid")]
     Corrupt { what: &'static str, value: String },
     #[error(
-        "database is not a tw event store (application_id {application_id}, user_version {user_version}); refusing to open it"
+        "database is not a toolweir event store (application_id {application_id}, user_version {user_version}); refusing to open it"
     )]
     ForeignDatabase {
         application_id: i64,
@@ -253,7 +253,7 @@ impl Unkeyed {
     pub fn unlock(self, master: &MasterKey, digest: &DigestKey) -> Result<Store, StoreError> {
         let Self { mut conn, path, .. } = self;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // An older tw may have logged something since the store was prepared.
+        // An older toolweir may have logged something since the store was prepared.
         check_identity(&tx, &path)?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let (master_check, digest_check): (Option<Vec<u8>>, Option<Vec<u8>>) = tx.query_row(

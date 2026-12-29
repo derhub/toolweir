@@ -24,16 +24,18 @@ mod script;
 mod waits;
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
     BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode,
-    ReviewHash, RuleId, RunId, ScriptName, Seed, ServerName, SignalName, StepAssigner, StepLabel,
-    Target, UnknownCause, WallMs,
+    ReviewHash, RuleId, RunId, ScriptName, SecretName, Seed, ServerName, SignalName, StepAssigner,
+    StepLabel, Target, UnknownCause, WallMs,
 };
 use tw_policy::Policy;
 use tw_secrets::{Scrubber, Vault, VaultError};
@@ -72,7 +74,7 @@ pub enum GatewayError {
     Random(String),
     #[error("cannot load secret {name} for scrubbing: {source}")]
     Vault { name: String, source: VaultError },
-    #[error("run {0} is held by a live tw process; retry after it exits")]
+    #[error("run {0} is held by a live toolweir process; retry after it exits")]
     RunBusy(RunId),
     #[error("run {run}: blob {blob} is missing")]
     MissingBlob { run: RunId, blob: i64 },
@@ -258,9 +260,11 @@ pub struct Gateway {
     owner: String,
     approver: Box<dyn Approver>,
     own: OwnPaths,
+    /// Once set, recovery and settling take up no further call.
+    stopping: Arc<AtomicBool>,
 }
 
-/// How a run begins: a `tw call`, or a script with the guest module it runs on.
+/// How a run begins: a `toolweir call`, or a script with the guest module it runs on.
 struct Start<'a> {
     source: &'a str,
     input: &'a Value,
@@ -300,7 +304,19 @@ impl Gateway {
             owner: format!("tw:{}:{}", std::process::id(), random_hex(8)?),
             approver,
             own,
+            stopping: Arc::default(),
         })
+    }
+
+    /// Once `stopping` is set, [`Self::recover`] and [`Self::settle_unknowns`] finish the call
+    /// they are at and leave the others as they are.
+    #[must_use]
+    pub fn stopping_on(self, stopping: Arc<AtomicBool>) -> Self {
+        Self { stopping, ..self }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     pub fn store(&self) -> Ref<'_, Store> {
@@ -458,23 +474,28 @@ impl Gateway {
         Ok(self.store.borrow_mut().put_blob(run, &bytes)?)
     }
 
-    /// Loads every secret the policy or the vault's sources name into the scrubber, so a
-    /// tool that echoes one is scrubbed even when this process never binds it (plain
-    /// text arguments, recovery). Unset secrets are skipped; any other failure refuses
-    /// the call path that needed it.
+    /// Every secret the policy, the servers, or the vault's sources name.
+    pub fn secret_names(&self) -> BTreeSet<SecretName> {
+        let mut names = self.policy.secret_names();
+        names.extend(self.vault.configured_names());
+        names.extend(self.upstream.secret_names());
+        names
+    }
+
+    /// Loads all of [`Self::secret_names`] into the scrubber, so a tool that echoes one is
+    /// scrubbed even when this process never binds it (plain text arguments, recovery).
+    /// Unset secrets are skipped; any other failure refuses the call path that needed it.
     fn seed_scrubber(&self) -> Result<(), GatewayError> {
         if self.seeded.get() {
             return Ok(());
         }
-        let mut names = self.policy.secret_names();
-        names.extend(self.vault.configured_names());
-        let known =
-            self.vault
-                .known_values(&names)
-                .map_err(|(name, source)| GatewayError::Vault {
-                    name: name.to_string(),
-                    source,
-                })?;
+        let known = self
+            .vault
+            .known_values(&self.secret_names())
+            .map_err(|(name, source)| GatewayError::Vault {
+                name: name.to_string(),
+                source,
+            })?;
         for (_, value) in &known {
             self.scrubber.borrow_mut().add(value.expose());
         }
@@ -508,7 +529,7 @@ pub async fn login(
     upstream.login(server, vault, announce).await
 }
 
-/// The script every `tw call` run records.
+/// The script every `toolweir call` run records.
 const CALL_SCRIPT: &str = "tw.call(t, a)";
 
 /// The commit time of an appended event; an error when the store wrote nothing.

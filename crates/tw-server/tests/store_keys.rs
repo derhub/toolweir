@@ -8,7 +8,7 @@ use tw_model::{
     Target, ToolName,
 };
 
-/// A store as the first tw release left it: schema 1, its own `digest.key` file, and
+/// A store as the first toolweir release left it: schema 1, its own `digest.key` file, and
 /// one done labeled write `fake.write_once --step charge:1` keyed under that file.
 fn first_release_home(home: &Home, legacy_key: [u8; 32]) {
     std::fs::write(home.path().join("digest.key"), legacy_key).unwrap();
@@ -59,8 +59,10 @@ fn a_store_of_the_first_release_is_refused_and_keeps_its_key() {
         let shown = stderr(&out);
         assert!(
             out.status.code() == Some(1)
-                && shown.starts_with("tw: the store ")
-                && shown.contains("tw.db was written by an older tw (schema 1, this tw needs 6)"),
+                && shown.starts_with("toolweir: the store ")
+                && shown.contains(
+                    "tw.db was written by an older toolweir (schema 1, this toolweir needs 6)"
+                ),
             "{shown}"
         );
     }
@@ -117,7 +119,7 @@ fn lost_master_key_refuses_to_open() {
     assert_eq!(
         (
             out.status.code(),
-            shown.starts_with("tw: keychain entry master-key:"),
+            shown.starts_with("toolweir: keychain entry master-key:"),
             shown.ends_with(
                 "is missing but its store already holds data; restore it, a new key would not match\n"
             )

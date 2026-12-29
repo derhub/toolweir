@@ -276,7 +276,7 @@ fn an_unfinished_fork_keeps_every_run_above_it() {
     assert_eq!(store.purge(in_days(4_000)).unwrap(), after);
 }
 
-/// Labeled `tw call` runs share one lineage that never goes quiet.
+/// Labeled `toolweir call` runs share one lineage that never goes quiet.
 #[test]
 fn unrelated_runs_of_one_lineage_lose_payloads_apart_and_keep_the_ledger() {
     let dir = tempfile::tempdir().unwrap();

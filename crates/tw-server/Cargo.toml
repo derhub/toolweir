@@ -2,12 +2,12 @@
 name = "tw-server"
 version = "0.1.0"
 edition = "2024"
-description = "The tw binary of the toolweir core: CLI commands and the MCP server"
+description = "The toolweir binary: CLI commands and the MCP server"
 license = "MIT"
 publish = false
 
 [[bin]]
-name = "tw"
+name = "toolweir"
 path = "src/main.rs"
 
 [features]
@@ -24,24 +24,32 @@ http-body-util = "0.1"
 hyper = { version = "1.13", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
 jiff = { version = "1.1", default-features = false, features = ["std"] }
-# Server side only; `tw-upstream` is the one crate with an MCP client.
+# No proxy or compression: its only peer is the daemon on this machine.
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# The client is for `daemon.rs` alone, whose one peer is the daemon's own `/mcp`. Every other
+# MCP client is in `tw-upstream`.
 rmcp = { version = "3.16", default-features = false, features = [
+    "client",
     "server",
     "transport-io",
+    "transport-streamable-http-client-reqwest",
     "transport-streamable-http-server",
 ] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 subtle = "2.6"
+tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+toml = "1.2"
 tw-gateway = { path = "../tw-gateway" }
 tw-model = { path = "../tw-model" }
 tw-policy = { path = "../tw-policy" }
 tw-sandbox = { path = "../tw-sandbox" }
 tw-secrets = { path = "../tw-secrets" }
 tw-store = { path = "../tw-store" }
+url = "2.5"
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
@@ -49,8 +57,7 @@ libc = "0.2"
 
 [dev-dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
-tempfile = "3.27"
-# Building tests turns this on for the tw binary they run, so it keeps its keys in a
+# Building tests turns this on for the toolweir binary they run, so it keeps its keys in a
 # temp directory and never reaches the user's keychain.
 tw-secrets = { path = "../tw-secrets", features = ["insecure-file-keystore"] }
 

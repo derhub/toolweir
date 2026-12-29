@@ -11,10 +11,14 @@ mod runtime;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_gateway::{ForkRequest, ForkedRun, Gateway, GatewayError, RunHandle};
 use tw_model::{Mode, ModuleHash, RunId, Waiting};
 use wasmtime::{Engine, Module};
+
+use crate::guest::{Guest, Input, State};
+use crate::host_api::with_input;
 
 pub use determinism::{FUEL_BUDGET, SCRIPT_MEMORY};
 
@@ -32,7 +36,7 @@ pub enum SandboxError {
     #[error("the script thread ended unexpectedly")]
     GuestLost,
     /// Something in this process panicked while it drove the run.
-    #[error("the run stopped on an internal error in tw")]
+    #[error("the run stopped on an internal error in toolweir")]
     Panicked,
     /// The recorded part of a run took longer than any live stretch may. Nothing was
     /// sent and the run can be resumed again.
@@ -112,6 +116,25 @@ impl Sandbox {
     /// stand-in result.
     pub async fn dry_run(&self, gateway: &Gateway, source: &str) -> Result<Report, SandboxError> {
         self.start(gateway, source, Mode::DryRun).await
+    }
+
+    /// What keeps `source` from compiling as a reviewed script. It is not run.
+    pub async fn syntax_error(&self, source: &str) -> Result<Option<String>, SandboxError> {
+        let body = format!("\"use strict\"; {}\n", with_input(source, &Map::new()));
+        // The guest runs a script that compiles the body, as it would to run it.
+        let compile = format!("new (async () => {{}}).constructor({});", Value::from(body));
+        let mut guest = Guest::spawn(self.engine.clone(), self.compile(&self.current)?)?;
+        let input = Input::Start {
+            source: compile,
+            seed: [0; 32],
+        };
+        guest.send(input, 0, Some(FUEL_BUDGET))?;
+        Ok(match guest.turn().await?.state {
+            State::Done(_) | State::Idle => None,
+            State::Failed(error) => Some(error.lines().next().unwrap_or_default().to_owned()),
+            State::Stopped(reason) => Some(reason),
+            State::TimedOut => Some("compiling it took too long".to_owned()),
+        })
     }
 
     async fn start(

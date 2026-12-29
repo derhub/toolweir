@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 const AWAIT_GO: &str = r#"return await tw.signal("go");"#;
 
-/// Polls `tw runs show` until the run is in `state`.
+/// Polls `toolweir runs show` until the run is in `state`.
 fn wait_for_state(home: &Home, run: &str, state: &str) {
     wait_until(state, || {
         field(&home.tw(&["runs", "show", run]), "state") == state
@@ -93,7 +93,7 @@ fn restarted_server_wakes_a_sleeping_run_once() {
                 r#"write_once {"n": 1}"#.to_owned(),
                 r#"write_once {"n": 2}"#.to_owned(),
             ],
-            format!("tw: woke run {run}: completed\n"),
+            format!("toolweir: woke run {run}: completed\n"),
         )
     );
 }
@@ -173,7 +173,7 @@ fn signal_without_a_server_is_delivered_once_by_resume() {
     let late = home.tw(&["signal", &run, "go", "2"]);
 
     let hint = format!(
-        "No tw mcp runs that would wake the run. It goes on when one starts, or now with: tw resume {run}\n"
+        "No toolweir mcp runs that would wake the run. It goes on when one starts, or now with: toolweir resume {run}\n"
     );
     assert_eq!(
         (stdout(&first), stderr(&first), stdout(&again)),
@@ -226,14 +226,14 @@ fn signal_refuses_a_secret_and_bad_input() {
     assert_eq!(
         [stderr(&in_name), stderr(&in_id)],
         [
-            "tw: the signal name holds the value of secret github; use another\n",
-            "tw: the signal id holds the value of secret github; use another\n",
+            "toolweir: the signal name holds the value of secret github; use another\n",
+            "toolweir: the signal id holds the value of secret github; use another\n",
         ]
     );
     assert_eq!(
         (stderr(&secret), stdout(&resumed)),
         (
-            "tw: the contents of the payload hold the value of secret github; \
+            "toolweir: the contents of the payload hold the value of secret github; \
              pass {\"$secret\": \"github\"} instead\n"
                 .to_owned(),
             format!("awaiting_signal run={run} signal=go\n"),
@@ -258,8 +258,8 @@ fn fork_names_the_signals_it_does_not_get() {
     assert_eq!(
         stderr(&forked),
         format!(
-            "Send it with: tw signal {fork} start <json>\n\
-             Signal s-1 (go) was sent to {run}, which did not take it, and does not go to the fork. Send it again with: tw signal {fork} go <json>\n"
+            "Send it with: toolweir signal {fork} start <json>\n\
+             Signal s-1 (go) was sent to {run}, which did not take it, and does not go to the fork. Send it again with: toolweir signal {fork} go <json>\n"
         ),
         "{}",
         stdout(&forked)

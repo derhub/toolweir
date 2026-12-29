@@ -61,7 +61,7 @@ fn unlisted_server_is_refused_before_approval() {
             out.status.code(),
             field(&out, "rule"),
             home.intents_and_not_sent(&run),
-            stderr(&out).contains("Approve tw upstream call")
+            stderr(&out).contains("Approve toolweir upstream call")
         ),
         (Some(1), "upstream:unlisted".to_owned(), (0, 0), false)
     );

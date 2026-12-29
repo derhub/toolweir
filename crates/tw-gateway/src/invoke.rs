@@ -39,7 +39,7 @@ pub const NEEDS_AUTH_RULE: &str = "upstream:needs_auth";
 /// stands for, and the write would put the marker in its place.
 pub const REDACTED_RULE: &str = "args:redacted";
 /// Why [`REDACTED_RULE`] refused a write, for whoever made it.
-pub const REDACTED_WHY: &str = "the arguments hold [REDACTED], which tw puts in results in the \
+pub const REDACTED_WHY: &str = "the arguments hold [REDACTED], which toolweir puts in results in the \
                                 place of a secret or of a credential in servers.toml";
 /// How long a write of another run with the same content needs approval to be sent again.
 const REPEAT_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;

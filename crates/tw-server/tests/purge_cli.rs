@@ -1,4 +1,4 @@
-//! `tw purge`, and the purge of a serving `tw mcp`.
+//! `toolweir purge`, and the purge of a serving `toolweir mcp`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -37,7 +37,7 @@ fn an_old_run_loses_its_payloads_and_then_its_events() {
         (
             "completed".to_owned(),
             format!(
-                "tw: retention deleted the events of run {run}; it cannot be shown, resumed, forked, or rolled back\n"
+                "toolweir: retention deleted the events of run {run}; it cannot be shown, resumed, forked, or rolled back\n"
             ),
             Some(1)
         )
@@ -59,6 +59,6 @@ fn a_serving_mcp_purges_by_itself() {
 
     assert_eq!(
         mcp.finish(),
-        "tw: purged shredded_runs=1 event_runs=1 ledger_rows=0\n"
+        "toolweir: purged shredded_runs=1 event_runs=1 ledger_rows=0\n"
     );
 }

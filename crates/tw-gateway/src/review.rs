@@ -89,7 +89,8 @@ impl Gateway {
             let (schema, annotations) = match self.listing(&target).await {
                 Listing::Found(_, schema, annotations) => (schema, annotations),
                 Listing::NeedsAuth => {
-                    let reason = format!("{server} needs a login; run tw oauth login {server}");
+                    let reason =
+                        format!("{server} needs a login; run toolweir oauth login {server}");
                     return Err(refused(reason));
                 }
                 _ => return Err(refused(format!("{target} is not listed by its server"))),

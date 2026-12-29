@@ -48,7 +48,7 @@ impl Gateway {
     }
 
     fn visible(&self, server: &ServerName, info: tw_upstream::ToolInfo) -> Option<CatalogTool> {
-        // A name tw cannot represent cannot be called either.
+        // A name toolweir cannot represent cannot be called either.
         let tool = ToolName::parse(&info.name).ok()?;
         let target = Target::Tool {
             server: server.clone(),

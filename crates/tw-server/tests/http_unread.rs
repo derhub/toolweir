@@ -6,7 +6,6 @@
 mod common;
 
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
 
 use common::*;
 
@@ -18,10 +17,11 @@ fn http_serves_when_nobody_reads_its_address() {
     drop(free);
     let mut server = home.mcp_unread(&["--http", &addr]);
 
-    while TcpStream::connect(&addr).is_err() {
+    // The port is open before the server is ready.
+    wait_until("the server is ready", || {
         assert_eq!(server.child.try_wait().unwrap(), None, "the server ended");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        TcpStream::connect(&addr).is_ok() && get(&addr, "/healthz") == r#"200 {"status":"ok"}"#
+    });
 
     assert_eq!(post(&addr, &addr, None), "200");
 }

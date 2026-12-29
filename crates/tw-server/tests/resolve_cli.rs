@@ -28,7 +28,7 @@ fn resolve_clears_unknown() {
             Some(0),
             vec!["target=fake.slow class=write state=done resolved_by=user".to_owned()],
             Some(1),
-            format!("tw: run {run} call {call}: no unknown record to move to done\n")
+            format!("toolweir: run {run} call {call}: no unknown record to move to done\n")
         )
     );
 }
@@ -52,7 +52,7 @@ fn call_blocked_by_an_unknown_one_says_how_to_settle_that() {
     let settled = home.tw(&args);
 
     let hint = format!(
-        "That call may have been applied. Check it, then run: tw resolve {run} {call} done|not-done"
+        "That call may have been applied. Check it, then run: toolweir resolve {run} {call} done|not-done"
     );
     assert_eq!(
         [&blocked, &settled].map(|out| (
@@ -89,7 +89,8 @@ fn resolve_result_is_what_the_script_receives() {
     assert_eq!(
         (stderr(&wrong), wrong.status.code(), invalid.status.code()),
         (
-            "tw: --result goes with done; a call that was not done has no result\n".to_owned(),
+            "toolweir: --result goes with done; a call that was not done has no result\n"
+                .to_owned(),
             Some(1),
             Some(1)
         )
@@ -137,7 +138,7 @@ fn failed_resend_is_reported_once() {
     let told = format!(
         "resent run={run} call=c-1 unknown cause=transport_lost\n\
          The call was sent once more under its upstream key and is still unknown; it will \
-         not be sent again. Check it, then run: tw resolve {run} c-1 done|not-done\n"
+         not be sent again. Check it, then run: toolweir resolve {run} c-1 done|not-done\n"
     );
     assert_eq!(
         (stderr(&next), stderr(&after), home.call_log().len()),
@@ -145,7 +146,7 @@ fn failed_resend_is_reported_once() {
     );
 }
 
-/// A new `tw call` of the same write asks about the lost send and leaves it unsettled, so
+/// A new `toolweir call` of the same write asks about the lost send and leaves it unsettled, so
 /// only the call the user made can be sent. The next command settles it, unless that call
 /// sent the same content since.
 #[test]
@@ -172,7 +173,7 @@ fn call_does_not_resend_a_lost_write_before_its_own() {
 
         let told = stderr(&again);
         let sent = home.call_log().len();
-        // `tw runs show`, which settles first.
+        // `toolweir runs show`, which settles first.
         let shown = home.calls(&run);
         assert_eq!(
             (
@@ -276,7 +277,7 @@ fn approval_does_not_outlive_the_resend_of_the_write_it_repeats() {
     }
 }
 
-/// Sends of `keyed_write` after a `tw` start that `change` sets apart from the one that
+/// Sends of `keyed_write` after a `toolweir` start that `change` sets apart from the one that
 /// lost the write.
 fn sends_after(change: impl FnOnce(&Home, &mut Command)) -> usize {
     let home = Home::fake_env(r#"APPLIED = "{dir}/applied""#, "");

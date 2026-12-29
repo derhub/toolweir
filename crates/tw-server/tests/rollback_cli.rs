@@ -43,7 +43,7 @@ fn rollback_reports_the_stuck_write_and_goes_on_when_told() {
                 field(&stuck, "rollback")
             ),
             format!(
-                "Nothing was sent for the writes before it. To go on, run: tw rollback {run} \
+                "Nothing was sent for the writes before it. To go on, run: toolweir rollback {run} \
                  --retry c-2, or --skip or --compensated instead of --retry.\n"
             ),
             vec![
@@ -96,7 +96,7 @@ fn purge_keeps_and_names_a_run_with_a_stuck_rollback() {
             "purged shredded_runs=0 event_runs=0 ledger_rows=0\n".to_owned(),
             format!(
                 "Run {run} and those it belongs with are kept: call c-2 is not settled. \
-                 Settle it with tw resolve {run} c-2 done|not-done, or tw rollback {run}.\n"
+                 Settle it with toolweir resolve {run} c-2 done|not-done, or toolweir rollback {run}.\n"
             ),
             Some(0)
         )
@@ -128,7 +128,7 @@ fn rollback_with_an_unknown_compensator_waits_for_resolve() {
                  cause=transport_lost\n"
             ),
             format!(
-                "The upstream may have applied the compensator. Check it, run: tw resolve {by} \
+                "The upstream may have applied the compensator. Check it, run: toolweir resolve {by} \
                  c-1 done|not-done, then roll back again.\n"
             ),
             Some(0),
@@ -174,8 +174,8 @@ fn assert_waits_for_resolve(decision: &[&str], sent_when_settled: usize) {
             Some(1),
             String::new(),
             format!(
-                "tw: run {run} cannot be rolled back: whether c-2 (fake.make_thing, step \"t2\") \
-                 was compensated is unknown; settle it first with tw resolve {by} c-1 \
+                "toolweir: run {run} cannot be rolled back: whether c-2 (fake.make_thing, step \"t2\") \
+                 was compensated is unknown; settle it first with toolweir resolve {by} c-1 \
                  done|not-done\n"
             ),
             (1, 0),

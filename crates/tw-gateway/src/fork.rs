@@ -40,7 +40,7 @@ use crate::script::is_finished;
 use crate::waits::{PlannedWait, TakenEnd, WaitRequest, planned_waits, take_planned, taken_after};
 use crate::{Delivered, Fork, Gateway, GatewayError, RunHandle, Settlement, Start};
 
-/// What to fork and how. A step is named by its label, or by its call id as `tw runs show`
+/// What to fork and how. A step is named by its label, or by its call id as `toolweir runs show`
 /// prints it.
 #[derive(Debug, Clone, Copy)]
 pub struct ForkRequest<'a> {
@@ -483,7 +483,7 @@ impl Gateway {
             .filter(|call| matches!(call.fate, Fate::Unknown) && call.class != Some(Class::Read));
         if let Some(names) = names(unknown) {
             let reason = format!(
-                "the outcome of {names} is unknown; settle it first with tw resolve {parent} <call> done|not-done"
+                "the outcome of {names} is unknown; settle it first with toolweir resolve {parent} <call> done|not-done"
             );
             return Err(refused(parent, reason));
         }
@@ -496,7 +496,7 @@ impl Gateway {
                 Some(EffectState::Compensated) => rolled_back.insert(&call.id),
                 Some(_) => {
                     let reason = format!(
-                        "the compensation of {} is stuck; settle it first with tw rollback {}",
+                        "the compensation of {} is stuck; settle it first with toolweir rollback {}",
                         name(call),
                         applied.from.run
                     );
@@ -802,7 +802,7 @@ fn named<'a>(
             name(call)
         ),
         (None, _) => {
-            format!("it has no step {step:?}; see its calls with tw runs show {parent}")
+            format!("it has no step {step:?}; see its calls with toolweir runs show {parent}")
         }
     };
     Err(refused(parent, reason))

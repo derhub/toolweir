@@ -354,7 +354,7 @@ async fn a_rollback_whose_compensator_carries_a_secret_names_the_missing_login()
     );
 }
 
-/// `tw oauth login` refuses a server with such a header, so no login would ever come.
+/// `toolweir oauth login` refuses a server with such a header, so no login would ever come.
 #[tokio::test]
 async fn a_header_set_instead_of_the_login_ends_the_wait() {
     for logged_in in [false, true] {
@@ -506,7 +506,8 @@ async fn a_login_found_missing_at_the_send_does_not_open_the_breaker() {
         refused,
         Delivered::NotSent {
             call: call("c-1"),
-            reason: "upstream server notes needs a login; run tw oauth login notes".to_owned(),
+            reason: "upstream server notes needs a login; run toolweir oauth login notes"
+                .to_owned(),
         }
     );
     assert_eq!(notes.fake.calls().len(), 1);
@@ -524,7 +525,7 @@ async fn a_review_needs_the_login_of_the_servers_it_names() {
 
     assert_eq!(
         refused.unwrap_err().to_string(),
-        "remind cannot be reviewed: notes needs a login; run tw oauth login notes"
+        "remind cannot be reviewed: notes needs a login; run toolweir oauth login notes"
     );
 }
 
@@ -540,7 +541,7 @@ async fn the_catalog_names_the_missing_login_and_shows_no_token() {
         without.unavailable,
         [(
             server(),
-            "upstream server notes needs a login; run tw oauth login notes".to_owned()
+            "upstream server notes needs a login; run toolweir oauth login notes".to_owned()
         )]
     );
     let described: Vec<_> = with

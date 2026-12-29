@@ -1,5 +1,5 @@
 //! Per-server circuit breaker and sliding-window rate limit, shared by every process on
-//! the store. State machine of the legacy `src/upstream/circuit.rs`; time is wall time,
+//! the store. Time is wall time,
 //! because processes share no monotonic clock. A stamp in the future means the clock was
 //! set back, and counts as expired instead of blocking until the clock catches up.
 

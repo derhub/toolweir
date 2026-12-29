@@ -1,4 +1,4 @@
-//! Wakes sleeping runs, and purges old ones, while `tw mcp` serves. One thread holds the
+//! Wakes sleeping runs, and purges old ones, while `toolweir mcp` serves. One thread holds the
 //! scheduler lease, renews it, and looks for runs that are due; every other server on the
 //! same store only tries to take the lease over. A due run is resumed like any other, under
 //! its own lease.
@@ -113,7 +113,7 @@ fn serve(paths: &Paths, stopped: &mpsc::Receiver<()>, start: &impl Fn(RunId)) {
         };
         let message = format!("{err:#}");
         if noted.as_ref() != Some(&message) {
-            note(&format!("tw: cannot wake sleeping runs: {message}"));
+            note(&format!("toolweir: cannot wake sleeping runs: {message}"));
             noted = Some(message);
         }
         if ended(stopped, HEARTBEAT) {

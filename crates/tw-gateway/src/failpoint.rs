@@ -1,5 +1,5 @@
 //! `TW_FAILPOINT=<name>` aborts the process at the named point, so crash tests can stop
-//! a spawned `tw` between two steps of a call. Compiled out without `failpoints`.
+//! a spawned `toolweir` between two steps of a call. Compiled out without `failpoints`.
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Failpoint {

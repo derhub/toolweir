@@ -1,6 +1,5 @@
-//! Terminal approval for `tw call`, `tw rollback`, `tw approve`, and `tw scripts review`.
-//! Adapted from the legacy `src/promotion/approval.rs` (`tool_call_message`, `prompt_tty`),
-//! TTY only: without a terminal on stdin the call is declined, so nothing is approved by
+//! Terminal approval for `toolweir call`, `toolweir rollback`, `toolweir approve`, and
+//! `toolweir scripts review`. TTY only: without a terminal on stdin the call is declined, so nothing is approved by
 //! piping an answer in.
 
 use std::collections::BTreeSet;
@@ -13,7 +12,7 @@ use tw_model::{Class, SchemaHash, Target, WallMs};
 use crate::cli::{escape_control, escape_keeping_layout};
 
 pub(crate) struct TerminalApprover {
-    /// `--approve` of `tw call` or `tw rollback`: the user approved on the command line.
+    /// `--approve` of `toolweir call` or `toolweir rollback`: the user approved on the command line.
     pub(crate) preapproved: bool,
 }
 
@@ -88,7 +87,7 @@ pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
         )
     });
     format!(
-        "Approve tw {kind}{}?{carried_over}{not_in_parent}{repeats}{changed}{directory}\nClass: {class}{schema}\nArgs:\n{}",
+        "Approve toolweir {kind}{}?{carried_over}{not_in_parent}{repeats}{changed}{directory}\nClass: {class}{schema}\nArgs:\n{}",
         escape_control(&request.target.to_string()),
         escape_keeping_layout(&args)
     )
@@ -144,7 +143,7 @@ fn prompt_tty(message: &str, flag: &str, target: &Target) -> bool {
 /// Shows `message` and asks for a yes on the terminal. Without one the answer is no, and
 /// `otherwise` tells the user what to do instead.
 pub(crate) fn ask_tty(message: &str, otherwise: &str) -> bool {
-    eprintln!("\n--- tw approval request ---\n{message}");
+    eprintln!("\n--- toolweir approval request ---\n{message}");
     if !io::stdin().is_terminal() {
         eprintln!("Declined: stdin is not a terminal. {otherwise}");
         return false;
@@ -189,7 +188,7 @@ mod tests {
 
         assert_eq!(
             tool_call_message(&request),
-            "Approve tw upstream call stripe.pay\\u{feff}?\nClass: write\n\
+            "Approve toolweir upstream call stripe.pay\\u{feff}?\nClass: write\n\
              Schema: unlisted (the server could not be listed)\n\
              Args:\n{\n  \"to\\u{200b}\": \"a\\u{2028}b\\u{e0041}\"\n}"
         );
@@ -216,7 +215,7 @@ mod tests {
 
         assert_eq!(
             tool_call_message(&request),
-            "Approve tw file work/a.txt?\nDirectory: /files/w\\nk\nClass: write\nArgs:\n{\n  \"contents\": \"new\\n\"\n}"
+            "Approve toolweir file work/a.txt?\nDirectory: /files/w\\nk\nClass: write\nArgs:\n{\n  \"contents\": \"new\\n\"\n}"
         );
     }
 
@@ -246,7 +245,7 @@ mod tests {
 
         assert_eq!(
             tool_call_message(&request),
-            "Approve tw upstream call stripe.pay?\n\
+            "Approve toolweir upstream call stripe.pay?\n\
              Already sent: run r-1 call c-2 at 2024-02-29 23:59 UTC, with the same arguments. \
              Approving sends it again.\nClass: write\n\
              Schema: unlisted (the server could not be listed)\nArgs:\n{}"
@@ -272,7 +271,7 @@ mod tests {
         };
         assert_eq!(
             tool_call_message(&request),
-            "Approve tw upstream call fake.pay?\nNot sent before: the run this one was forked from did not send this write. The same script came to it now: it goes on where that run stopped, or something it read or waited for turned out otherwise.\nClass: write\nSchema: unlisted (the server could not be listed)\nArgs:\n{}"
+            "Approve toolweir upstream call fake.pay?\nNot sent before: the run this one was forked from did not send this write. The same script came to it now: it goes on where that run stopped, or something it read or waited for turned out otherwise.\nClass: write\nSchema: unlisted (the server could not be listed)\nArgs:\n{}"
         );
     }
 
@@ -301,7 +300,7 @@ mod tests {
 
         assert_eq!(
             tool_call_message(&request),
-            "Approve tw upstream call stripe.pay?\n\
+            "Approve toolweir upstream call stripe.pay?\n\
              Carried over: sending this write again was chosen when a run was forked. \
              That choice alone does not send it.\n\
              Already sent: run r-1 call c-2 at 2024-02-29 23:59 UTC, with the same arguments. \
@@ -342,7 +341,7 @@ mod tests {
 
         assert_eq!(
             message.split_once("\nClass").unwrap().0,
-            "Approve tw upstream call stripe.pay?\n\
+            "Approve toolweir upstream call stripe.pay?\n\
              Looks like an edit of run r-1 call c-2, sent at 2024-02-29 23:59 UTC. \
              Approving sends this one as well.\n\
              - \"memo\": \"x\"\n\
