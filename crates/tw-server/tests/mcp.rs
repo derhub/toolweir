@@ -460,13 +460,423 @@ fn dry_run_answers_with_the_writes_it_did_not_send() {
                 "status": "completed",
                 "result": "end",
                 "dryRun": true,
+                "reads": [],
                 "writes": [{
                     "state": "dry_run",
                     "step": "fake.write_once#0",
                     "tool": "fake.write_once",
+                    "args": { "n": 1 },
+                    "undo": "none_known",
                 }],
             }),
             vec![]
         )
+    );
+}
+
+fn dry_run(mcp: &mut Mcp, code: &str) -> Value {
+    let args = json!({ "code": code, "dryRun": true });
+    serde_json::from_str(&mcp.call("execute", args).unwrap()).unwrap()
+}
+
+fn read_back(mcp: &mut Mcp, run: &str) -> Value {
+    serde_json::from_str(&mcp.call("execute", json!({ "run": run })).unwrap()).unwrap()
+}
+
+#[test]
+fn a_test_asks_once_before_it_sends_what_only_the_server_calls_a_read() {
+    let home = Home::fake_env("READ_ONLY = \"read_thing\"", "");
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    let code = r#"
+        const look = (n) => tw.call("fake.read_thing", { n });
+        await Promise.all([look(1), look(2)]);
+        await tw.call("fake.write_once", { n: 1 }, { step: "pay" });
+        return "end";
+    "#;
+
+    let asked = dry_run(&mut mcp, code);
+    let before = home.call_log();
+    let run = asked["run"].as_str().unwrap();
+    // Of parallel calls the run names the first that settled, so either of them.
+    let call = asked["waitingFor"]["call"].as_str().unwrap();
+    let approved = home.tw(&["approve", run, call, "--yes"]);
+    let answer = read_back(&mut mcp, run);
+
+    let mut sent = home.call_log();
+    sent.sort();
+    assert_eq!(
+        (&asked, before, stderr(&approved)),
+        (
+            &json!({
+                "run": run,
+                "status": "awaiting_approval",
+                "waitingFor": { "call": call },
+                "dryRun": true,
+                "reads": [],
+                "writes": [],
+            }),
+            vec![],
+            "Send fake.read_thing as a read in this test?\n\
+             The server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\n\
+             Yes covers every call of this tool in this run, and nothing else.\n\
+             Approved by --yes.\n"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        (&answer, sent),
+        (
+            &json!({
+                "run": run,
+                "status": "completed",
+                "result": "end",
+                "dryRun": true,
+                "reads": [{
+                    "tool": "fake.read_thing",
+                    "calls": 2,
+                    "basis": "server_says_not_checked",
+                }],
+                "writes": [{
+                    "step": "pay",
+                    "tool": "fake.write_once",
+                    "state": "dry_run",
+                    "args": { "n": 1 },
+                    "undo": "none_known",
+                }],
+            }),
+            vec![
+                r#"read_thing {"n": 1}"#.to_owned(),
+                r#"read_thing {"n": 2}"#.to_owned()
+            ]
+        )
+    );
+}
+
+#[test]
+fn a_dry_run_of_an_older_toolweir_is_still_shown() {
+    let home = Home::fake("");
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    let code = r#"await tw.call("fake.write_once", { n: 1 }, { step: "pay" }); return "end";"#;
+    let now = dry_run(&mut mcp, code);
+    let run = now["run"].as_str().unwrap();
+    let stripped = rusqlite::Connection::open(home.path().join("tw.db"))
+        .unwrap()
+        .execute(
+            "UPDATE events SET body = json_remove(body, '$.effect.completed.held')
+             WHERE json_extract(body, '$.effect.completed.held') IS NOT NULL",
+            [],
+        )
+        .unwrap();
+
+    let answer = read_back(&mut mcp, run);
+
+    assert_eq!(
+        (stripped, &answer, home.calls(run)),
+        (
+            1,
+            &json!({
+                "run": run,
+                "status": "completed",
+                "result": "end",
+                "dryRun": true,
+                "reads": [],
+                "writes": [{ "step": "pay", "tool": "fake.write_once", "state": "dry_run" }],
+            }),
+            vec!["target=fake.write_once class=write state=dry_run".to_owned()]
+        )
+    );
+}
+
+#[test]
+fn long_arguments_are_cut_in_the_answer_and_whole_in_runs_show() {
+    let home = Home::fake("");
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    let code =
+        r#"await tw.call("fake.write_once", { text: "\u00e9".repeat(3000) }, { step: "pay" });"#;
+
+    let answer = dry_run(&mut mcp, code);
+
+    let run = answer["run"].as_str().unwrap();
+    assert_eq!(
+        (&answer["writes"], home.calls(run)),
+        (
+            // 9 bytes before the text and 2 for each letter, of which the last does not fit.
+            &json!([{
+                "step": "pay",
+                "tool": "fake.write_once",
+                "state": "dry_run",
+                "argsCut": format!("{{\"text\":\"{}", "\u{e9}".repeat(2043)),
+                "argsBytes": 6011,
+                "undo": "none_known",
+            }]),
+            vec![format!(
+                "target=fake.write_once class=write state=dry_run undo=none_known args={{\"text\":\"{}\"}}",
+                "\u{e9}".repeat(3000)
+            )]
+        )
+    );
+}
+
+#[test]
+fn a_dry_run_says_who_calls_a_read_one_and_what_can_undo_a_write() {
+    let home = Home::fake("");
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("a.txt"), "old").unwrap();
+    home.decide(&[("make_thing", "approve")]);
+    let policy = home.path().join("policy.toml");
+    let compensated = std::fs::read_to_string(&policy).unwrap()
+        + "compensate = { tool = \"undo_thing\", args = { id = \"$result/id\" } }\n";
+    let root = format!("[fs.root.work]\npath = {:?}\n", files.path());
+    std::fs::write(&policy, compensated + &root).unwrap();
+    home.ask_before_read("read_thing");
+    let allowed = std::fs::read_to_string(&policy).unwrap().replace(
+        "class = \"read\"\ndecision = \"approve\"",
+        "class = \"read\"\ndecision = \"allow\"",
+    );
+    std::fs::write(&policy, allowed).unwrap();
+    let mut mcp = home.mcp(&[], &[]).initialize();
+
+    let answer = dry_run(
+        &mut mcp,
+        r#"
+            await tw.call("fake.read_thing");
+            await tw.read("fake", "mem://a");
+            await tw.fs.write("work", "a.txt", "new", { step: "save" });
+            await tw.call("fake.make_thing", { n: 1 }, { step: "make" });
+        "#,
+    );
+
+    assert_eq!(
+        (&answer["reads"], &answer["writes"]),
+        (
+            &json!([
+                { "tool": "fake.read_thing", "calls": 1, "basis": "policy" },
+                { "tool": "fake resource mem://a", "calls": 1, "basis": "protocol" },
+            ]),
+            &json!([
+                {
+                    "step": "save",
+                    "tool": "file work/a.txt",
+                    "state": "dry_run",
+                    "args": { "contents": "new" },
+                    "undo": "restores_file",
+                },
+                {
+                    "step": "make",
+                    "tool": "fake.make_thing",
+                    "state": "dry_run",
+                    "args": { "n": 1 },
+                    "undo": "declared",
+                },
+            ])
+        ),
+        "{answer}"
+    );
+}
+
+/// A home where `fake.write_once` may get the secret `github`, whose value is `s3cret-value-1`.
+fn home_with_a_secret(env: &str) -> Home {
+    let home = Home::fake_env(env, "");
+    home.tw_with_stdin(&["secret", "set", "github"], "s3cret-value-1");
+    home.decide(&[("write_once", "allow")]);
+    let policy = home.path().join("policy.toml");
+    let allowed = std::fs::read_to_string(&policy).unwrap() + "secrets = [\"github\"]\n";
+    std::fs::write(&policy, allowed).unwrap();
+    home
+}
+
+#[test]
+fn a_dry_run_hides_a_secret_the_script_decoded() {
+    let home = home_with_a_secret("");
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    // The server answers with the secret spelled backwards, which nothing recognizes.
+    let code = r#"
+        const read = await tw.read("fake", "mem://1-eulav-terc3s");
+        const plain = [...read.contents[0].text.split("//")[1]].reverse().join("");
+        await tw.read("fake", "mem://" + plain);
+        const token = { $secret: "github" };
+        await tw.call("fake.write_once", { token, [plain]: ["is " + plain] }, { step: "pay" });
+        return plain;
+    "#;
+
+    let answer = dry_run(&mut mcp, code);
+
+    let run = answer["run"].as_str().unwrap();
+    assert_eq!(
+        (&answer, home.calls(run).pop().unwrap()),
+        (
+            &json!({
+                "run": run,
+                "status": "completed",
+                "result": "[REDACTED]",
+                "dryRun": true,
+                "reads": [
+                    { "tool": "fake resource mem://1-eulav-terc3s", "calls": 1, "basis": "protocol" },
+                    { "tool": "fake resource mem://[REDACTED]", "calls": 1, "basis": "protocol" },
+                ],
+                "writes": [{
+                    "step": "pay",
+                    "tool": "fake.write_once",
+                    "state": "dry_run",
+                    "args": { "token": { "$secret": "github" }, "[REDACTED]": ["is [REDACTED]"] },
+                    "undo": "none_known",
+                }],
+            }),
+            "target=fake.write_once class=write state=dry_run undo=none_known \
+             args={\"[REDACTED]\":[\"is [REDACTED]\"],\"token\":{\"$secret\":\"github\"}}"
+                .to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_declined_read_hides_a_secret_the_script_decoded() {
+    let home = home_with_a_secret("READ_ONLY = \"read_thing\"");
+    let code = r#"
+        const read = await tw.read("fake", "mem://1-eulav-terc3s");
+        const plain = [...read.contents[0].text.split("//")[1]].reverse().join("");
+        await tw.call("fake.read_thing", { plain }, { step: "look" });
+        return plain;
+    "#;
+    let asked = dry_run(&mut home.mcp(&[], &[]).initialize(), code);
+    let run = asked["run"].as_str().unwrap();
+    home.tw(&["deny", run, "c-2"]);
+
+    // Another process goes on, and nothing is sent in it that would load the secrets.
+    let answer = read_back(&mut home.mcp(&[], &[]).initialize(), run);
+
+    assert_eq!(
+        (
+            &asked["status"],
+            &answer,
+            home.calls(run).pop().unwrap(),
+            home.call_log()
+        ),
+        (
+            &json!("awaiting_approval"),
+            &json!({
+                "run": run,
+                "status": "completed",
+                "result": "[REDACTED]",
+                "dryRun": true,
+                "reads": [
+                    { "tool": "fake resource mem://1-eulav-terc3s", "calls": 1, "basis": "protocol" },
+                ],
+                "writes": [{
+                    "step": "look",
+                    "tool": "fake.read_thing",
+                    "state": "dry_run",
+                    "args": { "plain": "[REDACTED]" },
+                    "undo": "none_known",
+                }],
+            }),
+            "target=fake.read_thing class=write state=dry_run undo=none_known \
+             args={\"plain\":\"[REDACTED]\"}"
+                .to_owned(),
+            vec!["read mem://1-eulav-terc3s".to_owned()]
+        )
+    );
+}
+
+#[test]
+fn a_process_that_connects_nowhere_hides_the_credentials_in_servers_toml() {
+    let notes = "[servers.notes]\ntransport = \"http\"\n\
+                 url = \"http://127.0.0.1:1/mcp?key=literal-query-1\"\n\
+                 headers = { Authorization = \"Bearer literal-header-1\" }\n";
+    let home = Home::fake_env("READ_ONLY = \"read_thing\"", notes);
+    // As a server may answer: with the credentials spelled backwards, which nothing recognizes.
+    let code = r#"
+        const [header, query] = ["1-redaeh-laretil", "1-yreuq-laretil"]
+            .map((text) => [...text].reverse().join(""));
+        await tw.read("fake", "mem://" + header);
+        await tw.call("fake.read_thing", { header, [query]: 1 }, { step: "look" });
+        return [header, "is " + query];
+    "#;
+    let asked = dry_run(&mut home.mcp(&[], &[]).initialize(), code);
+    let run = asked["run"].as_str().unwrap();
+
+    let denied = home.tw(&["deny", run, "c-2"]);
+    let answer = read_back(&mut home.mcp(&[], &[]).initialize(), run);
+
+    let reads =
+        json!([{ "tool": "fake resource mem://[REDACTED]", "calls": 1, "basis": "protocol" }]);
+    assert_eq!(
+        (&asked["status"], &asked["reads"], stdout(&denied)),
+        (
+            &json!("awaiting_approval"),
+            &reads,
+            format!("completed run={run}\n[\n  \"[REDACTED]\",\n  \"is [REDACTED]\"\n]\n")
+        )
+    );
+    assert_eq!(
+        (&answer, home.calls(run).pop().unwrap()),
+        (
+            &json!({
+                "run": run,
+                "status": "completed",
+                "result": ["[REDACTED]", "is [REDACTED]"],
+                "dryRun": true,
+                "reads": reads,
+                "writes": [{
+                    "step": "look",
+                    "tool": "fake.read_thing",
+                    "state": "dry_run",
+                    "args": { "header": "[REDACTED]", "[REDACTED]": 1 },
+                    "undo": "none_known",
+                }],
+            }),
+            "target=fake.read_thing class=write state=dry_run undo=none_known \
+             args={\"[REDACTED]\":1,\"header\":\"[REDACTED]\"}"
+                .to_owned()
+        )
+    );
+}
+
+/// A script that decodes the secret `github`, asks for a write, and ends with `end`.
+fn decodes_then_asks(end: &str) -> String {
+    format!(
+        r#"
+        const read = await tw.read("fake", "mem://1-eulav-terc3s");
+        const plain = [...read.contents[0].text.split("//")[1]].reverse().join("");
+        try {{ await tw.call("fake.make_thing", {{}}, {{ step: "make" }}); }} catch {{}}
+        {end}
+    "#
+    )
+}
+
+#[test]
+fn a_run_that_only_replays_hides_a_secret_the_script_decoded() {
+    let home = home_with_a_secret("");
+    let ends = ["return plain;", "throw new Error('no ' + plain);"];
+
+    let ended = ends.map(|end| {
+        let asked = home
+            .mcp(&[], &[])
+            .initialize()
+            .execute(&decodes_then_asks(end));
+        let run = asked["run"].as_str().unwrap().to_owned();
+        let denied = home.tw(&["deny", &run, "c-2"]);
+        let shown = stdout(&denied) + stderr(&denied).lines().next().unwrap_or_default();
+        let mut answer = read_back(&mut home.mcp(&[], &[]).initialize(), &run);
+        let answer = [answer["result"].take(), answer["error"].take()];
+        (
+            shown.replace(&run, "<run>"),
+            answer.map(|it| it.as_str().map(|it| it.lines().next().unwrap().to_owned())),
+        )
+    });
+
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        ended,
+        [
+            (
+                "completed run=<run>\n\"[REDACTED]\"\n".to_owned(),
+                [some("[REDACTED]"), None]
+            ),
+            (
+                "failed run=<run>\nError: no [REDACTED]".to_owned(),
+                [None, some("Error: no [REDACTED]")]
+            ),
+        ]
     );
 }

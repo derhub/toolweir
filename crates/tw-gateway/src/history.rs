@@ -11,6 +11,7 @@ use tw_model::{
     WaitEvent, WallMs,
 };
 
+use crate::claimed::ClaimedReads;
 use crate::waits::{PastWait, WaitRequest, requested, slept};
 use crate::{Delivered, Gateway, GatewayError, Settlement};
 
@@ -25,6 +26,7 @@ pub(crate) struct History {
     /// Outcomes not yet delivered again, in the order their events were committed.
     settled: VecDeque<(u32, Settlement)>,
     asked: HashMap<ContentKey, Asked>,
+    pub(crate) claimed: ClaimedReads,
 }
 
 /// What the run has asked the user about some content, in any of its calls.
@@ -44,6 +46,8 @@ pub(crate) struct PastCall {
     /// The class and schema the user was last asked about. Once the state is
     /// `Sendable`, the user approved exactly these.
     pub(crate) asked: Option<(Class, SchemaHash)>,
+    /// The user was last asked whether to send it as the read its server says it is.
+    pub(crate) claimed_read: bool,
     /// The earlier send the user was last shown; approving accepted it.
     pub(crate) repeats: Option<EarlierSend>,
     /// The attempt fixed when the call was resolved as not done, or shown as a changed or
@@ -59,7 +63,7 @@ pub(crate) enum PastState {
     AwaitingApproval(WallMs),
     Unknown(WallMs, UnknownCause),
     /// Approved, resolved as not done, or not sent with a retry left: the resumed run
-    /// sends it.
+    /// sends it. Also a declined claimed read, which is then held back as a write.
     Sendable,
 }
 
@@ -198,6 +202,7 @@ impl Gateway {
                     state: PastState::Sendable,
                     class: None,
                     asked: None,
+                    claimed_read: false,
                     repeats: None,
                     attempt: None,
                     directory: None,
@@ -217,13 +222,17 @@ impl Gateway {
                     schema,
                     reason,
                     directory,
+                    claimed_read,
                     ..
                 } => {
                     call.directory.clone_from(directory);
+                    call.claimed_read = *claimed_read;
                     call.state = PastState::AwaitingApproval(event.at);
                     call.class = Some(*class);
                     call.asked = Some((*class, *schema));
-                    history.ask(call.content, reason);
+                    if !claimed_read {
+                        history.ask(call.content, reason);
+                    }
                     match reason {
                         ApprovalReason::Policy | ApprovalReason::NotInParent => {}
                         ApprovalReason::Repeats(earlier) => call.repeats = Some(earlier.clone()),
@@ -235,6 +244,13 @@ impl Gateway {
                     }
                     endings.remove(&id);
                     continue;
+                }
+                EffectEvent::ApprovalDecided { approved, .. } if call.claimed_read => {
+                    if let Some((_, schema)) = call.asked {
+                        let target = call.step.target().clone();
+                        history.claimed.record(target, schema, *approved);
+                    }
+                    None
                 }
                 EffectEvent::ApprovalDecided { approved: true, .. } => None,
                 EffectEvent::ApprovalDecided {

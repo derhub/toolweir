@@ -71,7 +71,9 @@ user to run the `toolweir resume <run>` it names; executing again would repeat t
 sleeping and awaiting_signal are not errors: the run goes on by itself at waitingFor.wakeAt or once the \
 signal is sent. Pass { script, input? } instead of { code } to run one reviewed script, or { run } to get what became of a run, or to continue one that can go on. \
 With dryRun: true reads are sent and writes are not: `writes` lists each write that would have been \
-sent, and the script gets a stand-in result for it.";
+sent, with its args (argsCut when they are long) and undo, what is known to reverse it, and the script gets \
+a stand-in result for it. `reads` lists what was sent as a read and on what basis; for \
+server_says_not_checked the user was asked once and only the server says that it reads.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -145,3 +145,45 @@ async fn what_a_request_reaches_changes_with_the_value() {
     assert!(unset.is_none() && first.is_some());
     assert_eq!((first == same, first == changed), (true, false));
 }
+
+#[test]
+fn credentials_are_known_without_a_connection() {
+    let it = Fixture::new();
+    let upstream = upstream(
+        "transport = \"http\"\nurl = \"http://127.0.0.1:1/mcp?a=lit-1&b=${secret:notes_key}\"\n\
+         headers = { X-One = \"Bearer lit-2\", X-Two = \"id ${secret:notes_key}\" }",
+    );
+    let credentials = || {
+        let known = it.vault.known_values(&upstream.secret_names()).unwrap();
+        upstream.credentials(&it.vault, &known).unwrap()
+    };
+
+    let unset = credentials();
+    it.set(VALUE);
+    let set = credentials();
+
+    // Of each header its last word too, of each query value how it is written in the URL,
+    // with `+` for a space, and decoded.
+    assert_eq!(
+        (unset, set),
+        (
+            ["lit-2", "Bearer lit-2", "lit-1", "lit-1", "lit-1"]
+                .map(str::to_owned)
+                .to_vec(),
+            [
+                "lit-2",
+                "Bearer lit-2",
+                "value/42",
+                "id ghp value/42",
+                "lit-1",
+                "lit-1",
+                "lit-1",
+                "ghp%20value%2F42",
+                "ghp+value/42",
+                "ghp value/42",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        )
+    );
+}

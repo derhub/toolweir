@@ -181,6 +181,7 @@ fn approval_requested(call: &str, class: Class) -> Body {
         args_digest: ArgsDigest::compute(&key(), &json!({})),
         reason: ApprovalReason::Policy,
         directory: None,
+        claimed_read: false,
     })
 }
 

@@ -10,6 +10,7 @@
 
 mod approval;
 mod catalog;
+mod claimed;
 mod failpoint;
 mod fork;
 mod fs;
@@ -21,6 +22,7 @@ mod review;
 mod saga;
 mod scheduler;
 mod script;
+mod undo;
 mod waits;
 
 use std::cell::{Cell, Ref, RefCell};
@@ -33,7 +35,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use thiserror::Error;
 use tw_model::{
-    BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, IdentifierError, LineageId, Mode,
+    BlobRef, CallId, DigestKey, EarlierSend, ForkOrigin, Held, IdentifierError, LineageId, Mode,
     ReviewHash, RuleId, RunId, ScriptName, SecretName, Seed, ServerName, SignalName, StepAssigner,
     StepLabel, Target, UnknownCause, WallMs,
 };
@@ -74,6 +76,8 @@ pub enum GatewayError {
     Random(String),
     #[error("cannot load secret {name} for scrubbing: {source}")]
     Vault { name: String, source: VaultError },
+    #[error("cannot load the credentials of server {server} for scrubbing: {reason}")]
+    Credentials { server: ServerName, reason: String },
     #[error("run {0} is held by a live toolweir process; retry after it exits")]
     RunBusy(RunId),
     #[error("run {run}: blob {blob} is missing")]
@@ -142,6 +146,9 @@ pub struct ApprovalRequest<'a> {
     pub carried_over: bool,
     /// A fork of an unedited script came to a write no run above it sent.
     pub not_in_parent: bool,
+    /// Only the server says that the tool reads. The answer covers every call of it in this dry
+    /// run, and a no holds them back as writes.
+    pub claimed_read: bool,
     /// The call looks like an edit of this write; approving sends it as well.
     pub changed: Option<EarlierWrite<'a>>,
 }
@@ -252,8 +259,8 @@ pub struct Gateway {
     vault: Vault,
     /// Every secret value known to this process; scrubbed from all it stores or returns.
     scrubber: RefCell<Scrubber>,
-    /// Whether `scrubber` holds every policy and vault secret yet; done on first need,
-    /// so commands that read no upstream reply never touch the secrets.
+    /// Whether `scrubber` holds what [`Self::seed_scrubber`] loads yet; done on first need,
+    /// so commands that show nothing a server or script made never touch the secrets.
     seeded: Cell<bool>,
     /// Unique per gateway (pid plus a random nonce), so two holders never share a lease
     /// and the epoch fences each of them.
@@ -422,15 +429,22 @@ impl Gateway {
     }
 
     /// Appends `Finished` and gives up the lease. `Ok` completes the run with `result`;
-    /// `Err` fails it with the message. Returns what was recorded, scrubbed of secrets.
+    /// `Err` fails it with the message. Returns what was recorded, scrubbed of secrets. When
+    /// they cannot be loaded, a script run stays open to be resumed. A run that nothing resumes
+    /// can only fail then: whatever could complete one loads them first.
     pub fn finish(
         &self,
         run: &RunHandle,
         end: Result<&Value, &str>,
     ) -> Result<Value, GatewayError> {
-        let (end, completed) = match end {
-            Ok(result) => (result.clone(), true),
-            Err(message) => (Value::from(message), false),
+        // A resumed run may have sent nothing in this process, so nothing loaded them yet.
+        let seeded = self.seed_scrubber();
+        let (end, completed) = match (end, seeded) {
+            // Nothing resumes this run, so it ends now, without the message.
+            (Err(_), Err(unloaded)) if !run.suspends => (Value::from(unloaded.to_string()), false),
+            (_, Err(unloaded)) => return Err(unloaded),
+            (Ok(result), Ok(())) => (result.clone(), true),
+            (Err(message), Ok(())) => (Value::from(message), false),
         };
         let recorded = self.scrubber.borrow().scrub_json(&end);
         let blob = self.put_json(&run.run, &recorded)?;
@@ -482,9 +496,10 @@ impl Gateway {
         names
     }
 
-    /// Loads all of [`Self::secret_names`] into the scrubber, so a tool that echoes one is
-    /// scrubbed even when this process never binds it (plain text arguments, recovery).
-    /// Unset secrets are skipped; any other failure refuses the call path that needed it.
+    /// Loads all of [`Self::secret_names`], and the credentials and stored login of every
+    /// server, into the scrubber. So each is scrubbed even when this process never binds it
+    /// (plain text arguments, recovery) or connects to its server (replay, a run shown).
+    /// Unset secrets are skipped; any other failure refuses the path that needed it.
     fn seed_scrubber(&self) -> Result<(), GatewayError> {
         if self.seeded.get() {
             return Ok(());
@@ -496,11 +511,32 @@ impl Gateway {
                 name: name.to_string(),
                 source,
             })?;
-        for (_, value) in &known {
-            self.scrubber.borrow_mut().add(value.expose());
+        let credentials = self
+            .upstream
+            .credentials(&self.vault, &known)
+            .map_err(|(server, reason)| GatewayError::Credentials { server, reason })?;
+        let known = known.iter().map(|(_, value)| value.expose());
+        for value in known.chain(credentials.iter().map(String::as_str)) {
+            self.scrubber.borrow_mut().add(value);
         }
         self.seeded.set(true);
         Ok(())
+    }
+
+    /// `text` with every secret redacted, for showing what a script put together.
+    pub fn redacted(&self, text: &str) -> Result<String, GatewayError> {
+        self.seed_scrubber()?;
+        Ok(self.scrubber.borrow().scrub_str(text))
+    }
+
+    /// The arguments of a write a dry run held back, with secrets redacted; `None` once
+    /// retention deleted them.
+    pub fn held_args(&self, run: &RunId, held: &Held) -> Result<Option<Value>, GatewayError> {
+        match self.blob_json(run, held.args) {
+            Ok(args) => Ok(Some(args)),
+            Err(GatewayError::ShreddedBlob { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     fn blob_json(&self, run: &RunId, blob: BlobRef) -> Result<Value, GatewayError> {

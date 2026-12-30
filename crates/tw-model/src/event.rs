@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::class::{Class, Outcome, UnknownCause};
+use crate::class::{Class, Outcome, Undo, UnknownCause};
 use crate::fork::ForkOrigin;
 use crate::ids::{
     BlobRef, CallId, LineageId, RuleId, RunId, ScriptName, Seq, ServerName, SignalId, SignalName,
@@ -169,8 +169,13 @@ pub enum EffectEvent {
         /// As in `Intended`; approving allows the call only there.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         directory: Option<PathBuf>,
+        /// Only the server says that the tool reads, and the question is whether this dry run
+        /// may take its word. The answer covers every call of the tool in the run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claimed_read: bool,
     },
-    /// Refusing ends the call; approving lets the resumed run send it.
+    /// Refusing ends the call, or holds a claimed read back as a write; approving lets the
+    /// resumed run send it.
     ApprovalDecided {
         call: CallId,
         approved: bool,
@@ -197,6 +202,9 @@ pub enum EffectEvent {
         /// What was not sent, for `DryRun`, which no `Intended` precedes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issued: Option<Issued>,
+        /// The write itself, for `DryRun`; absent from older events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<Held>,
     },
     /// A forked run took the call's outcome from its parent; nothing was sent.
     Reused {
@@ -317,6 +325,16 @@ pub enum ScriptVerdict {
 pub struct Issued {
     pub step: StepKey,
     pub args_digest: ArgsDigest,
+}
+
+/// A write a dry run held back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// With secret handles in place, and every secret and credential known then redacted: they
+    /// are only shown, never sent.
+    pub args: BlobRef,
+    /// As known when the write was held back; policy may change later.
+    pub undo: Undo,
 }
 
 /// An upstream key, where in the arguments it was put, and what was sent where. A resend is

@@ -23,7 +23,7 @@ impl Approver for TerminalApprover {
             eprintln!("{message}\nApproved by --approve.");
             return true;
         }
-        prompt_tty(&message, "--approve", request.target)
+        prompt_tty(&message, "--approve", request)
     }
 }
 
@@ -34,12 +34,18 @@ pub(crate) fn confirm(request: &ApprovalRequest<'_>, yes: bool) -> bool {
         eprintln!("{message}\nApproved by --yes.");
         return true;
     }
-    prompt_tty(&message, "--yes", request.target)
+    prompt_tty(&message, "--yes", request)
 }
 
 /// Text every approval prompt shows. The tool name and arguments come from the user and
 /// the upstream, so hidden characters are escaped and the name cannot add lines.
 pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
+    if request.claimed_read {
+        return format!(
+            "Send {} as a read in this test?\nThe server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\nYes covers every call of this tool in this run, and nothing else.",
+            escape_control(&request.target.to_string())
+        );
+    }
     // `{:#}` on a `Value` is its pretty JSON and cannot fail.
     let args = format!("{:#}", Value::Object(request.args.clone()));
     let class = match request.class {
@@ -132,8 +138,9 @@ fn utc_minute(at: WallMs) -> String {
 }
 
 /// `flag` is the option that approves without a terminal.
-fn prompt_tty(message: &str, flag: &str, target: &Target) -> bool {
-    let allow = match target {
+fn prompt_tty(message: &str, flag: &str, request: &ApprovalRequest<'_>) -> bool {
+    let allow = match request.target {
+        _ if request.claimed_read => "make it a read in policy.toml".to_owned(),
         Target::Fs { root, .. } => format!("allow it in [fs.root.{root}] of policy.toml"),
         _ => "allow the tool in policy.toml with the schema above".to_owned(),
     };
@@ -183,6 +190,7 @@ mod tests {
             repeats: None,
             carried_over: false,
             not_in_parent: false,
+            claimed_read: false,
             changed: None,
         };
 
@@ -210,6 +218,7 @@ mod tests {
             repeats: None,
             carried_over: false,
             not_in_parent: false,
+            claimed_read: false,
             changed: None,
         };
 
@@ -240,6 +249,7 @@ mod tests {
             repeats: Some(&earlier),
             carried_over: false,
             not_in_parent: false,
+            claimed_read: false,
             changed: None,
         };
 
@@ -267,6 +277,7 @@ mod tests {
             repeats: None,
             carried_over: false,
             not_in_parent: true,
+            claimed_read: false,
             changed: None,
         };
         assert_eq!(
@@ -295,6 +306,7 @@ mod tests {
             repeats: Some(&earlier),
             carried_over: true,
             not_in_parent: false,
+            claimed_read: false,
             changed: None,
         };
 
@@ -331,6 +343,7 @@ mod tests {
             repeats: None,
             carried_over: false,
             not_in_parent: false,
+            claimed_read: false,
             changed: Some(EarlierWrite {
                 sent: &sent,
                 args: old.as_object().unwrap(),
@@ -348,6 +361,33 @@ mod tests {
              + \"note\\n+\": \"y\\u{202e}\\n\"\n\
              - \"sum\": 1\n\
              + \"sum\": 2"
+        );
+    }
+
+    #[test]
+    fn tool_call_message_asks_whether_to_believe_the_server_about_a_read() {
+        let target = Target::Tool {
+            server: ServerName::parse("fake").unwrap(),
+            tool: ToolName::parse("look\u{202e}").unwrap(),
+        };
+        let request = ApprovalRequest {
+            target: &target,
+            args: &Map::new(),
+            class: Class::Read,
+            schema: SchemaHash::UNLISTED,
+            directory: None,
+            repeats: None,
+            carried_over: false,
+            not_in_parent: false,
+            claimed_read: true,
+            changed: None,
+        };
+
+        assert_eq!(
+            tool_call_message(&request),
+            "Send fake.look\\u{202e} as a read in this test?\n\
+             The server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\n\
+             Yes covers every call of this tool in this run, and nothing else."
         );
     }
 

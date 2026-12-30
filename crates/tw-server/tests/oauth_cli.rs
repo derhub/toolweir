@@ -13,6 +13,7 @@ use common::*;
 use fixtures::{FakeHttp, browse};
 use serde_json::{Value, json};
 use tw_model::SchemaHash;
+use tw_secrets::{FileKeyStore, KeyStore};
 
 const NOTE: &str = r#"
     const { content } = await tw.call("notes.note", { text: "a" });
@@ -295,4 +296,169 @@ fn a_login_that_cannot_be_made_is_an_error() {
             Some(1)
         )
     );
+}
+
+/// Decodes everything secret in a login, as a server may answer it spelled backwards, and
+/// asks for a read only the server calls one.
+const DECODES_LOGIN: &str = r#"
+    const plain = ["1-nekot-ssecca", "1-nekot-hserfer", "1-terces-ppa"]
+        .map((text) => [...text].reverse().join(""));
+    await tw.read("notes", "mem://" + plain[0]).catch(() => null);
+    await tw.call("notes.whoami", { plain }, { step: "look" });
+    return plain;
+"#;
+
+fn dry_run(notes: &Notes, code: &str) -> Value {
+    let args = json!({ "code": code, "dryRun": true });
+    let mut mcp = notes.home.mcp(&[], &[]).initialize();
+    serde_json::from_str(&mcp.call("execute", args).unwrap()).unwrap()
+}
+
+fn read_back(notes: &Notes, run: &str) -> Value {
+    let mut mcp = notes.home.mcp(&[], &[]).initialize();
+    serde_json::from_str(&mcp.call("execute", json!({ "run": run })).unwrap()).unwrap()
+}
+
+/// What another process answers for a run of [`DECODES_LOGIN`] whose read was declined.
+fn declined(run: &str) -> Value {
+    json!({
+        "run": run,
+        "status": "completed",
+        "result": ["[REDACTED]", "[REDACTED]", "[REDACTED]"],
+        "dryRun": true,
+        "reads": [
+            { "tool": "notes resource mem://[REDACTED]", "calls": 1, "basis": "protocol" },
+        ],
+        "writes": [{
+            "step": "look",
+            "tool": "notes.whoami",
+            "state": "dry_run",
+            "args": { "plain": ["[REDACTED]", "[REDACTED]", "[REDACTED]"] },
+            "undo": "none_known",
+        }],
+    })
+}
+
+#[test]
+fn a_process_that_connects_nowhere_hides_a_stored_login() {
+    let notes = Notes::new();
+    notes.fake.set_mode("secret");
+    notes.login();
+    let asked = dry_run(&notes, DECODES_LOGIN);
+    let run = asked["run"].as_str().unwrap();
+
+    let denied = notes.home.tw(&["deny", run, "c-2"]);
+    let answer = read_back(&notes, run);
+
+    assert_eq!(
+        (
+            stdout(&denied),
+            answer,
+            notes.home.calls(run).pop().unwrap()
+        ),
+        (
+            format!(
+                "completed run={run}\n[\n  \"[REDACTED]\",\n  \"[REDACTED]\",\n  \"[REDACTED]\"\n]\n"
+            ),
+            declined(run),
+            "target=notes.whoami class=write state=dry_run undo=none_known \
+             args={\"plain\":[\"[REDACTED]\",\"[REDACTED]\",\"[REDACTED]\"]}"
+                .to_owned()
+        ),
+        "{}",
+        stderr(&denied)
+    );
+}
+
+/// Where the test key store keeps the only login of `home`.
+fn login_entry(home: &Home) -> std::path::PathBuf {
+    std::fs::read_dir(home.keystore())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        // "toolweir.tw.oauth" in hex, as the test key store names its files.
+        .find(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with("746f6f6c776569722e74772e6f61757468.")
+        })
+        .unwrap()
+}
+
+#[test]
+fn an_unreadable_login_that_headers_replace_is_to_be_deleted() {
+    let home = Home::fake(
+        "[servers.notes]\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+         headers = { Authorization = \"Bearer header-token-1\" }\n",
+    );
+    home.decide(&[("write_once", "allow")]);
+    let account = format!("notes@{}", home.path().canonicalize().unwrap().display());
+    FileKeyStore::new(home.keystore())
+        .set("toolweir.tw.oauth", &account, b"{ access-token-1")
+        .unwrap();
+    let call = ["call", "fake.write_once", WRITE_ARGS];
+
+    let refused = home.tw(&call);
+    let ended = stdout(&home.tw(&["runs", "list"]));
+    std::fs::remove_file(login_entry(&home)).unwrap();
+    let sent = home.tw(&call);
+
+    assert_eq!(
+        (refused.status.code(), stdout(&refused), stderr(&refused)),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "toolweir: cannot load the credentials of server notes for scrubbing: its stored \
+                 login cannot be read; delete the keychain entry with service toolweir.tw.oauth \
+                 and account '{account}'\n"
+            )
+        )
+    );
+    assert!(ended.contains(" state=failed "), "{ended}");
+    assert_eq!(
+        (sent.status.code(), home.call_log()),
+        (Some(0), vec![r#"write_once {"n": 1}"#.to_owned()]),
+        "{}",
+        stderr(&sent)
+    );
+}
+
+#[test]
+fn nothing_is_shown_while_a_stored_login_cannot_be_read() {
+    let notes = Notes::new();
+    notes.fake.set_mode("secret");
+    notes.login();
+    let asked = dry_run(&notes, DECODES_LOGIN);
+    let run = asked["run"].as_str().unwrap();
+    let entry = login_entry(&notes.home);
+    let login = std::fs::read(&entry).unwrap();
+    std::fs::write(&entry, "{ access-token-1").unwrap();
+
+    let denied = notes.home.tw(&["deny", run, "c-2"]);
+    let called = notes.home.tw(&["call", "notes.note", r#"{"text":"a"}"#]);
+    let answer = read_back(&notes, run);
+    std::fs::write(&entry, login).unwrap();
+
+    let why = format!(
+        "cannot load the credentials of server notes for scrubbing: its stored login cannot be read; run {} oauth login notes",
+        notes.home.toolweir()
+    );
+    assert_eq!(
+        (stdout(&denied), stderr(&denied), denied.status.code()),
+        (String::new(), format!("toolweir: {why}\n"), Some(1))
+    );
+    assert_eq!(
+        (stdout(&called), stderr(&called), called.status.code()),
+        (String::new(), format!("toolweir: {why}\n"), Some(1))
+    );
+    assert_eq!(
+        answer,
+        json!({
+            "run": run,
+            "status": "interrupted",
+            "error": why,
+            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"),
+            "dryRun": true,
+        })
+    );
+    assert_eq!(read_back(&notes, run), declined(run));
 }

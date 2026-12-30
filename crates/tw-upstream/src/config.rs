@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tw_model::{SecretName, ServerName};
-use tw_secrets::Vault;
+use tw_secrets::{SecretValue, Vault};
 use url::{Host, Url};
 
 use crate::reference::{self, Filled};
@@ -126,6 +126,25 @@ impl HttpServer {
             found.push(decoded.into_owned());
         }
         found
+    }
+
+    /// [`Self::credentials`] with the `known` secrets in place of their references. A header
+    /// or query value that refers to another secret, which is unset or put in by a proxy, is
+    /// left out: this process does not know what is sent there.
+    pub(crate) fn known_credentials(&self, known: &[(SecretName, SecretValue)]) -> Vec<String> {
+        let mut bound = self.clone();
+        bound.headers.clear();
+        for (name, value) in &self.headers {
+            if let Some(value) = reference::fill_known(value, known, str::to_owned) {
+                bound.headers.insert(name.clone(), value);
+            }
+        }
+        let pairs = self.url.query().unwrap_or_default().split('&');
+        let pairs: Vec<_> = pairs
+            .filter_map(|pair| reference::fill_known(pair, known, reference::query_encoded))
+            .collect();
+        bound.url.set_query(Some(&pairs.join("&")));
+        bound.credentials()
     }
 }
 

@@ -495,9 +495,10 @@ fn ordinary_words_and_numbers_are_not_stored_and_scripts_with_them_run() {
         .initialize()
         .execute("return [true, false, 512, 4096, 12345];");
 
+    // The query and header values stay plain text, and are redacted like any other.
     assert_eq!(
         answer["result"],
-        json!([true, false, 512, 4096, 12345]),
+        json!([true, false, 512, "[REDACTED]", "[REDACTED]"]),
         "{answer}"
     );
     assert_eq!(

@@ -365,7 +365,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         } => runs::list(&gateway.store()),
         GatewayCommand::Runs {
             command: RunsCommand::Show { run },
-        } => runs::show(&gateway.store(), &RunId::parse(&run)?),
+        } => runs::show(&gateway, &RunId::parse(&run)?),
         GatewayCommand::Resolve {
             run,
             call,

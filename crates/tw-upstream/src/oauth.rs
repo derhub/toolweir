@@ -43,6 +43,15 @@ impl Login {
     pub(crate) fn is_for(&self, server: &HttpServer) -> bool {
         self.url == server.url.as_str()
     }
+
+    /// What must not show up in what a server answers.
+    fn secrets(&self) -> impl Iterator<Item = &str> {
+        let app = self.app.secret.as_ref().map(|secret| match secret {
+            AppSecret::Basic(secret) | AppSecret::Post(secret) => secret,
+        });
+        let tokens = [Some(&self.tokens.access), self.tokens.refresh.as_ref(), app];
+        tokens.into_iter().flatten().map(String::as_str)
+    }
 }
 
 /// The OAuth client toolweir is to an authorization server.
@@ -305,18 +314,8 @@ impl Logins<'_> {
     }
 
     fn add_to_scrubber(&self, login: &Login) {
-        let secret = login.app.secret.as_ref().map(|secret| match secret {
-            AppSecret::Basic(secret) | AppSecret::Post(secret) => secret,
-        });
         let mut scrubber = self.scrubber.borrow_mut();
-        for value in [
-            Some(&login.tokens.access),
-            login.tokens.refresh.as_ref(),
-            secret,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for value in login.secrets() {
             scrubber.add(value);
         }
     }
@@ -346,6 +345,28 @@ pub(crate) fn login_command(vault: &Vault, server: &ServerName) -> String {
 pub(crate) fn stored(vault: &Vault, server: &ServerName) -> Result<Option<Login>, String> {
     let text = vault.login(server).map_err(|err| err.to_string())?;
     Ok(text.and_then(|text| serde_json::from_str(text.expose()).ok()))
+}
+
+/// The secrets in the login of `server`, whatever URL it was made for. One this toolweir
+/// cannot read is an error here: its secrets could not be found in a text.
+pub(crate) fn stored_secrets(
+    vault: &Vault,
+    server: &ServerName,
+    config: &HttpServer,
+) -> Result<Vec<String>, String> {
+    let Some(text) = vault.login(server).map_err(|err| err.to_string())? else {
+        return Ok(Vec::new());
+    };
+    // Its error may quote the login.
+    let login: Login = serde_json::from_str(text.expose()).map_err(|_| {
+        // `oauth login` replaces it, but refuses a server whose headers set an authorization.
+        let step = match config.sets_authorization() {
+            true => format!("delete {}", vault.login_entry(server)),
+            false => format!("run {}", login_command(vault, server)),
+        };
+        format!("its stored login cannot be read; {step}")
+    })?;
+    Ok(login.secrets().map(str::to_owned).collect())
 }
 
 pub(crate) fn store(vault: &Vault, server: &ServerName, login: &Login) -> Result<(), String> {

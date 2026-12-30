@@ -9,11 +9,11 @@ pub mod keys;
 pub mod numbers;
 pub mod secret;
 
-pub use class::{Class, Decision, Outcome, UnknownCause};
+pub use class::{Class, Decision, Outcome, Undo, UnknownCause};
 pub use event::{
-    ApprovalReason, Body, ChangedWrite, Compensation, EarlierSend, EffectEvent, Event, Issued,
-    MODEL_VERSION, Mode, Replaced, Resolution, Resolver, RunEnd, ScriptRun, ScriptVerdict, SentKey,
-    WaitEvent, Waiting,
+    ApprovalReason, Body, ChangedWrite, Compensation, EarlierSend, EffectEvent, Event, Held,
+    Issued, MODEL_VERSION, Mode, Replaced, Resolution, Resolver, RunEnd, ScriptRun, ScriptVerdict,
+    SentKey, WaitEvent, Waiting,
 };
 pub use fork::{Disposition, ForkOrigin};
 pub use ids::{

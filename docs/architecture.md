@@ -36,7 +36,7 @@ what the log says, and state is computed from it.
 - **Policy is pinned to a schema hash.** A review covers the tool that was seen. A server that
   changes a tool loses the trust given to it, not only its name.
 - **`readOnlyHint` is ignored, `destructiveHint` is not.** A server may ask for more care, not
-  for less.
+  for less. Only a dry run mentions the hint: it asks whether to believe it for that run.
 - **Approval in a terminal only.** An approval prompt through the agent's own client could be
   answered by the agent's side.
 - **Unknown is a state, not an error.** Treating a lost reply as failure repeats writes;
@@ -73,8 +73,8 @@ not checked. A marker that is encoded or cut is not recognized.
 
 **Over-redaction.** Every header value and URL query value in `servers.toml` is treated as a
 credential, except `true` and `false`. With `?mode=full`, the word `full` is redacted in all
-results, and `tw.fs` refuses files that hold it. A credential in the URL path is not recognized
-at all.
+results, also of scripts that never call that server, and `tw.fs` refuses files that hold it. A
+credential in the URL path is not recognized at all.
 
 **Private authorization servers.** A login to an MCP server at a public address may only lead
 to public addresses. A public server whose authorization server has a private address is not

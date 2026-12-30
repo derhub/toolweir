@@ -110,6 +110,7 @@ fn ledger_not_sent_write_may_be_reserved_again() {
         reason: None,
         will_retry: false,
         issued: None,
+        held: None,
         call: call_id("c1"),
         outcome: Outcome::NotSent,
     });
@@ -184,6 +185,7 @@ fn not_sent_after_unknown_is_refused_and_blocks_resend() {
         reason: None,
         will_retry: false,
         issued: None,
+        held: None,
         call: call_id("c1"),
         outcome: Outcome::NotSent,
     });
@@ -393,6 +395,7 @@ fn compensation_moves_only_an_applied_write_and_its_success_is_final() {
             reason: None,
             will_retry: false,
             issued: None,
+            held: None,
         })
     };
     let step = StepKey::Compensation {

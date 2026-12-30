@@ -384,6 +384,12 @@ impl Vault {
             .map_err(|_| VaultError::Keychain(format!("the login to {server} is not UTF-8")))
     }
 
+    /// The keychain entry of the login to `server`, for a user who has to delete it.
+    pub fn login_entry(&self, server: &ServerName) -> String {
+        let account = hint::quoted(&self.account(server.as_str()));
+        format!("the keychain entry with service {LOGIN_SERVICE} and account {account}")
+    }
+
     /// Replaces the login to `server`. The caller holds its lock.
     pub fn set_login(&self, server: &ServerName, login: &SecretValue) -> Result<(), VaultError> {
         let account = self.account(server.as_str());

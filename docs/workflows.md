@@ -12,6 +12,21 @@ logged, and it can stop, wait and go on later, also after a crash.
 `dryRun: true` with `code` or `script` sends reads and no write. A write gets the `dry_run`
 result from policy, or an empty result without `structuredContent`.
 
+The answer of a dry run tells what a live run would do:
+
+- Each of its `writes` has its `args`, with known secrets and server credentials redacted, and
+  `undo`: `declared` when policy names a `compensate` for the tool, `restores_file` for a file,
+  `none_known` otherwise.
+  Arguments over 4 KiB of JSON are cut to `argsCut`, and `argsBytes` is their size.
+  `toolweir runs show <run>` prints them whole.
+- `reads` lists what was sent, with the number of `calls` and the `basis` for calling it a read:
+  `policy`, `protocol` for resources and prompts, or `server_says_not_checked`.
+
+A tool without a policy entry is a write. If its server says that it only reads, a dry run asks once
+whether to believe that, with [`toolweir approve` or `toolweir deny`](#approval). After a yes every
+call of the tool in this run is sent as a read. After a no they are all held back as writes. A live
+run never takes the server's word.
+
 The answer holds `run`, `status`, `result` or `error`, what the run is `waitingFor`, and its
 `writes`. The run goes on if the client stops waiting; ask again with `run`.
 
@@ -76,7 +91,8 @@ toolweir deny <run> <call>
 
 `approve` shows the tool, its class, schema hash and arguments, and whether the same write was
 sent before. Yes sends the call and resumes the script. No leaves it waiting. `deny` resumes the
-script with a `ToolDenied` error, which it may catch.
+script with a `ToolDenied` error, which it may catch. For a read of a [dry run](#scripts-and-runs)
+that only the server calls one, it holds the call back as a write instead.
 
 Without a terminal the answer is no. `approve --yes`, `call --approve` and `rollback --approve`
 answer yes instead. They do not lift a `deny` in policy.

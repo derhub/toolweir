@@ -88,6 +88,26 @@ impl Filled {
     }
 }
 
+/// `text` with the `known` values in place of its references, as `encode` writes them. `None`
+/// when it refers to any other secret.
+pub(crate) fn fill_known(
+    text: &str,
+    known: &[(SecretName, SecretValue)],
+    encode: fn(&str) -> String,
+) -> Option<String> {
+    // Parsing refused every malformed reference.
+    let pieces = pieces(text).ok()?.into_iter();
+    pieces
+        .map(|piece| match piece {
+            Piece::Text(text) => Some(text.to_owned()),
+            Piece::Secret(name) => {
+                let (_, value) = known.iter().find(|(known, _)| *known == name)?;
+                Some(encode(value.expose()))
+            }
+        })
+        .collect()
+}
+
 /// `value` as a value in the query of a URL. A space is `%20`, which every server reads as one.
 pub(crate) fn query_encoded(value: &str) -> String {
     let encoded: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();

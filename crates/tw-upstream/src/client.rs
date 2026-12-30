@@ -15,7 +15,7 @@ use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tw_model::{SchemaHash, SecretName, ServerName, Target, UnknownCause};
-use tw_secrets::{Scrubber, Vault};
+use tw_secrets::{Scrubber, SecretValue, Vault};
 
 use crate::config::{Endpoint, HttpServer, ServerConfig, StdioServer};
 use crate::http::{self, Refused};
@@ -49,6 +49,27 @@ impl Upstream {
     pub fn secret_names(&self) -> BTreeSet<SecretName> {
         let servers = self.servers.values();
         servers.flat_map(ServerConfig::secret_names).collect()
+    }
+
+    /// The credentials every HTTP server gets and those in its stored login, found without
+    /// connecting to it. `known` has the values of [`Self::secret_names`]. An error names the
+    /// server it concerns.
+    pub fn credentials(
+        &self,
+        vault: &Vault,
+        known: &[(SecretName, SecretValue)],
+    ) -> Result<Vec<String>, (ServerName, String)> {
+        let mut found = Vec::new();
+        for (name, config) in &self.servers {
+            let Endpoint::Http(server) = &config.endpoint else {
+                continue;
+            };
+            found.extend(server.known_credentials(known));
+            // Also when the headers take its place now: an earlier run may have used it.
+            let login = oauth::stored_secrets(vault, name, server);
+            found.extend(login.map_err(|reason| (name.clone(), reason))?);
+        }
+        Ok(found)
     }
 
     pub fn server(&self, name: &ServerName) -> Option<&ServerConfig> {

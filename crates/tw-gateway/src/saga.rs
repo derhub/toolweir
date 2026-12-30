@@ -95,12 +95,15 @@ struct Plan {
 impl Gateway {
     /// Compensates the writes `request.run` sent that still stand, last completed first,
     /// and halts at the first compensator that does not succeed. The run is held meanwhile;
-    /// one that has not finished ends, so it cannot go on with what is being undone.
+    /// one that has not finished ends, so it cannot go on with what is being undone. Refused
+    /// with nothing recorded while a secret or stored login cannot be loaded.
     pub async fn rollback(&self, request: &RollbackRequest<'_>) -> Result<Rollback, GatewayError> {
         let run = request.run;
         if self.store.borrow().read_run(run)?.is_empty() {
             return Err(StoreError::UnknownRun(run.clone()).into());
         }
+        // Nothing resumes a rollback, so none may start that could not record how it ended.
+        self.seed_scrubber()?;
         let epoch = self
             .claim(run)?
             .ok_or_else(|| GatewayError::RunBusy(run.clone()))?;

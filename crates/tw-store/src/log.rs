@@ -586,7 +586,7 @@ fn project_effect(
 }
 
 /// Records a call in `state` without a send: a new call, or one that was approved or is
-/// known not to be applied.
+/// known not to be applied. A declined call only moves on when a dry run holds it back.
 fn upsert_call(
     tx: &Transaction<'_>,
     (run, call): (&RunId, &CallId),
@@ -600,7 +600,8 @@ fn upsert_call(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (run, call) DO UPDATE SET
              class = excluded.class, state = excluded.state, at = excluded.at
-         WHERE calls.state IN ('approved','not_done','not_sent')",
+         WHERE calls.state IN ('approved','not_done','not_sent')
+            OR calls.state = 'denied' AND excluded.state = 'dry_run'",
         params![
             run.as_str(),
             call.as_str(),

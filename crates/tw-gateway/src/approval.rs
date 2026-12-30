@@ -23,6 +23,7 @@ pub struct PendingApproval {
     directory: Option<PathBuf>,
     args_digest: ArgsDigest,
     reason: ApprovalReason,
+    claimed_read: bool,
     /// What the parent of a forked run sent, when `reason` is `Changed`.
     earlier_args: Map<String, Value>,
 }
@@ -44,6 +45,7 @@ impl PendingApproval {
                 | ApprovalReason::NotInParent => None,
             },
             carried_over: matches!(self.reason, ApprovalReason::CarriedOver { .. }),
+            claimed_read: self.claimed_read,
             not_in_parent: self.reason == ApprovalReason::NotInParent,
             changed: match &self.reason {
                 ApprovalReason::Changed(changed) => Some(EarlierWrite {
@@ -92,6 +94,7 @@ impl Gateway {
             args_digest,
             reason,
             directory,
+            claimed_read,
             ..
         }) = last
         else {
@@ -117,6 +120,7 @@ impl Gateway {
             directory: directory.clone(),
             args_digest: *args_digest,
             reason: reason.clone(),
+            claimed_read: *claimed_read,
             earlier_args: earlier_args.as_object().cloned().unwrap_or_default(),
         })
     }

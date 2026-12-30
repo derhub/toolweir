@@ -10,7 +10,7 @@ use tw_model::{Body, Mode, RunId, Waiting, WallMs};
 use tw_sandbox::{End, Report, Sandbox, SandboxError};
 
 use crate::cli::{EXIT_UNKNOWN, escape_control, escape_keeping_layout, note};
-use crate::runs::{self, Write};
+use crate::runs::{self, Read, Write};
 
 /// What `execute` answers.
 #[derive(Debug, Serialize)]
@@ -30,6 +30,9 @@ pub(crate) struct ExecuteResult {
     /// Every write the run touched, sent or not. Absent when the log could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     writes: Option<Vec<Write>>,
+    /// Of a dry run: what it sent as reads, and who says that they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reads: Option<Vec<Read>>,
     /// No write was sent; `writes` has those that would have been, as `dry_run`.
     #[serde(rename = "dryRun", skip_serializing_if = "std::ops::Not::not")]
     dry_run: bool,
@@ -153,7 +156,7 @@ pub(crate) async fn go_on(
 }
 
 fn answer(gateway: &Gateway, run: RunId, end: End, dry_run: bool) -> ExecuteResult {
-    let writes = writes_so_far(gateway, &run);
+    let (writes, reads) = calls_so_far(gateway, &run, dry_run);
     let status = status(&end);
     let (result, error, waiting_for) = match end {
         End::Completed(result) => (Some(result), None, None),
@@ -169,11 +172,13 @@ fn answer(gateway: &Gateway, run: RunId, end: End, dry_run: bool) -> ExecuteResu
         waiting_for,
         next: None,
         writes,
+        reads,
         dry_run,
     }
 }
 
 fn running(gateway: &Gateway, run: &RunId, dry_run: bool) -> ExecuteResult {
+    let (writes, reads) = calls_so_far(gateway, run, dry_run);
     ExecuteResult {
         run: run.clone(),
         status: "running",
@@ -183,7 +188,8 @@ fn running(gateway: &Gateway, run: &RunId, dry_run: bool) -> ExecuteResult {
         next: Some(
             "A toolweir process is running it now. Ask again later with the same run.".to_owned(),
         ),
-        writes: writes_so_far(gateway, run),
+        writes,
+        reads,
         dry_run,
     }
 }
@@ -192,26 +198,39 @@ fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError, dry_run: bool)
     let next = format!(
         "Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"
     );
+    let (writes, reads) = calls_so_far(gateway, &run, dry_run);
     ExecuteResult {
         status: "interrupted",
         result: None,
         error: Some(err.to_string()),
         waiting_for: None,
         next: Some(next),
-        writes: writes_so_far(gateway, &run),
+        writes,
+        reads,
         run,
         dry_run,
     }
 }
 
-fn writes_so_far(gateway: &Gateway, run: &RunId) -> Option<Vec<Write>> {
-    match gateway.store().read_run(run) {
-        Ok(events) => Some(runs::writes(&events)),
+/// The writes of `run`, and its reads when it is a dry one; nothing when the log cannot be read.
+fn calls_so_far(
+    gateway: &Gateway,
+    run: &RunId,
+    dry_run: bool,
+) -> (Option<Vec<Write>>, Option<Vec<Read>>) {
+    let events = gateway.store().read_run(run).map_err(GatewayError::from);
+    let calls = events.and_then(|events| {
+        let writes = runs::writes(gateway, run, &events)?;
+        let reads = dry_run.then(|| runs::reads(gateway, &events)).transpose()?;
+        Ok((writes, reads))
+    });
+    match calls {
+        Ok((writes, reads)) => (Some(writes), reads),
         Err(err) => {
             note(&format!(
                 "toolweir: cannot read the writes of run {run}: {err}"
             ));
-            None
+            (None, None)
         }
     }
 }
@@ -251,7 +270,8 @@ pub(crate) fn note_signals_left(gateway: &Gateway, parent: &RunId, fork: &RunId)
 pub(crate) fn print_fork(gateway: &Gateway, parent: &RunId, report: &Report) -> ExitCode {
     let exit = print(gateway, report);
     note_signals_left(gateway, parent, &report.run);
-    for write in writes_so_far(gateway, &report.run).unwrap_or_default() {
+    let (writes, _) = calls_so_far(gateway, &report.run, false);
+    for write in writes.unwrap_or_default() {
         println!("{}", escape_control(&write.to_string()));
     }
     exit

@@ -81,6 +81,109 @@ fn rollback_reports_the_stuck_write_and_goes_on_when_told() {
     );
 }
 
+/// What a rollback says while [`lose_a_secret`] holds.
+const SECRET_LOST: &str = "toolweir: cannot load secret github for scrubbing: varlock: \
+     /nonexistent/varlock failed to start: ";
+
+/// Makes a secret of `home` one that cannot be loaded, until the returned file is removed.
+fn lose_a_secret(home: &Home) -> std::path::PathBuf {
+    let secrets = home.path().join("secrets.toml");
+    let text = "[varlock]\nbin = \"/nonexistent/varlock\"\ndir = \"/\"\n\
+                [secret.github]\nvarlock = \"GITHUB_TOKEN\"\n";
+    std::fs::write(&secrets, text).unwrap();
+    secrets
+}
+
+/// The id and state of every run, the last started first.
+fn states(home: &Home) -> Vec<String> {
+    let list = stdout(&home.tw(&["runs", "list"]));
+    let state = |line: &str| line.split(" lineage=").next().unwrap().to_owned();
+    list.lines().map(state).collect()
+}
+
+#[test]
+fn a_rollback_that_sends_nothing_is_refused_while_a_secret_cannot_be_loaded() {
+    let (home, run) = two_things();
+    let skip = ["rollback", &run, "--skip", "c-1", "--skip", "c-2"];
+    let secrets = lose_a_secret(&home);
+
+    let refused = home.tw(&skip);
+    let while_lost = (states(&home), home.calls(&run));
+    std::fs::remove_file(secrets).unwrap();
+    let done = home.tw(&skip);
+
+    let made = "target=fake.make_thing class=write state=done".to_owned();
+    assert!(
+        stderr(&refused).starts_with(SECRET_LOST),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        (refused.status.code(), stdout(&refused), while_lost),
+        (
+            Some(1),
+            String::new(),
+            (
+                vec![format!("{run} state=completed")],
+                vec![made.clone(), made]
+            )
+        )
+    );
+    let by = field(&done, "rollback");
+    assert_eq!(
+        (done.status.code(), stdout(&done), states(&home)),
+        (
+            Some(0),
+            format!("rolled_back run={run} rollback={by}\n"),
+            vec![
+                format!("{by} state=completed"),
+                format!("{run} state=completed")
+            ]
+        )
+    );
+}
+
+#[test]
+fn a_waiting_run_still_waits_after_a_rollback_refused_for_a_lost_secret() {
+    let home = Home::fake("");
+    let mut mcp = home.mcp(&[], &[]).initialize();
+    let report = mcp.execute(r#"await tw.call("fake.write_once", { n: 1 });"#);
+    mcp.finish();
+    let run = report["run"].as_str().unwrap();
+    let secrets = lose_a_secret(&home);
+
+    let refused = home.tw(&["rollback", run]);
+    let while_lost = states(&home);
+    std::fs::remove_file(secrets).unwrap();
+    let done = home.tw(&["rollback", run]);
+
+    assert!(
+        stderr(&refused).starts_with(SECRET_LOST),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        (refused.status.code(), stdout(&refused), while_lost),
+        (
+            Some(1),
+            String::new(),
+            vec![format!("{run} state=suspended")]
+        )
+    );
+    let by = field(&done, "rollback");
+    assert_eq!(
+        (done.status.code(), stdout(&done), states(&home)),
+        (
+            Some(0),
+            format!("rolled_back run={run} rollback={by}\n"),
+            vec![
+                format!("{by} state=completed"),
+                format!("{run} state=superseded")
+            ]
+        )
+    );
+}
+
 #[test]
 fn purge_keeps_and_names_a_run_with_a_stuck_rollback() {
     let (home, run) = two_things();

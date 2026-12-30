@@ -34,6 +34,17 @@ pub enum Outcome {
     DryRun(BlobRef),
 }
 
+/// What is known to reverse a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Undo {
+    /// Policy names a compensator for the tool as it is listed.
+    Declared,
+    /// A file write, which saves what it replaces.
+    RestoresFile,
+    NoneKnown,
+}
+
 /// Why a sent call has no known outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

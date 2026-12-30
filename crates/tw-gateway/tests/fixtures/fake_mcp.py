@@ -12,7 +12,8 @@ file makes it report an error or exit without answering.
 STDERR_NOISE is written to stderr at start. Each start appends a line to SPAWNS and then
 sleeps the seconds the DELAY file holds, if it exists. With CHANGE_MARKER set, the first
 spawn creates the marker and exits after answering tools/list; later spawns list every tool with a changed description,
-or with RESPAWN_FAILS set exit before the handshake.
+or with RESPAWN_FAILS set exit before the handshake. The tools READ_ONLY names, separated by
+commas, are listed with readOnlyHint.
 While the OUTAGE file holds "now", a spawn exits before the handshake; while it holds "next",
 the process that answers tools/list makes it hold "now" and exits after the answer.
 """
@@ -20,6 +21,7 @@ import base64, json, os, sys, time, urllib.parse
 
 TOOLS = ("write_once", "read_thing", "slow", "die_after_read", "echo_encoded",
          "keyed_write", "find_key", "make_thing", "undo_thing")
+READ_ONLY = os.environ.get("READ_ONLY", "").split(",")
 
 
 def append(env_key, line):
@@ -91,7 +93,8 @@ for raw in sys.stdin:
                 f.write("now")
         send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
             {"name": n, "description": n + (" v2" if changed else ""),
-             "inputSchema": {"type": "object", "properties": {}}}
+             "inputSchema": {"type": "object", "properties": {}},
+             **({"annotations": {"readOnlyHint": True}} if n in READ_ONLY else {})}
             for n in TOOLS]}})
         if first:
             open(marker, "w").close()

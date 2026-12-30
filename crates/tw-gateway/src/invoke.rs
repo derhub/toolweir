@@ -10,15 +10,16 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use tw_model::{
     ApprovalReason, ArgsDigest, BlobRef, Body, CallId, ChangedWrite, Class, ContentKey, Decision,
-    EarlierSend, EffectEvent, EffectKey, Issued, LineageId, Outcome, Replaced, ReviewHash, RuleId,
-    RunId, SchemaHash, SendDigest, SentKey, ServerName, StepKey, Target, ToolName, UpstreamKey,
-    WallMs, rounded_number, secret_handles,
+    EarlierSend, EffectEvent, EffectKey, Held, Issued, LineageId, Outcome, Replaced, ReviewHash,
+    RuleId, RunId, SchemaHash, SendDigest, SentKey, ServerName, StepKey, Target, ToolName,
+    UpstreamKey, WallMs, rounded_number, secret_handles,
 };
 use tw_policy::{Annotations, Classification, UpstreamKeySlot, classify, disallowed_secret};
 use tw_secrets::REDACTED;
 use tw_store::{Appended, CircuitBreakerConfig, EffectState, Epoch, RepeatCheck};
 use tw_upstream::{CallReply, Connection, Endpoint, ListError, SendError, ServerConfig};
 
+use crate::claimed::Claim;
 use crate::failpoint::{self, Failpoint};
 use crate::fork::{EndedAt, ForkMatch};
 use crate::fs::ROOT_CHANGED;
@@ -133,7 +134,7 @@ pub struct IssuedCall {
     pub(crate) step: StepKey,
     pub(crate) digest: ArgsDigest,
     reversal: Option<Reversal>,
-    past: Option<PastCall>,
+    pub(crate) past: Option<PastCall>,
     /// What a call of a forked run has to do with its parent.
     fork: Option<ForkMatch>,
     ended_before: Option<EndedAt>,
@@ -357,7 +358,7 @@ impl Gateway {
     /// the ledger holds is refused before anyone is asked.
     ///
     /// A call the log left unknown or undecided returns that state again and sends
-    /// nothing. So does a call a forked run keeps from its parent, and every write of a dry
+    /// nothing, unless it waits for an answer that another call of its tool got. So does a call a forked run keeps from its parent, and every write of a dry
     /// run once it has passed the checks that refuse a call without asking.
     pub async fn settle(
         &self,
@@ -365,16 +366,22 @@ impl Gateway {
         issued: IssuedCall,
     ) -> Result<Settlement, GatewayError> {
         let call = issued.call.clone();
+        let answer = self.claim_answer(run, &issued)?;
         match issued.past.as_ref().map(|past| past.state) {
             Some(PastState::Unknown(at, cause)) => {
                 let delivered = Delivered::Unknown { call, cause };
                 return Ok(Settlement { at, delivered });
             }
-            Some(PastState::AwaitingApproval(at)) => {
+            Some(PastState::AwaitingApproval(at)) if answer.is_none() => {
                 let delivered = Delivered::AwaitingApproval { call };
                 return Ok(Settlement { at, delivered });
             }
-            Some(PastState::Settled | PastState::Sendable) | None => {}
+            Some(PastState::Settled | PastState::Sendable | PastState::AwaitingApproval(_))
+            | None => {}
+        }
+        // Before anything that could refuse the call: the user has said what becomes of it.
+        if let Some((false, schema)) = answer {
+            return self.dry_run(run, &issued, &schema);
         }
         if let Some(ForkMatch::Reuse(kept)) = &issued.fork {
             return self.reuse(run, &issued, kept);
@@ -396,6 +403,12 @@ impl Gateway {
                     None => self.deny(run, &issued, rule),
                 };
             }
+        };
+        let claim = self.claim_of(run, &issued.target, &schema, &annotations);
+        let (class, decision) = match claim {
+            Claim::None => (class, decision),
+            Claim::Unanswered => return self.ask_claimed(run, &issued, schema),
+            Claim::Read => (Class::Read, Decision::Allow),
         };
         let by = issued.by.as_deref();
         let asked_by_policy = decision == Decision::Approve;
@@ -522,6 +535,7 @@ impl Gateway {
             repeats: repeats.as_ref(),
             carried_over: false,
             not_in_parent: false,
+            claimed_read: false,
             changed: None,
         };
         let must_ask = decision == Decision::Approve || repeats.is_some();
@@ -717,6 +731,15 @@ impl Gateway {
             None if matches!(issued.target, Target::Fs { .. }) => Value::Null,
             None => json!({ "content": [] }),
         };
+        // A declined claimed read gets here without `admit`, which loads the secrets otherwise.
+        self.seed_scrubber()?;
+        // Only ever shown, never sent; a script may have decoded a secret a server returned.
+        let args = Value::Object(issued.args.clone());
+        let args = self.scrubber.borrow().scrub_json(&args);
+        let held = Held {
+            args: self.put_json(&run.run, &args)?,
+            undo: self.known_undo(&issued.target, schema),
+        };
         let call = issued.call.clone();
         let completed = Body::Effect(EffectEvent::Completed {
             call: call.clone(),
@@ -727,6 +750,7 @@ impl Gateway {
                 step: issued.step.clone(),
                 args_digest: issued.digest,
             }),
+            held: Some(held),
         });
         let at = self.append(&run.run, run.epoch, completed)?;
         self.draft(run, &issued.target, &issued.args);
@@ -822,11 +846,22 @@ impl Gateway {
         &self,
         run: &RunHandle,
         issued: &IssuedCall,
-        (class, schema, directory): (Class, SchemaHash, Option<PathBuf>),
+        sent_as: (Class, SchemaHash, Option<PathBuf>),
         reason: ApprovalReason,
     ) -> Result<Settlement, GatewayError> {
         let content = ContentKey::derive(&self.key, &issued.target, &issued.digest);
         run.history.borrow_mut().ask(content, &reason);
+        self.request_approval(run, issued, sent_as, reason, false)
+    }
+
+    pub(crate) fn request_approval(
+        &self,
+        run: &RunHandle,
+        issued: &IssuedCall,
+        (class, schema, directory): (Class, SchemaHash, Option<PathBuf>),
+        reason: ApprovalReason,
+        claimed_read: bool,
+    ) -> Result<Settlement, GatewayError> {
         let call = issued.call.clone();
         let requested = Body::Effect(EffectEvent::ApprovalRequested {
             call: call.clone(),
@@ -837,6 +872,7 @@ impl Gateway {
             args_digest: issued.digest,
             reason,
             directory,
+            claimed_read,
         });
         let at = self.append(&run.run, run.epoch, requested)?;
         let delivered = Delivered::AwaitingApproval { call };
@@ -1042,6 +1078,7 @@ impl Gateway {
             reason: Some(self.put_json(run, &Value::from(reason.as_str()))?),
             will_retry,
             issued: None,
+            held: None,
         });
         let at = self.append(run, epoch, completed)?;
         let delivered = Delivered::NotSent { call, reason };
@@ -1152,6 +1189,7 @@ impl Gateway {
             reason: None,
             will_retry: false,
             issued: None,
+            held: None,
         });
         let at: WallMs = self.append(run, epoch, completed)?;
         if let Some(server) = intent.target.server() {

@@ -122,6 +122,7 @@ pub fn completed_ok(call: &str) -> Body {
         reason: None,
         will_retry: false,
         issued: None,
+        held: None,
         call: call_id(call),
         outcome: tw_model::Outcome::Ok(BlobRef::new(0)),
     })
@@ -132,6 +133,7 @@ pub fn completed_not_sent(call: &str) -> Body {
         reason: None,
         will_retry: false,
         issued: None,
+        held: None,
         call: call_id(call),
         outcome: tw_model::Outcome::NotSent,
     })
