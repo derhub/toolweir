@@ -14,6 +14,7 @@ const made = await tw.call("fake.make_thing", { n });
 return made.structuredContent.id;
 "#;
 const UNDO_MAKE: &str = r#"fake.make_thing={ tool = "undo_thing", args = { id = "$result/id" } }"#;
+const DESCRIBE: &str = "What the script does and the input it takes, for agents that search: ";
 const KEEP: [&str; 4] = ["--name", "daily", "--description", "Makes the thing."];
 
 /// Runs `code` as an agent does and approves each write it asks about; the run.
@@ -177,7 +178,11 @@ fn a_description_left_out_is_asked_for_on_the_terminal() {
     let args = ["scripts", "keep", &run, "--name", "daily"];
 
     let piped = home.tw_with_stdin(&args, "It's $(mine).\ny\n");
-    let kept = home.tw_on_terminal(&args, "It's $(mine).\ny\n");
+    let kept = home.tw_typing(
+        &args,
+        "",
+        &[(DESCRIBE, "It's $(mine).\n"), (APPROVE, "y\n")],
+    );
     let shown = stdout(&home.tw(&["scripts", "show", "daily"]));
 
     assert_eq!(
@@ -193,6 +198,55 @@ fn a_description_left_out_is_asked_for_on_the_terminal() {
             ),
             "What the script does and the input it takes, for agents that search: ",
             "Description: It's $(mine).",
+        )
+    );
+}
+
+#[test]
+fn a_description_pasted_with_more_lines_keeps_nothing() {
+    let home = Home::fake("");
+    let run = run_approved(&home, "return 1;");
+
+    let pasted = home.tw_typing(
+        &["scripts", "keep", &run, "--name", "daily"],
+        "",
+        &[(DESCRIBE, "Line one.\ny\n"), (APPROVE, "n\n")],
+    );
+
+    assert_eq!(
+        (
+            pasted.status.code(),
+            stdout(&pasted),
+            stderr(&pasted),
+            stdout(&home.tw(&["scripts", "list"]))
+        ),
+        (
+            Some(1),
+            String::new(),
+            "What the script does and the input it takes, for agents that search: toolweir: the description must be one line, but more lines followed it; enter one line or pass --description\n"
+                .to_owned(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn a_yes_typed_before_the_question_does_not_answer_it() {
+    let home = Home::fake("");
+    let run = run_approved(&home, MAKE);
+
+    let declined = home.tw_typing(&keep_args(&run, &[]), "y\nyes\ny", &[(APPROVE, "\n")]);
+
+    assert_eq!(
+        (
+            declined.status.code(),
+            stdout(&declined),
+            stdout(&home.tw(&["scripts", "list"]))
+        ),
+        (
+            Some(1),
+            "not_reviewed name=daily\n".to_owned(),
+            String::new()
         )
     );
 }

@@ -10,6 +10,7 @@ use tw_gateway::{ApprovalRequest, Approver, Gateway, GatewayError};
 use tw_model::{Class, SchemaHash, Target, WallMs};
 
 use crate::cli::{escape_control, escape_keeping_layout};
+use crate::terminal;
 
 pub(crate) struct TerminalApprover {
     /// `--approve` of `toolweir call` or `toolweir rollback`: the user approved on the command line.
@@ -165,20 +166,23 @@ fn prompt_tty(message: &str, flag: &str, request: &ApprovalRequest<'_>) -> bool 
 }
 
 /// Shows `message` and asks for a yes on the terminal. Without one the answer is no, and
-/// `otherwise` tells the user what to do instead.
+/// `otherwise` tells the user what to do instead. Only input typed after the question counts.
 pub(crate) fn ask_tty(message: &str, otherwise: &str) -> bool {
     eprintln!("\n--- toolweir approval request ---\n{message}");
     if !io::stdin().is_terminal() {
         eprintln!("Declined: stdin is not a terminal. {otherwise}");
         return false;
     }
+    if let Err(err) = terminal::discard_input() {
+        eprintln!("Declined: cannot discard input typed before the question: {err}");
+        return false;
+    }
     eprint!("Approve? [y/N]: ");
     // stderr is unbuffered, so a failed flush loses nothing.
     let _ = io::stderr().flush();
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line).is_err() {
+    let Ok(line) = terminal::read_line() else {
         return false;
-    }
+    };
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 

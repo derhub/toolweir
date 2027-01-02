@@ -19,6 +19,7 @@ use tw_policy::{Ask, CallTemplate, Grant, Manifest, RequestedGrant, Review, Revi
 
 use crate::approve::ask_tty;
 use crate::cli::{escape_control, escape_keeping_layout, refuse_plaintext_secrets, tool_target};
+use crate::terminal;
 
 /// Largest skill text; an agent reads all of it at once.
 const MAX_SKILL: usize = 64 << 10;
@@ -92,6 +93,13 @@ fn ask_description() -> anyhow::Result<String> {
     eprint!("What the script does and the input it takes, for agents that search: ");
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
+    if terminal::more_lines_waiting() {
+        // Left there, the shell would run the rest as commands.
+        terminal::discard_input()?;
+        bail!(
+            "the description must be one line, but more lines followed it; enter one line or pass --description"
+        );
+    }
     Ok(line.trim().to_owned())
 }
 

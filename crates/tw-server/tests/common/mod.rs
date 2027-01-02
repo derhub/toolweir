@@ -11,6 +11,9 @@ use tw_model::{Body, EffectEvent, Outcome, RunId};
 use tw_secrets::{FileKeyStore, SecretsFile, Vault};
 use tw_store::Store;
 
+/// The question every approval ends with.
+pub const APPROVE: &str = "Approve? [y/N]: ";
+
 const FAKE_MCP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py");
 
 /// A private `TW_HOME` with one upstream named `fake`.
@@ -128,9 +131,16 @@ impl Home {
         child.wait_with_output().unwrap()
     }
 
-    /// Runs `toolweir` with a terminal on stdin where the user types `answer`.
+    /// Runs `toolweir` with a terminal on stdin where the user types `answer` once asked to approve.
     #[cfg(unix)]
     pub fn tw_on_terminal(&self, args: &[&str], answer: &str) -> Output {
+        self.tw_typing(args, "", &[(APPROVE, answer)])
+    }
+
+    /// Runs `toolweir` with a terminal on stdin that holds `ahead` from the start. Each text of
+    /// `answers` is typed once its prompt is on stderr; one whose prompt never shows is not typed.
+    #[cfg(unix)]
+    pub fn tw_typing(&self, args: &[&str], ahead: &str, answers: &[(&str, &str)]) -> Output {
         use std::os::fd::{FromRawFd, OwnedFd};
         use std::ptr::null_mut;
         let (mut user, mut terminal) = (-1, -1);
@@ -142,8 +152,34 @@ impl Home {
         let (user, terminal) =
             unsafe { (OwnedFd::from_raw_fd(user), OwnedFd::from_raw_fd(terminal)) };
         let mut user = std::fs::File::from(user);
-        user.write_all(answer.as_bytes()).unwrap();
-        self.command_for(args).stdin(terminal).output().unwrap()
+        user.write_all(ahead.as_bytes()).unwrap();
+        let mut child = self
+            .command_for(args)
+            .stdin(terminal)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut shown = Vec::new();
+        let mut pipe = child.stderr.take().unwrap();
+        for (prompt, answer) in answers {
+            let from = shown.len();
+            while !shown[from..].ends_with(prompt.as_bytes()) {
+                let mut byte = [0];
+                if pipe.read(&mut byte).unwrap() == 0 {
+                    break;
+                }
+                shown.push(byte[0]);
+            }
+            if shown[from..].ends_with(prompt.as_bytes()) {
+                user.write_all(answer.as_bytes()).unwrap();
+            }
+        }
+        pipe.read_to_end(&mut shown).unwrap();
+        let mut output = child.wait_with_output().unwrap();
+        output.stderr = shown;
+        output
     }
 
     pub fn command_for(&self, args: &[&str]) -> Command {

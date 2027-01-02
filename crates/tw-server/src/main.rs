@@ -17,6 +17,7 @@ mod script;
 mod scripts;
 mod search;
 mod secret;
+mod terminal;
 mod validate;
 mod wake;
 

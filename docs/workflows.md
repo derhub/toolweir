@@ -95,7 +95,8 @@ sent before. Yes sends the call and resumes the script. No leaves it waiting. `d
 script with a `ToolDenied` error, which it may catch. For a read of a [dry run](#scripts-and-runs)
 that only the server calls one, it holds the call back as a write instead.
 
-Without a terminal the answer is no. `approve --yes`, `call --approve` and `rollback --approve`
+Only what is typed after the question answers it: on macOS and Linux, input typed or pasted before it
+is discarded. Without a terminal the answer is no. `approve --yes`, `call --approve` and `rollback --approve`
 answer yes instead. They do not lift a `deny` in policy.
 
 ## Unknown outcomes
@@ -245,7 +246,8 @@ toolweir scripts keep <run> --name daily_sync \
   --once 'tracker.log_time'
 ```
 
-It asks for the description that agents find the script by. Type it there, or pass `--description`.
+It asks for the description that agents find the script by. Type it there as one line, or pass `--description`.
+A paste of several lines is refused.
 
 Then `keep` shows the same review as `scripts review` and needs the same answer on a terminal. The text
 and the granted tools are those in the log of the run, not what the agent says they are.
