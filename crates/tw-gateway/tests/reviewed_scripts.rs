@@ -11,11 +11,17 @@ use std::time::Duration;
 use common::{Fixture, NeverAsked, approve, call, events, sandbox};
 use serde_json::{Value, json};
 use tw_gateway::{Choice, ForkRequest, Gateway, GatewayError, RollbackRequest};
-use tw_model::{ReviewHash, RunId, SchemaHash, ScriptName, SignalName, Waiting};
+use tw_model::{
+    Body, EffectEvent, ReviewHash, RunId, SchemaHash, ScriptName, SignalName, Undo, Waiting,
+};
 use tw_policy::Manifest;
 use tw_sandbox::End;
 
-const GRANT_WRITE: &str = "[[grant]]\ntool = \"fake.write_once\"\n";
+/// No undo is known for the tool, so it asks every time unless told otherwise.
+const GRANT_WRITE: &str = "[[grant]]\ntool = \"fake.write_once\"\nask = \"once\"\n";
+const GRANT_BARE: &str = "[[grant]]\ntool = \"fake.write_once\"\n";
+const GRANT_UNDOABLE: &str =
+    "[[grant]]\ntool = \"fake.write_once\"\ncompensate = { tool = \"undo_thing\" }\n";
 const WRITE: &str = r#"await tw.call("fake.write_once", { n: input.n }); return "wrote";"#;
 
 fn name(name: &str) -> ScriptName {
@@ -117,10 +123,7 @@ async fn a_review_lifts_nothing_but_the_question_of_policy_for_the_granted_tool(
     review(&open, "pay", WRITE, GRANT_WRITE).await;
     let other = r#"await tw.call("fake.make_thing", { n: 1 });"#;
     review(&open, "other", other, GRANT_WRITE).await;
-    let schema = SchemaHash::of_tool(
-        Some("write_once"),
-        &json!({"type": "object", "properties": {}}),
-    );
+    let schema = write_once_schema();
     let deny =
         format!("[server.fake.tool.write_once]\ndecision = \"deny\"\nschema = \"{schema}\"\n");
     let denying = fx.gateway_of(&[("fake", 0.0)], &deny, "", NeverAsked);
@@ -167,6 +170,209 @@ async fn a_repeated_write_is_asked_about_although_it_is_granted() {
         (first, second, fx.call_log()),
         (End::Completed(json!("wrote")), asks("c-2"), vec![write(1)])
     );
+}
+
+fn write_once_schema() -> SchemaHash {
+    SchemaHash::of_tool(
+        Some("write_once"),
+        &json!({"type": "object", "properties": {}}),
+    )
+}
+
+#[tokio::test]
+async fn a_write_with_no_known_undo_asks_on_every_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = Fixture::at(dir.path());
+    let gateway = fx.gateway(&[("fake", 0.0)], &[]);
+    review(&gateway, "pay", WRITE, GRANT_BARE).await;
+    let mut seen = Vec::new();
+
+    for n in [1, 2] {
+        let script = format!(r#"return await tw.run("pay", {{ n: {n} }});"#);
+        let (run, end) = execute(&gateway, &script).await;
+        let sent = fx.call_log().len();
+        approve(&gateway, &run, "c-2");
+        seen.push((end, sent, resume(&gateway, &run).await));
+    }
+
+    let wrote = End::Completed(json!("wrote"));
+    assert_eq!(
+        (seen, fx.call_log()),
+        (
+            vec![(asks("c-2"), 0, wrote.clone()), (asks("c-2"), 1, wrote)],
+            vec![write(1), write(2)]
+        )
+    );
+}
+
+#[tokio::test]
+async fn policy_and_grant_say_when_a_granted_write_asks() {
+    const ONCE: &str = "ask = \"once\"\n";
+    const EVERY_TIME: &str = "ask = \"every_time\"\n";
+    const UNDO: &str = "compensate = { tool = \"undo_thing\" }\n";
+    let old = SchemaHash::of_tool(Some("older"), &json!({}));
+    let current = write_once_schema();
+    // The lines policy and the grant hold, and whether the write is sent without asking.
+    let rows = [
+        // Policy wins.
+        (
+            current,
+            EVERY_TIME.to_owned(),
+            format!("{ONCE}{UNDO}"),
+            false,
+        ),
+        (current, ONCE.to_owned(), EVERY_TIME.to_owned(), true),
+        (current, ONCE.to_owned(), String::new(), true),
+        // Then the grant.
+        (current, String::new(), format!("{EVERY_TIME}{UNDO}"), false),
+        (current, String::new(), ONCE.to_owned(), true),
+        // Then whether an undo is known, to the grant or to policy.
+        (current, String::new(), UNDO.to_owned(), true),
+        (current, UNDO.to_owned(), String::new(), true),
+        (current, String::new(), String::new(), false),
+        // An entry for another schema says nothing.
+        (old, ONCE.to_owned(), String::new(), false),
+        (old, UNDO.to_owned(), String::new(), false),
+        (old, EVERY_TIME.to_owned(), UNDO.to_owned(), true),
+        // `allow` needs no grant, but gives way to `every_time` of its own entry.
+        (
+            current,
+            "decision = \"allow\"\n".to_owned(),
+            EVERY_TIME.to_owned(),
+            true,
+        ),
+        (
+            current,
+            format!("decision = \"allow\"\n{EVERY_TIME}"),
+            UNDO.to_owned(),
+            false,
+        ),
+    ];
+    for (row, (schema, policy, grant, is_sent)) in rows.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = Fixture::at(dir.path());
+        let policy = format!("[server.fake.tool.write_once]\nschema = \"{schema}\"\n{policy}");
+        let gateway = fx.gateway_of(&[("fake", 0.0)], &policy, "", NeverAsked);
+        review(&gateway, "pay", WRITE, &format!("{GRANT_BARE}{grant}")).await;
+
+        let (_, end) = execute(&gateway, r#"return await tw.run("pay", { n: 1 });"#).await;
+
+        let expected = if is_sent {
+            (End::Completed(json!("wrote")), vec![write(1)])
+        } else {
+            (asks("c-2"), vec![])
+        };
+        assert_eq!((end, fx.call_log()), expected, "row {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_is_asked_about_whatever_allowed_the_write_the_first_time() {
+    let allowed = ["fake.write_once"];
+    let both = format!("{GRANT_UNDOABLE}ask = \"once\"\n");
+    // The tools policy allows, and the grant.
+    let rows: [(&[&str], &str); 4] = [
+        (&allowed, ""),
+        (&[], GRANT_WRITE),
+        (&[], GRANT_UNDOABLE),
+        (&[], &both),
+    ];
+    let script = r#"return await tw.run("pay", { n: 1 });"#;
+    for (row, (allowed, grant)) in rows.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = Fixture::at(dir.path());
+        let gateway = fx.gateway(&[("fake", 0.0)], allowed);
+        review(&gateway, "pay", WRITE, grant).await;
+
+        let (_, first) = execute(&gateway, script).await;
+        let (_, second) = execute(&gateway, script).await;
+
+        assert_eq!(
+            (first, second, fx.call_log()),
+            (End::Completed(json!("wrote")), asks("c-2"), vec![write(1)]),
+            "row {row}"
+        );
+    }
+}
+
+fn entry(tool: &str, more: &str) -> String {
+    let schema = SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}));
+    format!("[server.fake.tool.{tool}]\nschema = \"{schema}\"\n{more}")
+}
+
+#[tokio::test]
+async fn an_undo_that_a_rollback_would_refuse_is_none() {
+    let by_policy = |tool| {
+        entry(
+            "write_once",
+            &format!("compensate = {{ tool = \"{tool}\" }}\n"),
+        )
+    };
+    let denied = |tool| format!("[server.fake.tool.{tool}]\ndecision = \"deny\"\n");
+    let read = entry("undo_thing", "class = \"read\"\n");
+    // Policy, whether the grant names `undo_thing`, and whether the write is sent unasked.
+    let rows = [
+        (String::new(), true, true),
+        (denied("undo_thing"), true, false),
+        (read.clone(), true, false),
+        (by_policy("undo_thing"), false, true),
+        (
+            by_policy("undo_thing") + &denied("undo_thing"),
+            false,
+            false,
+        ),
+        (by_policy("undo_thing") + &read, false, false),
+        // A rollback takes the one of policy when both name one.
+        (by_policy("make_thing") + &denied("make_thing"), true, false),
+        (by_policy("make_thing") + &denied("undo_thing"), true, true),
+    ];
+    let script = r#"return await tw.run("pay", { n: 1 });"#;
+    for (row, (policy, by_grant, is_sent)) in rows.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let fx = Fixture::at(dir.path());
+        let grant = if by_grant { GRANT_UNDOABLE } else { GRANT_BARE };
+        review(&fx.gateway(&[("fake", 0.0)], &[]), "pay", WRITE, grant).await;
+        // Policy changed after the review.
+        let gateway = fx.gateway_of(&[("fake", 0.0)], &policy, "", NeverAsked);
+
+        let dry = sandbox().dry_run(&gateway, script).await.unwrap().run;
+        let (_, end) = execute(&gateway, script).await;
+
+        let events = gateway.store().read_run(&dry).unwrap();
+        let shown = events.iter().find_map(|event| match &event.body {
+            Body::Effect(EffectEvent::Completed { held, .. }) => held.as_ref().map(|it| it.undo),
+            _ => None,
+        });
+        let expected = if is_sent {
+            (
+                Some(Undo::Declared),
+                End::Completed(json!("wrote")),
+                vec![write(1)],
+            )
+        } else {
+            (Some(Undo::NoneKnown), asks("c-2"), vec![])
+        };
+        assert_eq!((shown, end, fx.call_log()), expected, "row {row}");
+    }
+}
+
+#[tokio::test]
+async fn a_dry_run_knows_the_undo_a_review_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = Fixture::at(dir.path());
+    let gateway = fx.gateway(&[("fake", 0.0)], &[]);
+    review(&gateway, "undoable", WRITE, GRANT_UNDOABLE).await;
+    review(&gateway, "bare", WRITE, GRANT_BARE).await;
+    let script = r#"await tw.run("undoable", { n: 1 }); await tw.run("bare", { n: 2 });"#;
+
+    let run = sandbox().dry_run(&gateway, script).await.unwrap().run;
+
+    let events = gateway.store().read_run(&run).unwrap();
+    let undo = events.iter().filter_map(|event| match &event.body {
+        Body::Effect(EffectEvent::Completed { held, .. }) => held.as_ref().map(|held| held.undo),
+        _ => None,
+    });
+    assert_eq!(undo.collect::<Vec<_>>(), [Undo::Declared, Undo::NoneKnown]);
 }
 
 /// What happens to the reviews while the script waits between its two writes.
@@ -487,7 +693,7 @@ async fn a_rollback_uses_the_compensator_of_the_review_a_write_was_sent_under() 
         "{grant}compensate = {{ tool = \"undo_thing\", args = {{ id = \"$result/id\" }} }}\n"
     );
     review(&gateway, "make", make, &undo).await;
-    review(&gateway, "bare", make, grant).await;
+    review(&gateway, "bare", make, &format!("{grant}ask = \"once\"\n")).await;
     let (made, _) = execute(&gateway, r#"await tw.run("make", { n: 1 });"#).await;
     let (bare, _) = execute(&gateway, r#"await tw.run("bare", { n: 2 });"#).await;
     gateway.withdraw_review(&name("make")).unwrap();

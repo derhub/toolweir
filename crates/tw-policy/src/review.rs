@@ -34,6 +34,16 @@ pub enum ReviewKind {
     Skill,
 }
 
+/// When a granted call is asked about. Unset, a write asks every time unless something is known
+/// to undo it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    /// The review was the only question.
+    Once,
+    EveryTime,
+}
+
 /// What the user asks to have reviewed, as written in a TOML file.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +67,7 @@ pub struct Manifest {
 pub struct RequestedGrant {
     #[serde(deserialize_with = "tool_target")]
     pub tool: (ServerName, ToolName),
+    pub ask: Option<Ask>,
     pub compensate: Option<CallTemplate>,
 }
 
@@ -74,7 +85,7 @@ pub struct Review {
     pub runs: BTreeMap<ScriptName, ReviewHash>,
 }
 
-/// A tool the script may call without asking, as the tool was when the user agreed.
+/// A tool the script may call as [`Ask`] says, as the tool was when the user agreed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
@@ -83,6 +94,9 @@ pub struct Grant {
     pub schema: SchemaHash,
     /// Whether the server called the tool destructive.
     pub destructive: bool,
+    /// Left out when not set, so a review recorded before this key existed keeps its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
     pub compensate: Option<CallTemplate>,
 }
 

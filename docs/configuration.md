@@ -108,6 +108,7 @@ approval again, and gets no secrets.
 | --- | --- |
 | `class` | `read` or `write` |
 | `decision` | `allow`, `approve` or `deny`. Nothing lifts a deny |
+| `ask` | When a write granted to a [reviewed script](workflows.md#reviewed-scripts-and-skills) asks: `once`, with the review, or `every_time` |
 | `schema` | The reviewed schema hash |
 | `secrets` | Names of the secrets this tool may receive |
 | `compensate` | The call that undoes this one, for `rollback` |
@@ -126,6 +127,7 @@ Templates take values from `$args/<pointer>`, `$result/<pointer>` (the structure
 
 Even under `allow`, approval is asked when:
 
+- the entry says `ask = "every_time"`;
 - the server marks the tool as destructive;
 - another run sent the same write in the last 7 days;
 - a [fork](workflows.md#forks) requires it.

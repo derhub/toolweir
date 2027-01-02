@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use tw_model::{Class, Decision, SchemaHash, SecretName, Target};
 
 use crate::file::Policy;
+use crate::review::Ask;
 
 /// The upstream's tool annotations, as listed; never a reason to relax.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,8 @@ const UNREVIEWED: Classification = Classification {
 /// An entry applies in full only while its pinned `schema` equals the tool's current
 /// hash. An entry with no pin or a stale pin is unclassified: Write, and its
 /// decision raised to at least `approve`, so a `deny` still holds.
-/// `readOnlyHint` is never read; `destructiveHint: true` raises `allow` to `approve`.
+/// `readOnlyHint` is never read; `destructiveHint: true` raises `allow` to `approve`,
+/// and so does `ask = "every_time"`.
 /// Resources and prompts are retrieval methods by protocol, so they are Reads. A file is
 /// taken to be written, because only the arguments of a call say that it is a read.
 pub fn classify(
@@ -52,10 +54,16 @@ pub fn classify(
     }
     let reviewed = match (policy.reviewed(target, schema), policy.entry(target)) {
         (_, None) => UNREVIEWED,
-        (Some(entry), _) => Classification {
-            class: entry.class.unwrap_or(Class::Write),
-            decision: entry.decision.unwrap_or(Decision::Approve),
-        },
+        (Some(entry), _) => {
+            let decision = entry.decision.unwrap_or(Decision::Approve);
+            Classification {
+                class: entry.class.unwrap_or(Class::Write),
+                decision: match entry.ask {
+                    Some(Ask::EveryTime) => decision.max(Decision::Approve),
+                    Some(Ask::Once) | None => decision,
+                },
+            }
+        }
         (None, Some(entry)) => Classification {
             class: Class::Write,
             decision: entry

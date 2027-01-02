@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use tw_model::{SchemaHash, ScriptHash, ScriptName, ServerName, Target, ToolName};
-use tw_policy::{Annotations, Grant, Manifest, Review, ReviewKind};
+use tw_policy::{Annotations, Ask, Grant, Manifest, Review, ReviewKind};
 
 const HEAD: &str = "name = \"pay\"\ndescription = \"Pays.\"\nfile = \"pay.js\"\n";
 
@@ -36,6 +36,7 @@ fn a_grant_holds_for_one_tool_as_it_was_reviewed() {
             tool: ToolName::parse("pay").unwrap(),
             schema,
             destructive,
+            ask: None,
             compensate: None,
         }],
         runs: Default::default(),
@@ -123,5 +124,41 @@ fn a_compensator_named_with_a_server_is_refused_with_the_name_to_write() {
             Ok(()),
             Ok(()),
         ]
+    );
+}
+
+#[test]
+fn a_grant_says_when_it_asks_and_one_that_does_not_is_stored_as_before() {
+    let ask = |line: &str| {
+        let text = format!("{HEAD}[[grant]]\ntool = \"bank.pay\"\n{line}");
+        Manifest::parse(&text).map(|manifest| manifest.grants[0].ask)
+    };
+    let seen = schema("v1");
+    let grant = |ask| Grant {
+        server: ServerName::parse("bank").unwrap(),
+        tool: ToolName::parse("pay").unwrap(),
+        schema: seen,
+        destructive: false,
+        ask,
+        compensate: None,
+    };
+    let old = json!({
+        "server": "bank", "tool": "pay", "schema": seen, "destructive": false, "compensate": null
+    });
+
+    assert_eq!(
+        [
+            ask("").unwrap(),
+            ask("ask = \"once\"\n").unwrap(),
+            ask("ask = \"every_time\"\n").unwrap()
+        ],
+        [None, Some(Ask::Once), Some(Ask::EveryTime)]
+    );
+    assert!(ask("ask = \"never\"\n").is_err());
+    assert_eq!(serde_json::to_value(grant(None)).unwrap(), old);
+    assert_eq!(serde_json::from_value::<Grant>(old).unwrap(), grant(None));
+    assert_eq!(
+        serde_json::to_value(grant(Some(Ask::EveryTime))).unwrap()["ask"],
+        "every_time"
     );
 }

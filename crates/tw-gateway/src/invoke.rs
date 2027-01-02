@@ -412,7 +412,7 @@ impl Gateway {
         };
         let by = issued.by.as_deref();
         let asked_by_policy = decision == Decision::Approve;
-        let decision = self.lift(decision, by, &issued.target, &schema, &annotations)?;
+        let decision = self.lift(decision, by, class, &issued.target, &schema, &annotations)?;
         // Policy may have changed the class since the log last held this call. The new
         // class is then asked about even when policy would allow it: nobody agreed to it.
         let past = issued.past.as_ref();
@@ -736,9 +736,11 @@ impl Gateway {
         // Only ever shown, never sent; a script may have decoded a secret a server returned.
         let args = Value::Object(issued.args.clone());
         let args = self.scrubber.borrow().scrub_json(&args);
+        let by = issued.by.as_deref();
+        let reviewed = by.and_then(|by| by.record.compensator(&issued.target, schema));
         let held = Held {
             args: self.put_json(&run.run, &args)?,
-            undo: self.known_undo(&issued.target, schema),
+            undo: self.known_undo(&issued.target, schema, reviewed),
         };
         let call = issued.call.clone();
         let completed = Body::Effect(EffectEvent::Completed {

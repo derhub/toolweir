@@ -301,7 +301,7 @@ async fn a_reviewed_script_with_a_secret_keeps_its_grant_over_the_login() {
     notes.login().await;
     let gateway = notes.gateway_of(("approve", MAY_PAY), "", NeverAsked);
     let manifest = "name = \"remind\"\ndescription = \"d\"\nfile = \"remind.js\"\n\
-                    [[grant]]\ntool = \"notes.note\"\n";
+                    [[grant]]\ntool = \"notes.note\"\nask = \"once\"\n";
     let manifest = Manifest::parse(manifest).unwrap();
     let review = gateway.draft_review(&manifest, PAY_ONCE).await.unwrap();
     gateway.record_review(&review, PAY_ONCE).unwrap();

@@ -16,7 +16,7 @@ await tw.signal("go");
 await tw.call("fake.write_once", { n: input.n + 1 });
 return "paid";
 "#;
-const GRANT: &str = "[[grant]]\ntool = \"fake.write_once\"\n";
+const GRANT: &str = "[[grant]]\ntool = \"fake.write_once\"\nask = \"once\"\n";
 
 /// Writes the files of a review; the path of its manifest.
 fn files(home: &Home, name: &str, text: &str, more: &str) -> String {
@@ -112,9 +112,9 @@ fn only_an_answer_on_a_terminal_records_a_review() {
         stderr(&piped),
         format!(
             "\n--- toolweir approval request ---\nApprove the script pay?\n\
-             Any agent may then run exactly this text, with any input it chooses. The granted calls are sent without asking you, with whatever arguments the script makes of that input.\n\
+             Any agent may then run exactly this text, with any input it chooses. It makes the granted calls with whatever arguments it makes of that input. One with ask=once is sent without asking you again, one with ask=every_time asks each time.\n\
              Description: About pay.\nText hash: {hash}\n\
-             Grant: fake.write_once schema={schema} undo={{\"tool\":\"undo_thing\",\"args\":{{}}}}\n\
+             Grant: fake.write_once schema={schema} undo={{\"tool\":\"undo_thing\",\"args\":{{}}}} ask=once\n\
              Text:\nreturn 1; //\\u{{202e}}\\u{{1b}}[2J\n\n\
              Declined: stdin is not a terminal. A review needs an answer on a terminal.\n"
         )
@@ -239,6 +239,106 @@ fn reviews_are_listed_shown_and_withdrawn() {
             Some(1),
             "toolweir: one has no review\n".to_owned()
         )
+    );
+}
+
+fn schema_of(tool: &str) -> SchemaHash {
+    SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}))
+}
+
+/// The grant lines `scripts show` prints, without the schema hashes.
+fn grants(home: &Home, name: &str) -> Vec<String> {
+    let shown = home.tw(&["scripts", "show", name]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    let lines = stdout(&shown);
+    let lines = lines.lines().filter(|line| line.starts_with("Grant: "));
+    let without_schema = |line: &str| {
+        let words = line.split(' ').filter(|word| !word.starts_with("schema="));
+        words.collect::<Vec<_>>().join(" ")
+    };
+    lines.map(without_schema).collect()
+}
+
+#[test]
+fn each_grant_says_whether_it_can_be_undone_and_when_it_asks() {
+    let home = Home::fake("");
+    let grant = |tool: &str, more: &str| format!("[[grant]]\ntool = \"fake.{tool}\"\n{more}");
+    let more = [
+        grant("write_once", ""),
+        grant("make_thing", "compensate = { tool = \"undo_thing\" }\n"),
+        grant("undo_thing", "ask = \"once\"\n"),
+    ];
+    review(&home, "pay", "return 1;", &more.concat());
+
+    let without_policy = grants(&home, "pay");
+    let entry = |tool: &str, more: &str| {
+        let schema = schema_of(tool);
+        format!("[server.fake.tool.{tool}]\nschema = \"{schema}\"\n{more}")
+    };
+    let with = |policy: &[String]| {
+        std::fs::write(home.path().join("policy.toml"), policy.concat()).unwrap();
+        grants(&home, "pay")
+    };
+    let by_policy = entry("write_once", "compensate = { tool = \"undo_thing\" }\n");
+    let with_policy = with(&[
+        by_policy.clone(),
+        entry("make_thing", "ask = \"every_time\"\n"),
+    ]);
+    // A rollback would not call a compensator that policy denies.
+    let with_undo_denied = with(&[by_policy, entry("undo_thing", "decision = \"deny\"\n")]);
+    // A rollback takes the compensator of policy, which it may call, over that of the grant.
+    let with_other_undo = with(&[
+        entry("make_thing", "compensate = { tool = \"write_once\" }\n"),
+        entry("undo_thing", "decision = \"deny\"\n"),
+    ]);
+
+    let undo = r#"undo={"tool":"undo_thing","args":{}}"#;
+    assert_eq!(
+        [
+            without_policy,
+            with_policy,
+            with_undo_denied,
+            with_other_undo
+        ],
+        [
+            [
+                "Grant: fake.write_once undo=none_known ask=every_time".to_owned(),
+                format!("Grant: fake.make_thing {undo} ask=once"),
+                "Grant: fake.undo_thing undo=none_known ask=once".to_owned(),
+            ],
+            [
+                "Grant: fake.write_once undo=declared_in_policy ask=once".to_owned(),
+                format!("Grant: fake.make_thing {undo} ask=every_time"),
+                "Grant: fake.undo_thing undo=none_known ask=once".to_owned(),
+            ],
+            [
+                "Grant: fake.write_once undo=none_known ask=every_time".to_owned(),
+                "Grant: fake.make_thing undo=none_known ask=every_time".to_owned(),
+                "Grant: fake.undo_thing undo=none_known ask=denied_by_policy".to_owned(),
+            ],
+            [
+                "Grant: fake.write_once undo=none_known ask=every_time".to_owned(),
+                "Grant: fake.make_thing undo=declared_in_policy ask=once".to_owned(),
+                "Grant: fake.undo_thing undo=none_known ask=denied_by_policy".to_owned(),
+            ]
+        ]
+    );
+}
+
+#[test]
+fn a_grant_line_hides_a_secret_stored_after_the_review() {
+    let home = Home::fake("");
+    let undo = "compensate = { tool = \"undo_thing\", args = { pin = \"s3cret-value-1\" } }\n";
+    review(&home, "pay", "return 1;", &format!("{GRANT}{undo}"));
+    home.tw_with_stdin(&["secret", "set", "bank"], "s3cret-value-1");
+    let policy = "[server.fake.tool.write_once]\nsecrets = [\"bank\"]\n";
+    std::fs::write(home.path().join("policy.toml"), policy).unwrap();
+
+    assert_eq!(
+        grants(&home, "pay"),
+        [
+            r#"Grant: fake.write_once undo={"tool":"undo_thing","args":{"pin":"[REDACTED]"}} ask=once"#
+        ]
     );
 }
 

@@ -480,3 +480,40 @@ fn a_tool_whose_own_name_starts_with_a_server_name_can_be_used() {
     assert!(prefixed.is_ok(), "{prefixed:?}");
     assert!(declared.is_ok(), "{declared:?}");
 }
+
+#[test]
+fn ask_every_time_raises_allow_and_nothing_else_while_the_schema_matches() {
+    let decided = |ask: &str, decision: &str, schema: &SchemaHash| {
+        let policy = Policy::parse(&format!(
+            "[server.github.tool.list_issues]\nclass = \"write\"\ndecision = \"{decision}\"\nask = \"{ask}\"\nschema = \"{}\"\n",
+            schema_x()
+        ))
+        .unwrap();
+        classify(
+            &policy,
+            &target("list_issues"),
+            schema,
+            &Annotations::default(),
+        )
+        .decision
+    };
+
+    assert_eq!(
+        [
+            decided("every_time", "allow", &schema_x()),
+            decided("every_time", "approve", &schema_x()),
+            decided("every_time", "deny", &schema_x()),
+            decided("once", "allow", &schema_x()),
+            decided("once", "approve", &schema_x()),
+            decided("once", "allow", &schema_y()),
+        ],
+        [
+            Decision::Approve,
+            Decision::Approve,
+            Decision::Deny,
+            Decision::Allow,
+            Decision::Approve,
+            Decision::Approve,
+        ]
+    );
+}

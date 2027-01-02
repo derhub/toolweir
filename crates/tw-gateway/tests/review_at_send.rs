@@ -95,7 +95,7 @@ async fn end_after(meanwhile: Meanwhile) -> (End, Vec<String>) {
     };
     let gateway = fx.gateway_keyed(&[], &policy, &shop, NeverAsked, keys);
     review(&gateway, "helper", "return 1;", "").await;
-    let grant = "runs = [\"helper\"]\n[[grant]]\ntool = \"shop.write_once\"\n";
+    let grant = "runs = [\"helper\"]\n[[grant]]\ntool = \"shop.write_once\"\nask = \"once\"\n";
     review(&gateway, "pay", PAY, grant).await;
     std::fs::write(&outage, "next").unwrap();
 
@@ -200,7 +200,7 @@ async fn a_send_the_review_stopped_is_no_failure_of_the_server() {
         &gateway,
         "pay",
         &pay,
-        "[[grant]]\ntool = \"fake.write_once\"\n",
+        "[[grant]]\ntool = \"fake.write_once\"\nask = \"once\"\n",
     )
     .await;
     let script = r#"

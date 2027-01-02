@@ -57,6 +57,7 @@ pub use scheduler::Standing;
 pub use script::ResumedRun;
 pub use tw_store::{Purged, Queued};
 pub use tw_upstream::{ConfigError, Endpoint, LoginError, ServerConfig, ServersFile};
+pub use undo::GrantTerms;
 pub use waits::{IssuedWait, OpenWait, WaitRequest, waiting_for};
 
 /// Lease time past the call timeout, so a live holder never loses its run mid-call.

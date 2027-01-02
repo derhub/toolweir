@@ -10,5 +10,5 @@ pub use classify::{Annotations, Classification, classify, disallowed_secret};
 pub use file::{
     CallTemplate, DryRunStub, Policy, PolicyError, Probe, RootPolicy, ToolPolicy, UpstreamKeySlot,
 };
-pub use review::{Grant, Manifest, ManifestError, RequestedGrant, Review, ReviewKind};
+pub use review::{Ask, Grant, Manifest, ManifestError, RequestedGrant, Review, ReviewKind};
 pub use template::expand;

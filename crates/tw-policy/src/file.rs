@@ -13,6 +13,7 @@ use tw_model::{
     Class, Decision, PolicyHash, RootName, SchemaHash, SecretName, ServerName, Target, ToolName,
 };
 
+use crate::review::Ask;
 use crate::template::{misplaced_reference, secret_reference};
 
 #[derive(Debug, Error)]
@@ -80,12 +81,14 @@ struct ServerPolicy {
     tool: BTreeMap<ToolName, ToolPolicy>,
 }
 
-/// One reviewed tool. `class` and `decision` apply only while `schema` matches.
+/// One reviewed tool. `class`, `decision` and `ask` apply only while `schema` matches.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPolicy {
     pub class: Option<Class>,
     pub decision: Option<Decision>,
+    /// When a write a review grants is asked about; it wins over what the grant says.
+    pub ask: Option<Ask>,
     pub schema: Option<SchemaHash>,
     /// Secrets a call to this tool may carry; honoured only while `schema` matches.
     #[serde(default)]

@@ -9,8 +9,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use serde_json::Value;
-use tw_gateway::{Gateway, Reviewed};
-use tw_model::ScriptName;
+use tw_gateway::{Gateway, GrantTerms, Reviewed};
+use tw_model::{Decision, ScriptName, Undo};
 use tw_policy::{Grant, Manifest, Review, ReviewKind};
 
 use crate::approve::ask_tty;
@@ -40,7 +40,7 @@ pub(crate) async fn review(gateway: &Gateway, path: &Path) -> anyhow::Result<Exi
     let record = serde_json::to_value(&review)?;
     refuse_plaintext_secrets(gateway, "contents of the manifest", &record)?;
 
-    let message = review_message(&review, &source);
+    let message = review_message(gateway, &review, &source)?;
     if !ask_tty(&message, "A review needs an answer on a terminal.") {
         println!("not_reviewed name={}", review.name);
         return Ok(ExitCode::FAILURE);
@@ -67,7 +67,7 @@ pub(crate) fn show(gateway: &Gateway, name: &ScriptName) -> anyhow::Result<ExitC
     println!(
         "{}\n{}",
         line(&reviewed),
-        details(&reviewed.review, &source)
+        details(gateway, &reviewed.review, &source)?
     );
     Ok(ExitCode::SUCCESS)
 }
@@ -105,31 +105,31 @@ fn kind(review: &Review) -> &'static str {
     }
 }
 
-fn review_message(review: &Review, source: &str) -> String {
+fn review_message(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<String> {
     let effect = match review.kind {
         ReviewKind::Script => {
-            "Any agent may then run exactly this text, with any input it chooses. The granted calls are sent without asking you, with whatever arguments the script makes of that input."
+            "Any agent may then run exactly this text, with any input it chooses. It makes the granted calls with whatever arguments it makes of that input. One with ask=once is sent without asking you again, one with ask=every_time asks each time."
         }
         ReviewKind::Skill => "Agents then get this text from search as instructions.",
     };
-    format!(
+    Ok(format!(
         "Approve the {} {}?\n{effect}\n{}",
         kind(review),
         review.name,
-        details(review, source)
-    )
+        details(gateway, review, source)?
+    ))
 }
 
 /// What the review holds. Everything the manifest, a server or the text chose is escaped, and
 /// what one line shows cannot add another.
-fn details(review: &Review, source: &str) -> String {
+fn details(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<String> {
     let mut text = format!(
         "Description: {}\nText hash: {}\n",
         escape_control(&review.description),
         review.script
     );
     for grant in &review.grants {
-        let _ = writeln!(text, "{}", grant_line(grant));
+        let _ = writeln!(text, "{}", grant_line(gateway, grant)?);
     }
     for (name, hash) in &review.runs {
         let _ = writeln!(
@@ -138,22 +138,35 @@ fn details(review: &Review, source: &str) -> String {
         );
     }
     let _ = write!(text, "Text:\n{}", escape_keeping_layout(source));
-    text
+    Ok(text)
 }
 
-fn grant_line(grant: &Grant) -> String {
+/// What the user grants, with every secret redacted: whether the call can be undone, and when it
+/// asks under current policy.
+fn grant_line(gateway: &Gateway, grant: &Grant) -> anyhow::Result<String> {
+    let GrantTerms {
+        undo,
+        undo_by_policy,
+        decision,
+    } = gateway.grant_terms(grant);
     let destructive = if grant.destructive {
         " (destructive)"
     } else {
         ""
     };
-    let undo = match &grant.compensate {
-        // A template is a tool name and JSON, which always serialize.
-        Some(template) => serde_json::to_string(template).unwrap_or_default(),
-        None => "not declared here".to_owned(),
+    let undo = match (undo, &grant.compensate) {
+        (Undo::Declared, Some(template)) if !undo_by_policy => serde_json::to_string(template)?,
+        (Undo::Declared, _) => "declared_in_policy".to_owned(),
+        (Undo::NoneKnown | Undo::RestoresFile, _) => "none_known".to_owned(),
     };
-    escape_control(&format!(
-        "Grant: {}.{}{destructive} schema={} undo={undo}",
+    let ask = match decision {
+        Decision::Allow => "once",
+        Decision::Approve => "every_time",
+        Decision::Deny => "denied_by_policy",
+    };
+    let line = format!(
+        "Grant: {}.{}{destructive} schema={} undo={undo} ask={ask}",
         grant.server, grant.tool, grant.schema
-    ))
+    );
+    Ok(escape_control(&gateway.redacted(&line)?))
 }

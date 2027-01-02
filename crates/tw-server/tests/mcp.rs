@@ -414,7 +414,12 @@ fn http_keeps_serving_after_a_failed_accept() {
     let held: Vec<TcpStream> = (0..40)
         .map(|_| TcpStream::connect(&addr).unwrap())
         .collect();
-    let failure = stderr.next().map(Result::unwrap).unwrap_or_default();
+    // The scheduler thread opens its files meanwhile and may hit the same limit first.
+    let failure = stderr
+        .by_ref()
+        .map(Result::unwrap)
+        .find(|line| !line.starts_with("toolweir: cannot wake sleeping runs: "))
+        .unwrap_or_default();
     drop(held);
 
     assert_eq!(
@@ -499,6 +504,7 @@ fn a_test_asks_once_before_it_sends_what_only_the_server_calls_a_read() {
     let run = asked["run"].as_str().unwrap();
     // Of parallel calls the run names the first that settled, so either of them.
     let call = asked["waitingFor"]["call"].as_str().unwrap();
+    let waiting = if call == "c-1" { 1 } else { 2 };
     let approved = home.tw(&["approve", run, call, "--yes"]);
     let answer = read_back(&mut mcp, run);
 
@@ -516,11 +522,13 @@ fn a_test_asks_once_before_it_sends_what_only_the_server_calls_a_read() {
                 "writes": [],
             }),
             vec![],
-            "Send fake.read_thing as a read in this test?\n\
+            format!(
+                "Send fake.read_thing as a read in this test?\n\
              The server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\n\
-             Yes covers every call of this tool in this run, and nothing else.\n\
+             Yes covers every call of this tool in this run, and nothing else. Later calls may send different values than this one.\n\
+             Args:\n{{\n  \"n\": {waiting}\n}}\n\
              Approved by --yes.\n"
-                .to_owned()
+            )
         )
     );
     assert_eq!(
@@ -548,6 +556,38 @@ fn a_test_asks_once_before_it_sends_what_only_the_server_calls_a_read() {
                 r#"read_thing {"n": 1}"#.to_owned(),
                 r#"read_thing {"n": 2}"#.to_owned()
             ]
+        )
+    );
+}
+
+#[test]
+fn the_question_about_a_claimed_read_shows_its_args_without_credentials() {
+    let notes = "[servers.notes]\ntransport = \"http\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+                 headers = { Authorization = \"Bearer literal-header-1\" }\n";
+    let home = Home::fake_env("READ_ONLY = \"read_thing\"", notes);
+    // The credential spelled backwards, as the text of a script may not hold it.
+    let code = r#"
+        const header = [..."1-redaeh-laretil"].reverse().join("");
+        await tw.call("fake.read_thing", { q: "x\u202e" + header });
+        return "end";
+    "#;
+    let asked = dry_run(&mut home.mcp(&[], &[]).initialize(), code);
+    let run = asked["run"].as_str().unwrap();
+
+    let unanswered = home.tw(&["approve", run, "c-1"]);
+
+    assert_eq!(
+        (stdout(&unanswered), stderr(&unanswered), home.call_log()),
+        (
+            format!("still_waiting run={run} call=c-1\n"),
+            "\n--- toolweir approval request ---\n\
+             Send fake.read_thing as a read in this test?\n\
+             The server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\n\
+             Yes covers every call of this tool in this run, and nothing else. Later calls may send different values than this one.\n\
+             Args:\n{\n  \"q\": \"x\\u{202e}[REDACTED]\"\n}\n\
+             Declined: stdin is not a terminal. Pass --yes, or make it a read in policy.toml.\n"
+                .to_owned(),
+            vec![]
         )
     );
 }

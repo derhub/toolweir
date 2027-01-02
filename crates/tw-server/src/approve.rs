@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::io::{self, IsTerminal, Write};
 
 use serde_json::{Map, Value};
-use tw_gateway::{ApprovalRequest, Approver};
+use tw_gateway::{ApprovalRequest, Approver, Gateway, GatewayError};
 use tw_model::{Class, SchemaHash, Target, WallMs};
 
 use crate::cli::{escape_control, escape_keeping_layout};
@@ -28,26 +28,43 @@ impl Approver for TerminalApprover {
 }
 
 /// Shows the call a script waits for and asks for it, unless `yes` already answers.
-pub(crate) fn confirm(request: &ApprovalRequest<'_>, yes: bool) -> bool {
-    let message = tool_call_message(request);
+pub(crate) fn confirm(
+    gateway: &Gateway,
+    request: &ApprovalRequest<'_>,
+    yes: bool,
+) -> Result<bool, GatewayError> {
+    let message = if request.claimed_read {
+        let args = gateway.redacted(&pretty(request.args))?;
+        claimed_read_message(request.target, &args)
+    } else {
+        tool_call_message(request)
+    };
     if yes {
         eprintln!("{message}\nApproved by --yes.");
-        return true;
+        return Ok(true);
     }
-    prompt_tty(&message, "--yes", request)
+    Ok(prompt_tty(&message, "--yes", request))
+}
+
+fn pretty(args: &Map<String, Value>) -> String {
+    // `{:#}` on a `Value` is its pretty JSON and cannot fail.
+    format!("{:#}", Value::Object(args.clone()))
+}
+
+/// Asks whether to believe the server that `target` only reads. `args` are those of the waiting
+/// call, already redacted.
+fn claimed_read_message(target: &Target, args: &str) -> String {
+    format!(
+        "Send {} as a read in this test?\nThe server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\nYes covers every call of this tool in this run, and nothing else. Later calls may send different values than this one.\nArgs:\n{}",
+        escape_control(&target.to_string()),
+        escape_keeping_layout(args)
+    )
 }
 
 /// Text every approval prompt shows. The tool name and arguments come from the user and
 /// the upstream, so hidden characters are escaped and the name cannot add lines.
 pub(crate) fn tool_call_message(request: &ApprovalRequest<'_>) -> String {
-    if request.claimed_read {
-        return format!(
-            "Send {} as a read in this test?\nThe server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\nYes covers every call of this tool in this run, and nothing else.",
-            escape_control(&request.target.to_string())
-        );
-    }
-    // `{:#}` on a `Value` is its pretty JSON and cannot fail.
-    let args = format!("{:#}", Value::Object(request.args.clone()));
+    let args = pretty(request.args);
     let class = match request.class {
         Class::Read => "read",
         Class::Write => "write",
@@ -365,29 +382,19 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_message_asks_whether_to_believe_the_server_about_a_read() {
+    fn claimed_read_message_shows_the_args_with_hidden_characters_escaped() {
         let target = Target::Tool {
             server: ServerName::parse("fake").unwrap(),
             tool: ToolName::parse("look\u{202e}").unwrap(),
         };
-        let request = ApprovalRequest {
-            target: &target,
-            args: &Map::new(),
-            class: Class::Read,
-            schema: SchemaHash::UNLISTED,
-            directory: None,
-            repeats: None,
-            carried_over: false,
-            not_in_parent: false,
-            claimed_read: true,
-            changed: None,
-        };
+        let args = json!({ "q\u{200b}": "a\n\u{1b}[2J\u{202e}" });
 
         assert_eq!(
-            tool_call_message(&request),
+            claimed_read_message(&target, &pretty(args.as_object().unwrap())),
             "Send fake.look\\u{202e} as a read in this test?\n\
              The server says it only reads. toolweir did not check that: if it is wrong, this test changes real data.\n\
-             Yes covers every call of this tool in this run, and nothing else."
+             Yes covers every call of this tool in this run, and nothing else. Later calls may send different values than this one.\n\
+             Args:\n{\n  \"q\\u{200b}\": \"a\\n\\u001b[2J\\u{202e}\"\n}"
         );
     }
 

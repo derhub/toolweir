@@ -15,16 +15,17 @@ result from policy, or an empty result without `structuredContent`.
 The answer of a dry run tells what a live run would do:
 
 - Each of its `writes` has its `args`, with known secrets and server credentials redacted, and
-  `undo`: `declared` when policy names a `compensate` for the tool, `restores_file` for a file,
-  `none_known` otherwise.
+  `undo`: `declared` when policy or the review of the script names a `compensate` for the tool
+  that rollback may call, `restores_file` for a file, `none_known` otherwise.
   Arguments over 4 KiB of JSON are cut to `argsCut`, and `argsBytes` is their size.
   `toolweir runs show <run>` prints them whole.
 - `reads` lists what was sent, with the number of `calls` and the `basis` for calling it a read:
   `policy`, `protocol` for resources and prompts, or `server_says_not_checked`.
 
 A tool without a policy entry is a write. If its server says that it only reads, a dry run asks once
-whether to believe that, with [`toolweir approve` or `toolweir deny`](#approval). After a yes every
-call of the tool in this run is sent as a read. After a no they are all held back as writes. A live
+whether to believe that, with [`toolweir approve` or `toolweir deny`](#approval). The question shows
+the arguments of the waiting call, with secrets redacted. After a yes every call of the tool in this
+run is sent as a read, also with other arguments. After a no they are all held back as writes. A live
 run never takes the server's word.
 
 The answer holds `run`, `status`, `result` or `error`, what the run is `waitingFor`, and its
@@ -197,7 +198,8 @@ once a day; otherwise run `toolweir purge`.
 ## Reviewed scripts and skills
 
 A reviewed script can be run by name, with `tw.run("weekly_report", input)` or `execute`. Its
-granted calls are sent without asking. A manifest describes it:
+granted calls are sent without asking, except [writes that cannot be
+undone](#when-a-granted-write-asks). A manifest describes it:
 
 ```toml
 name = "weekly_report"
@@ -206,6 +208,7 @@ file = "weekly.js"
 
 [[grant]]
 tool = "tracker.create_issue"
+compensate = { tool = "close_issue", args = { id = "$result/id" } }
 ```
 
 ```bash
@@ -216,7 +219,8 @@ toolweir scripts withdraw weekly_report
 ```
 
 - `review` shows the text and grants and asks. It needs a terminal; no option replaces the
-  answer.
+  answer. Each grant line says what undoes the call (`undo`) and when it asks (`ask`) under the
+  current policy. `scripts show <name>` prints the same later.
 - The review covers exactly this text and these tool schemas. `toolweir` keeps the reviewed text,
   so editing the file changes nothing until the next review. If the schema of a granted tool
   changes, review again.
@@ -228,3 +232,17 @@ toolweir scripts withdraw weekly_report
 
 A skill is reviewed text for the agent, at most 64 KiB. Set `kind = "skill"` and point `file` at
 it. The agent finds it with `search` and reads it with the query `skill:<name>`.
+
+### When a granted write asks
+
+A granted write asks every time, unless it can be undone: the grant or its policy entry has a
+`compensate`. If both name one, only that of policy counts. One that rollback would refuse, because
+policy denies that tool or calls it a read, does not count.
+
+This also holds for scripts reviewed before. To change it, set `ask` in the grant, or in the tool's
+[policy entry](configuration.md#policy), which wins:
+
+- `ask = "once"`: the review was the only question.
+- `ask = "every_time"`: it asks even if it can be undone.
+
+A write that another run sent in the last 7 days asks as well, whatever `ask` says.

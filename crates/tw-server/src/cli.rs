@@ -247,7 +247,9 @@ enum ScriptsCommand {
     Review {
         /// TOML file with `name`, `description`, `file` (relative to it) and optionally
         /// `kind = "skill"`, `runs = ["<script>"]` and `[[grant]]` tables with
-        /// `tool = "<server>.<tool>"` and `compensate`, written as in policy.toml.
+        /// `tool = "<server>.<tool>"`, `ask = "once"` or `"every_time"`, and `compensate`,
+        /// written as in policy.toml. A granted write asks every time unless it can be undone or
+        /// `ask` says otherwise; `ask` in policy.toml wins.
         manifest: PathBuf,
     },
     /// List the current reviews.
@@ -396,7 +398,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         GatewayCommand::Approve { run, call, yes } => {
             let (run, call) = (RunId::parse(&run)?, CallId::parse(&call)?);
             let pending = gateway.pending_approval(&run, &call)?;
-            if !approve::confirm(&pending.request(), yes) {
+            if !approve::confirm(&gateway, &pending.request(), yes)? {
                 println!("still_waiting run={run} call={call}");
                 return Ok(ExitCode::FAILURE);
             }

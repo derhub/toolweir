@@ -1,5 +1,6 @@
 //! Reviewed scripts: recording what the user agreed to, starting a script for `tw.run`, and
-//! what its review lets it do. A review lifts only the question policy asks before a call; what
+//! what its review lets it do. A review lifts only the question policy asks before a call, and not
+//! that of a write nothing is known to undo, unless the user said so; what
 //! policy or a limit refuses stays refused, and a call that is asked about for another reason
 //! still is. It counts only while it is the current review of its name and so is that of every
 //! script it runs.
@@ -39,7 +40,7 @@ pub struct ScriptRequest {
 pub struct RunningScript {
     pub(crate) script: ScriptHash,
     pub(crate) review: ReviewHash,
-    record: Review,
+    pub(crate) record: Review,
 }
 
 #[derive(Debug)]
@@ -106,6 +107,7 @@ impl Gateway {
                 tool,
                 schema,
                 destructive: annotations.destructive_hint == Some(true),
+                ask: requested.ask,
                 compensate: requested.compensate.clone(),
             });
         }
@@ -131,7 +133,11 @@ impl Gateway {
     }
 
     /// Why a rollback could never call the compensator `template` of `target`.
-    fn check_compensator(&self, target: &Target, template: &CallTemplate) -> Result<(), String> {
+    pub(crate) fn check_compensator(
+        &self,
+        target: &Target,
+        template: &CallTemplate,
+    ) -> Result<(), String> {
         let Some(server) = target.server() else {
             return Ok(());
         };
@@ -325,11 +331,12 @@ impl Gateway {
     }
 
     /// `decision` after what the review of `by` grants: a call policy would ask about is
-    /// allowed while the review still counts.
+    /// allowed while the review still counts, as far as [`Self::asked_when_granted`] says.
     pub(crate) fn lift(
         &self,
         decision: Decision,
         by: Option<&RunningScript>,
+        class: Class,
         target: &Target,
         schema: &SchemaHash,
         annotations: &Annotations,
@@ -337,13 +344,13 @@ impl Gateway {
         let Some(by) = by.filter(|_| decision == Decision::Approve) else {
             return Ok(decision);
         };
-        if by.record.grant(target, schema, annotations).is_none() {
+        let Some(grant) = by.record.grant(target, schema, annotations) else {
             return Ok(decision);
-        }
+        };
         let current = self.current_review(&by.record.name)?;
         let counts = current.is_some_and(|(hash, _)| hash == by.review);
         Ok(if counts && self.stands(&by.record)? {
-            Decision::Allow
+            self.asked_when_granted(grant, class, target)
         } else {
             decision
         })
@@ -357,8 +364,8 @@ impl Gateway {
         };
         let name = &by.record.name;
         let (target, schema) = (&intent.target, &intent.schema);
-        let asked = Decision::Approve;
-        match self.lift(asked, Some(by), target, schema, &intent.annotations) {
+        let (asked, class) = (Decision::Approve, intent.class);
+        match self.lift(asked, Some(by), class, target, schema, &intent.annotations) {
             Ok(Decision::Allow) => Ok(()),
             Ok(_) => Err(format!(
                 "the review of {name} no longer allows this call; nothing was sent"
