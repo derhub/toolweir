@@ -220,7 +220,12 @@ toolweir scripts withdraw weekly_report
 
 - `review` shows the text and grants and asks. It needs a terminal; no option replaces the
   answer. Each grant line says what undoes the call (`undo`) and when it asks (`ask`) under the
-  current policy. `scripts show <name>` prints the same later.
+  current policy. `scripts show <name>` prints the same later, with secrets redacted.
+- A review is refused if its text, description or a grant line would not be shown in full, because
+  what is recorded is the unredacted text. `toolweir` redacts secrets, every header and query value of
+  4 or more characters in `servers.toml` (except `true` and `false` in a query), and text escaped too
+  deeply to check. So with `?mode=full` no script with the word `full` can be reviewed. Reword the
+  script, or change the value.
 - The review covers exactly this text and these tool schemas. `toolweir` keeps the reviewed text,
   so editing the file changes nothing until the next review. If the schema of a granted tool
   changes, review again.
@@ -235,17 +240,21 @@ toolweir scripts withdraw weekly_report
 Tell the agent "keep this" after a run that did what you want. It answers with one command:
 
 ```bash
-toolweir scripts keep <run> --name daily_sync --description 'Syncs the day.' \
+toolweir scripts keep <run> --name daily_sync \
   --undo 'tracker.create_issue={ tool = "close_issue", args = { id = "$result/id" } }' \
-  --once tracker.log_time
+  --once 'tracker.log_time'
 ```
 
-`keep` shows the same review as `scripts review` and needs the same answer on a terminal. The text
+It asks for the description that agents find the script by. Type it there, or pass `--description`.
+
+Then `keep` shows the same review as `scripts review` and needs the same answer on a terminal. The text
 and the granted tools are those in the log of the run, not what the agent says they are.
 
 - The run must be live and completed, of `code`, and not older than 30 days. Dry runs, forks and runs
   that called `tw.run` are refused. So is a run of a tool whose schema changed since.
 - `--undo` is the `compensate` of a manifest, and `--once` its `ask = "once"`. Both repeat.
+- Agents are told not to give the command for a tool name with a character outside `A-Za-z0-9_.-`,
+  which a shell could act on. Write a manifest and use `scripts review` for such a tool.
 - Keeping another run under the same name replaces the review. The earlier one is not kept.
 - If only the server says that a tool reads, `toolweir` takes it for a write and it asks every time.
   The review prints the `policy.toml` entry that makes it a read.

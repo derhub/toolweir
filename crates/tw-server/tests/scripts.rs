@@ -361,3 +361,41 @@ fn a_text_holding_a_secret_value_is_not_reviewed() {
         )
     );
 }
+
+#[test]
+fn nothing_that_would_be_redacted_is_reviewed() {
+    let remote =
+        "[servers.remote]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/mcp?mode=full\"\n";
+    let home = Home::fake(remote);
+    let refusal = |text: &str, more: &str, describe: &str| {
+        let manifest = files(&home, "pay", text, more);
+        let written = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, written.replace("About pay.", describe)).unwrap();
+        let refused = home.tw_on_terminal(&["scripts", "review", &manifest], "y\n");
+        (refused.status.code(), stderr(&refused))
+    };
+    let undo = "compensate = { tool = \"undo_thing\", args = { mode = \"full\" } }\n";
+    // The scrubber gives up on escapes this deep and redacts the whole text.
+    let deep = format!("return 1; // {}", "\\".repeat(64));
+
+    let refused = [
+        refusal("return 'full';", "", "Pays."),
+        refusal(&deep, "", "Pays."),
+        refusal("return 1;", "", "Pays in full."),
+        refusal("return 1;", &format!("{GRANT}{undo}"), "Pays."),
+    ];
+
+    let because = |part: &str| {
+        let text = format!(
+            "toolweir: pay cannot be reviewed: its {part} would not be shown in full. toolweir redacts secrets, every header and query value in servers.toml, and text escaped too deeply to check\n"
+        );
+        (Some(1), text)
+    };
+    assert_eq!(
+        (refused, stdout(&home.tw(&["scripts", "list"]))),
+        (
+            ["text", "text", "description", "grant line"].map(because),
+            String::new()
+        )
+    );
+}

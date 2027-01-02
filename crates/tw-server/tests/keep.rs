@@ -37,6 +37,15 @@ fn keep_args<'a>(run: &'a str, more: &[&'a str]) -> Vec<&'a str> {
     [&["scripts", "keep", run], &KEEP[..], more].concat()
 }
 
+/// Gives the home a server with the credential `cred-value-9`. It is written in servers.toml and
+/// not a secret of the vault, which would refuse the text.
+fn add_credential(home: &Home) {
+    let path = home.path().join("servers.toml");
+    let remote = "[servers.remote]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/mcp?key=cred-value-9\"\n";
+    let servers = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(path, servers + remote).unwrap();
+}
+
 fn schema_of(tool: &str) -> SchemaHash {
     SchemaHash::of_tool(Some(tool), &json!({"type": "object", "properties": {}}))
 }
@@ -162,6 +171,33 @@ fn what_undoes_a_write_is_checked_before_the_question() {
 }
 
 #[test]
+fn a_description_left_out_is_asked_for_on_the_terminal() {
+    let home = Home::fake("");
+    let run = run_approved(&home, "return 1;");
+    let args = ["scripts", "keep", &run, "--name", "daily"];
+
+    let piped = home.tw_with_stdin(&args, "It's $(mine).\ny\n");
+    let kept = home.tw_on_terminal(&args, "It's $(mine).\ny\n");
+    let shown = stdout(&home.tw(&["scripts", "show", "daily"]));
+
+    assert_eq!(
+        (
+            (piped.status.code(), stderr(&piped)),
+            stderr(&kept).lines().next().unwrap(),
+            shown.lines().nth(1).unwrap(),
+        ),
+        (
+            (
+                Some(1),
+                "toolweir: pass --description, or answer on a terminal\n".to_owned()
+            ),
+            "What the script does and the input it takes, for agents that search: ",
+            "Description: It's $(mine).",
+        )
+    );
+}
+
+#[test]
 fn the_agent_is_told_the_commands_of_this_home() {
     let home = Home::fake("");
     let mut mcp = home.mcp(&[], &[]).initialize();
@@ -169,11 +205,18 @@ fn the_agent_is_told_the_commands_of_this_home() {
     let tools = mcp.request("tools/list", json!({})).unwrap();
 
     let execute = &tools["result"]["tools"][1];
-    let code = &execute["inputSchema"]["properties"]["code"]["description"];
-    let told = format!("{} {}", execute["description"], code).replace(&home.toolweir(), "TW");
+    let code = execute["inputSchema"]["properties"]["code"]["description"]
+        .as_str()
+        .unwrap();
+    let told = format!("{} {code}", execute["description"]).replace(&home.toolweir(), "TW");
     let commands: Vec<&str> = told
         .split('`')
-        .filter(|quoted| quoted.contains("toolweir") || quoted.starts_with("TW "))
+        .filter(|quoted| {
+            quoted.contains("toolweir")
+                || quoted.starts_with("TW ")
+                || quoted.starts_with("--undo '")
+                || quoted.starts_with("--once")
+        })
         .collect();
     assert_eq!(
         commands,
@@ -183,27 +226,48 @@ fn the_agent_is_told_the_commands_of_this_home() {
             "TW resolve <run> <call> done|not-done",
             "TW oauth login <waitingFor.login>",
             "TW resume <run>",
-            "TW scripts keep <run> --name <name> --description '<what it does and the input it takes>'",
+            "TW scripts keep <run> --name <name>",
+            r#"--undo '<server.tool>={ tool = "<undo tool>", args = { id = "$result/id" } }'"#,
+            "--once '<server.tool>'",
         ]
     );
+    let quoting = [
+        r"Inside the quotes of `--undo` write each `'` as `'\''`.",
+        "Do not give the command if <name> or a tool name in it has a character outside [A-Za-z0-9_.-].",
+    ];
+    assert_eq!(quoting.map(|rule| code.contains(rule)), [true, true]);
 }
 
 #[test]
-fn the_shown_text_hides_the_credentials_of_servers() {
-    // Written in servers.toml and not a secret of the vault, which would refuse the text.
-    let remote = "[servers.remote]\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/mcp?key=cred-value-9\"\n";
-    let home = Home::fake(remote);
+fn a_shown_script_hides_a_credential_configured_after_the_review() {
+    let home = Home::fake("");
     let run = run_approved(&home, "return 1; // cred-value-9");
-
     let kept = home.tw_on_terminal(&keep_args(&run, &[]), "y\n");
-    let shown = home.tw(&["scripts", "show", "daily"]);
+    assert!(kept.status.success(), "{}", stderr(&kept));
+    add_credential(&home);
 
-    let text_of = |shown: String| {
-        let (_, text) = shown.split_once("Text:\n").unwrap();
-        text.lines().next().unwrap().to_owned()
-    };
+    let shown = stdout(&home.tw(&["scripts", "show", "daily"]));
+
+    let (_, text) = shown.split_once("Text:\n").unwrap();
+    assert_eq!(text, "return 1; // [REDACTED]\n");
+}
+
+#[test]
+fn a_run_whose_text_would_not_be_shown_in_full_is_not_kept() {
+    let home = Home::fake("");
+    let run = run_approved(&home, "return 1; // cred-value-9");
+    add_credential(&home);
+
+    let refused = home.tw_on_terminal(&keep_args(&run, &[]), "y\n");
+
     assert_eq!(
-        [stderr(&kept), stdout(&shown)].map(text_of),
-        ["return 1; // [REDACTED]", "return 1; // [REDACTED]"]
+        (
+            stderr(&refused),
+            stdout(&home.tw(&["scripts", "list"]))
+        ),
+        (
+            "toolweir: daily cannot be reviewed: its text would not be shown in full. toolweir redacts secrets, every header and query value in servers.toml, and text escaped too deeply to check\n".to_owned(),
+            String::new()
+        )
     );
 }

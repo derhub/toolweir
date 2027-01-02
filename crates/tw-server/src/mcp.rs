@@ -78,12 +78,14 @@ server_says_not_checked the user was asked once and only the server says that it
 /// characters.
 const KEEP: &str = "The body of an async function. \
 When the user wants to keep what a script did (\"keep this\"), give them this command to paste into a \
-terminal, where they review the script: `{toolweir} scripts keep <run> --name <name> --description \
-'<what it does and the input it takes>'`. <run> is a completed live run of `code`, not of a script \
+terminal, where they review the script: `{toolweir} scripts keep <run> --name <name>`. It asks them \
+what the script does and the input it takes: suggest a text for that outside of the command. Do not \
+give the command if <name> or a tool name in it has a character outside [A-Za-z0-9_.-]. <run> is a completed live run of `code`, not of a script \
 that calls tw.run, a dry run or a fork. For each write that another tool of its server reverses, add \
 `--undo '<server.tool>={ tool = \"<undo tool>\", args = { id = \"$result/id\" } }'`; an arg is a literal, or \
-`$args/...` or `$result/...`, which point into the arguments and the structuredContent of the write. Other \
-writes ask the user on every run; add `--once <server.tool>` only if the user wants one sent unasked. \
+`$args/...` or `$result/...`, which point into the arguments and the structuredContent of the write. Inside \
+the quotes of `--undo` write each `'` as `'\\''`. Other \
+writes ask the user on every run; add `--once '<server.tool>'` only if the user wants one sent unasked. \
 After their yes run it with { script: name, input }. Only then is there an `input`, so a script worth \
 keeping takes what differs between runs like this: \
 `const { day = \"2027-01-31\" } = typeof input === \"undefined\" ? {} : input;`.";

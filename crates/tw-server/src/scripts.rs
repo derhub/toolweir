@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -29,9 +30,9 @@ pub(crate) struct KeepArgs {
     /// What agents run the script by. It replaces the review the name had.
     #[arg(long)]
     name: String,
-    /// What `search` tells agents about the script.
+    /// What `search` tells agents about the script. Asked for on the terminal when left out.
     #[arg(long)]
-    description: String,
+    description: Option<String>,
     /// How to reverse a write of the run, such as
     /// `tracker.create_issue={ tool = "close_issue", args = { id = "$result/id" } }`, written as
     /// `compensate` in policy.toml.
@@ -65,12 +66,14 @@ pub(crate) async fn review(gateway: &Gateway, path: &Path) -> anyhow::Result<Exi
 /// Reviews the script of a run. What it is and what it calls is taken from the log of the run.
 pub(crate) async fn keep(gateway: &Gateway, args: KeepArgs) -> anyhow::Result<ExitCode> {
     let run = RunId::parse(&args.run)?;
+    let name = ScriptName::parse(&args.name)?;
+    let grants = requested_grants(&args.undo, &args.once)?;
     let said = Manifest {
-        name: ScriptName::parse(&args.name)?,
+        name,
         kind: ReviewKind::Script,
-        description: args.description,
+        description: args.description.map_or_else(ask_description, Ok)?,
         file: PathBuf::new(),
-        grants: requested_grants(&args.undo, &args.once)?,
+        grants,
         runs: [].into(),
     };
     let kept = gateway.draft_kept(&run, &said).await?;
@@ -78,6 +81,18 @@ pub(crate) async fn keep(gateway: &Gateway, args: KeepArgs) -> anyhow::Result<Ex
     refuse_plaintext_secrets(gateway, "script lines", &source)?;
     let origin = origin(gateway, &run, &kept)?;
     ask_and_record(gateway, &kept.review, &kept.source, &origin)
+}
+
+/// Free text is typed here and not in the command an agent has the user paste into a shell, where
+/// a quote in it would end its word.
+fn ask_description() -> anyhow::Result<String> {
+    if !io::stdin().is_terminal() {
+        bail!("pass --description, or answer on a terminal");
+    }
+    eprint!("What the script does and the input it takes, for agents that search: ");
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
 }
 
 fn requested_grants(undo: &[String], once: &[String]) -> anyhow::Result<Vec<RequestedGrant>> {
@@ -154,6 +169,7 @@ fn ask_and_record(
     // Stored and shown to agents as well.
     let record = serde_json::to_value(review)?;
     refuse_plaintext_secrets(gateway, "contents of the manifest", &record)?;
+    refuse_redacted(gateway, review, source)?;
 
     let message = review_message(gateway, review, source, origin)?;
     if !ask_tty(&message, "A review needs an answer on a terminal.") {
@@ -163,6 +179,27 @@ fn ask_and_record(
     let hash = gateway.record_review(review, source)?;
     println!("reviewed name={} review={hash}", review.name);
     Ok(ExitCode::SUCCESS)
+}
+
+/// Refuses a review of which redaction would hide a part, since what is recorded is the text
+/// before redaction and the user has to see all of it.
+fn refuse_redacted(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<()> {
+    let mut parts = vec![
+        ("text", source.to_owned()),
+        ("description", review.description.clone()),
+    ];
+    for grant in &review.grants {
+        parts.push(("grant line", grant_line(gateway, grant)?));
+    }
+    for (part, text) in parts {
+        if gateway.redacted(&text)? != text {
+            bail!(
+                "{} cannot be reviewed: its {part} would not be shown in full. toolweir redacts secrets, every header and query value in servers.toml, and text escaped too deeply to check",
+                review.name
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn list(gateway: &Gateway) -> anyhow::Result<ExitCode> {
@@ -249,7 +286,8 @@ fn details(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<S
         review.script
     );
     for grant in &review.grants {
-        let _ = writeln!(text, "{}", grant_line(gateway, grant)?);
+        let line = gateway.redacted(&grant_line(gateway, grant)?)?;
+        let _ = writeln!(text, "{}", escape_control(&line));
     }
     for (name, hash) in &review.runs {
         let _ = writeln!(
@@ -262,8 +300,8 @@ fn details(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<S
     Ok(text)
 }
 
-/// What the user grants, with every secret redacted: whether the call can be undone, and when it
-/// asks under current policy.
+/// What the user grants, before redaction: whether the call can be undone, and when it asks under
+/// current policy.
 fn grant_line(gateway: &Gateway, grant: &Grant) -> anyhow::Result<String> {
     let GrantTerms {
         undo,
@@ -285,9 +323,8 @@ fn grant_line(gateway: &Gateway, grant: &Grant) -> anyhow::Result<String> {
         Decision::Approve => "every_time",
         Decision::Deny => "denied_by_policy",
     };
-    let line = format!(
+    Ok(format!(
         "Grant: {}.{}{destructive} schema={} undo={undo} ask={ask}",
         grant.server, grant.tool, grant.schema
-    );
-    Ok(escape_control(&gateway.redacted(&line)?))
+    ))
 }
