@@ -301,6 +301,42 @@ fn entry(tool: &str, more: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_review_needs_the_undo_of_a_grant_to_be_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let fx = Fixture::at(dir.path());
+    // Answers the listing of the granted tool and cannot be started again for that of its undo.
+    let lost_server = format!(
+        "[servers.fake]\ntransport = \"stdio\"\ncommand = \"python3\"\nargs = [{:?}]\n\
+         env = {{ CHANGE_MARKER = {:?}, RESPAWN_FAILS = \"1\" }}\n",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_mcp.py"),
+        fx.path().join("marker")
+    );
+    let lost = fx.gateway_of(&[], "", &lost_server, NeverAsked);
+    let refusal = async |gateway: &Gateway, tool: &str| {
+        let text = format!(
+            "name = \"pay\"\ndescription = \"d\"\nfile = \"\"\n[[grant]]\n\
+             tool = \"fake.write_once\"\ncompensate = {{ tool = \"{tool}\" }}\n"
+        );
+        let manifest = Manifest::parse(&text).unwrap();
+        let refused = gateway.draft_review(&manifest, WRITE).await;
+        refused.unwrap_err().to_string()
+    };
+
+    let refusals = [
+        refusal(&fx.gateway(&[("fake", 0.0)], &[]), "undo_thign").await,
+        refusal(&lost, "undo_thing").await,
+    ];
+
+    assert_eq!(
+        refusals,
+        [
+            "pay cannot be reviewed: fake.undo_thign, which reverses fake.write_once, is not listed by its server",
+            "pay cannot be reviewed: fake did not list its tools, so fake.undo_thing, which reverses fake.write_once, cannot be checked",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn an_undo_that_a_rollback_would_refuse_is_none() {
     let by_policy = |tool| {
         entry(

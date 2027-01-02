@@ -103,26 +103,31 @@ pub struct Grant {
 impl Manifest {
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         let manifest: Self = toml::from_str(text)?;
-        let grants_nothing = manifest.grants.is_empty() && manifest.runs.is_empty();
-        if manifest.kind == ReviewKind::Skill && !grants_nothing {
+        manifest.check()?;
+        Ok(manifest)
+    }
+
+    /// What the types do not rule out in a manifest.
+    pub fn check(&self) -> Result<(), ManifestError> {
+        let grants_nothing = self.grants.is_empty() && self.runs.is_empty();
+        if self.kind == ReviewKind::Skill && !grants_nothing {
             return Err(ManifestError::Invalid(
                 "a skill is text and takes neither grant nor runs",
             ));
         }
-        if !(1..=MAX_DESCRIPTION).contains(&manifest.description.len()) {
+        if !(1..=MAX_DESCRIPTION).contains(&self.description.len()) {
             return Err(ManifestError::Invalid(
                 "description must be 1 to 2000 bytes",
             ));
         }
-        let tools: BTreeSet<_> = manifest.grants.iter().map(|grant| &grant.tool).collect();
-        if tools.len() != manifest.grants.len() {
+        let tools: BTreeSet<_> = self.grants.iter().map(|grant| &grant.tool).collect();
+        if tools.len() != self.grants.len() {
             return Err(ManifestError::Invalid("a tool is granted more than once"));
         }
-        if manifest.runs.contains(&manifest.name) {
+        if self.runs.contains(&self.name) {
             return Err(ManifestError::Invalid("a script cannot run itself"));
         }
-        manifest.check_compensators()?;
-        Ok(manifest)
+        self.check_compensators()
     }
 
     /// Refuses a compensator written with a server name; it is a tool of the granted tool's

@@ -53,7 +53,7 @@ pub(crate) enum Claim {
 }
 
 /// Whether the server says that the tool only reads, and nothing against it.
-fn says_it_reads(annotations: &Annotations) -> bool {
+pub(crate) fn says_it_reads(annotations: &Annotations) -> bool {
     annotations.read_only_hint == Some(true) && annotations.destructive_hint != Some(true)
 }
 

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use serde_json::{Map, Value};
 use tw_model::{
     ArgsDigest, Body, CallId, Class, Decision, ReviewHash, RuleId, SchemaHash, ScriptHash,
-    ScriptName, ScriptRun, ScriptVerdict, Seed, Target,
+    ScriptName, ScriptRun, ScriptVerdict, Seed, ServerName, Target,
 };
 use tw_policy::{Annotations, CallTemplate, Grant, Manifest, Review, ReviewKind, classify};
 use tw_store::StoredReview;
@@ -76,11 +76,20 @@ impl Gateway {
         manifest: &Manifest,
         source: &str,
     ) -> Result<Review, GatewayError> {
+        Ok(self.draft_annotated(manifest, source).await?.0)
+    }
+
+    /// [`Self::draft_review`], and what the servers say of the tool of each grant.
+    pub(crate) async fn draft_annotated(
+        &self,
+        manifest: &Manifest,
+        source: &str,
+    ) -> Result<(Review, Vec<Annotations>), GatewayError> {
         let refused = |reason: String| GatewayError::NotReviewable {
             name: manifest.name.clone(),
             reason,
         };
-        let mut grants = Vec::new();
+        let (mut grants, mut said) = (Vec::new(), Vec::new());
         for requested in &manifest.grants {
             let (server, tool) = requested.tool.clone();
             let target = Target::Tool {
@@ -89,10 +98,7 @@ impl Gateway {
             };
             let (schema, annotations) = match self.listing(&target).await {
                 Listing::Found(_, schema, annotations) => (schema, annotations),
-                Listing::NeedsAuth => {
-                    let login = self.vault().command(&format!("oauth login {server}"));
-                    return Err(refused(format!("{server} needs a login; run {login}")));
-                }
+                Listing::NeedsAuth => return Err(refused(self.needs_login(&server))),
                 _ => return Err(refused(format!("{target} is not listed by its server"))),
             };
             let decision = classify(&self.policy, &target, &schema, &annotations).decision;
@@ -101,6 +107,22 @@ impl Gateway {
             }
             if let Some(template) = &requested.compensate {
                 self.check_compensator(&target, template).map_err(refused)?;
+                let compensator = Target::Tool {
+                    server: server.clone(),
+                    tool: template.tool.clone(),
+                };
+                let undo = format!("{compensator}, which reverses {target},");
+                let why = match self.listing(&compensator).await {
+                    Listing::Found(..) => None,
+                    Listing::Absent => Some(format!("{undo} is not listed by its server")),
+                    Listing::NeedsAuth => Some(self.needs_login(&server)),
+                    Listing::Unlisted => Some(format!(
+                        "{server} did not list its tools, so {undo} cannot be checked"
+                    )),
+                };
+                if let Some(why) = why {
+                    return Err(refused(why));
+                }
             }
             grants.push(Grant {
                 server,
@@ -110,6 +132,7 @@ impl Gateway {
                 ask: requested.ask,
                 compensate: requested.compensate.clone(),
             });
+            said.push(annotations);
         }
         let mut runs = BTreeMap::new();
         for name in &manifest.runs {
@@ -129,7 +152,12 @@ impl Gateway {
         };
         // Refused here too, so the user is not asked about a review that cannot be kept.
         record_of(&review)?;
-        Ok(review)
+        Ok((review, said))
+    }
+
+    fn needs_login(&self, server: &ServerName) -> String {
+        let login = self.vault().command(&format!("oauth login {server}"));
+        format!("{server} needs a login; run {login}")
     }
 
     /// Why a rollback could never call the compensator `template` of `target`.

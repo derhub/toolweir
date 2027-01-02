@@ -258,8 +258,9 @@ fn fork_names_the_signals_it_does_not_get() {
     assert_eq!(
         stderr(&forked),
         format!(
-            "Send it with: toolweir signal {fork} start <json>\n\
-             Signal s-1 (go) was sent to {run}, which did not take it, and does not go to the fork. Send it again with: toolweir signal {fork} go <json>\n"
+            "Send it with: {tw} signal {fork} start <json>\n\
+             Signal s-1 (go) was sent to {run}, which did not take it, and does not go to the fork. Send it again with: {tw} signal {fork} go <json>\n",
+            tw = home.toolweir()
         ),
         "{}",
         stdout(&forked)

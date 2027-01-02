@@ -252,6 +252,9 @@ enum ScriptsCommand {
         /// `ask` says otherwise; `ask` in policy.toml wins.
         manifest: PathBuf,
     },
+    /// Review the script of a completed run, with the tools that run called, so agents can run it
+    /// by name. Shows it and asks as `review` does.
+    Keep(scripts::KeepArgs),
     /// List the current reviews.
     List,
     /// Show one review and the reviewed text.
@@ -476,6 +479,7 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         GatewayCommand::Purge => purge::run(&gateway),
         GatewayCommand::Scripts { command } => match command {
             ScriptsCommand::Review { manifest } => scripts::review(&gateway, &manifest).await,
+            ScriptsCommand::Keep(args) => scripts::keep(&gateway, args).await,
             ScriptsCommand::List => scripts::list(&gateway),
             ScriptsCommand::Show { name } => scripts::show(&gateway, &ScriptName::parse(name)?),
             ScriptsCommand::Withdraw { name } => {
@@ -591,19 +595,23 @@ pub(crate) fn read_optional(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-async fn call(
-    gateway: &Gateway,
-    target: &str,
-    args: &str,
-    step: Option<&str>,
-) -> anyhow::Result<ExitCode> {
+pub(crate) fn tool_target(target: &str) -> anyhow::Result<(ServerName, ToolName)> {
     let Some((server, tool)) = target.split_once('.') else {
         bail!(
             "target {:?} must be <server>.<tool>",
             escape_control(target)
         );
     };
-    let (server, tool) = (ServerName::parse(server)?, ToolName::parse(tool)?);
+    Ok((ServerName::parse(server)?, ToolName::parse(tool)?))
+}
+
+async fn call(
+    gateway: &Gateway,
+    target: &str,
+    args: &str,
+    step: Option<&str>,
+) -> anyhow::Result<ExitCode> {
+    let (server, tool) = tool_target(target)?;
     let args: Map<String, Value> = match serde_json::from_str(args) {
         Ok(Value::Object(map)) => map,
         Ok(_) => bail!("arguments must be a JSON object"),

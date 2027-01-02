@@ -228,7 +228,29 @@ toolweir scripts withdraw weekly_report
 - A `deny` in policy still holds, and secrets still need the tool's `secrets` entry.
 - `runs = ["other_script"]` names the reviewed scripts it may run. If one of them is reviewed
   again, this one needs a new review.
-- A grant takes a `compensate`, written as in `policy.toml`.
+- A grant takes a `compensate`, written as in `policy.toml`. Its server must list that tool.
+
+### Keeping what a run did
+
+Tell the agent "keep this" after a run that did what you want. It answers with one command:
+
+```bash
+toolweir scripts keep <run> --name daily_sync --description 'Syncs the day.' \
+  --undo 'tracker.create_issue={ tool = "close_issue", args = { id = "$result/id" } }' \
+  --once tracker.log_time
+```
+
+`keep` shows the same review as `scripts review` and needs the same answer on a terminal. The text
+and the granted tools are those in the log of the run, not what the agent says they are.
+
+- The run must be live and completed, of `code`, and not older than 30 days. Dry runs, forks and runs
+  that called `tw.run` are refused. So is a run of a tool whose schema changed since.
+- `--undo` is the `compensate` of a manifest, and `--once` its `ask = "once"`. Both repeat.
+- Keeping another run under the same name replaces the review. The earlier one is not kept.
+- If only the server says that a tool reads, `toolweir` takes it for a write and it asks every time.
+  The review prints the `policy.toml` entry that makes it a read.
+- `input` exists only when a script runs by name. A script to be kept reads it like this:
+  `const { day = "2027-01-31" } = typeof input === "undefined" ? {} : input;`
 
 A skill is reviewed text for the agent, at most 64 KiB. Set `kind = "skill"` and point `file` at
 it. The agent finds it with `search` and reads it with the query `skill:<name>`.
@@ -245,4 +267,7 @@ This also holds for scripts reviewed before. To change it, set `ask` in the gran
 - `ask = "once"`: the review was the only question.
 - `ask = "every_time"`: it asks even if it can be undone.
 
-A write that another run sent in the last 7 days asks as well, whatever `ask` says.
+A write that another run sent in the last 7 days asks as well, whatever `ask` says. So do:
+
+- a tool the review does not grant, such as one on a branch that the kept run did not take
+- a file write, unless its root has `write = "allow"` in policy

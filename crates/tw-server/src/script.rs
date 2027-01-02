@@ -196,7 +196,8 @@ fn running(gateway: &Gateway, run: &RunId, dry_run: bool) -> ExecuteResult {
 
 fn interrupted(gateway: &Gateway, run: RunId, err: &SandboxError, dry_run: bool) -> ExecuteResult {
     let next = format!(
-        "Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"
+        "Do not execute the script again: that would repeat the writes it sent. Ask the user to run: {}",
+        gateway.vault().command(&format!("resume {run}"))
     );
     let (writes, reads) = calls_so_far(gateway, &run, dry_run);
     ExecuteResult {
@@ -248,6 +249,11 @@ pub(crate) const fn status(end: &End) -> &'static str {
     }
 }
 
+/// What the user has to run for `toolweir <args>` in this home, for showing it.
+fn command(gateway: &Gateway, args: &str) -> String {
+    escape_control(&gateway.vault().command(args))
+}
+
 /// Tells which signals the user has to send again to `fork`, if it is to have them.
 pub(crate) fn note_signals_left(gateway: &Gateway, parent: &RunId, fork: &RunId) {
     let left = match gateway.signals_left(fork) {
@@ -260,7 +266,8 @@ pub(crate) fn note_signals_left(gateway: &Gateway, parent: &RunId, fork: &RunId)
     };
     for (id, name) in left {
         note(&format!(
-            "Signal {id} ({name}) was sent to {parent}, which did not take it, and does not go to the fork. Send it again with: toolweir signal {fork} {name} <json>"
+            "Signal {id} ({name}) was sent to {parent}, which did not take it, and does not go to the fork. Send it again with: {}",
+            command(gateway, &format!("signal {fork} {name} <json>"))
         ));
     }
 }
@@ -298,34 +305,37 @@ pub(crate) fn print(gateway: &Gateway, report: &Report) -> ExitCode {
         }
         End::Suspended(Waiting::Approval(call)) => {
             println!("{status} run={run} call={call}");
-            eprintln!("Decide with: toolweir approve {run} {call}, or toolweir deny {run} {call}");
+            let decide = |how: &str| command(gateway, &format!("{how} {run} {call}"));
+            eprintln!("Decide with: {}, or {}", decide("approve"), decide("deny"));
             ExitCode::SUCCESS
         }
         End::Suspended(Waiting::Resolution(call)) => {
             println!("{status} run={run} call={call}");
             eprintln!(
-                "This call may have been applied. Check it, then run: toolweir resolve {run} {call} done|not-done\nWith done, --result <json> gives the script the result it had."
+                "This call may have been applied. Check it, then run: {}\nWith done, --result <json> gives the script the result it had.",
+                command(gateway, &format!("resolve {run} {call} done|not-done"))
             );
             ExitCode::from(EXIT_UNKNOWN)
         }
         End::Suspended(Waiting::Timer { wake_at, .. }) => {
             println!("{status} run={run} wake_at={}", rfc3339(*wake_at));
             eprintln!(
-                "It goes on by itself while a toolweir mcp runs, or then with: toolweir resume {run}"
+                "It goes on by itself while a toolweir mcp runs, or then with: {}",
+                command(gateway, &format!("resume {run}"))
             );
             ExitCode::SUCCESS
         }
         End::Suspended(Waiting::Signal { name, wake_at, .. }) => {
             let until = wake_at.map_or_else(String::new, |at| format!(" wake_at={}", rfc3339(at)));
             println!("{status} run={run} signal={name}{until}");
-            eprintln!("Send it with: toolweir signal {run} {name} <json>");
+            let signal = command(gateway, &format!("signal {run} {name} <json>"));
+            eprintln!("Send it with: {signal}");
             ExitCode::SUCCESS
         }
         End::Suspended(Waiting::Auth { server, .. }) => {
             println!("{status} run={run} server={server}");
-            let command = |args: String| escape_control(&gateway.vault().command(&args));
-            let login = command(format!("oauth login {server}"));
-            let resume = command(format!("resume {run}"));
+            let login = command(gateway, &format!("oauth login {server}"));
+            let resume = command(gateway, &format!("resume {run}"));
             eprintln!("Log in with: {login}, then run: {resume}");
             ExitCode::SUCCESS
         }

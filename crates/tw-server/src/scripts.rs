@@ -2,22 +2,45 @@
 //! recorded only by an answer typed on a terminal. No option stands in for it, and no MCP tool
 //! reaches this command.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
+use clap::Args;
+use serde::Deserialize;
 use serde_json::Value;
-use tw_gateway::{Gateway, GrantTerms, Reviewed};
-use tw_model::{Decision, ScriptName, Undo};
-use tw_policy::{Grant, Manifest, Review, ReviewKind};
+use tw_gateway::{Gateway, GrantTerms, Kept, Reviewed};
+use tw_model::{Decision, RunId, ScriptName, Undo};
+use tw_policy::{Ask, CallTemplate, Grant, Manifest, RequestedGrant, Review, ReviewKind};
 
 use crate::approve::ask_tty;
-use crate::cli::{escape_control, escape_keeping_layout, refuse_plaintext_secrets};
+use crate::cli::{escape_control, escape_keeping_layout, refuse_plaintext_secrets, tool_target};
 
 /// Largest skill text; an agent reads all of it at once.
 const MAX_SKILL: usize = 64 << 10;
+
+#[derive(Args)]
+pub(crate) struct KeepArgs {
+    /// A completed run an agent started from a script text of its own.
+    run: String,
+    /// What agents run the script by. It replaces the review the name had.
+    #[arg(long)]
+    name: String,
+    /// What `search` tells agents about the script.
+    #[arg(long)]
+    description: String,
+    /// How to reverse a write of the run, such as
+    /// `tracker.create_issue={ tool = "close_issue", args = { id = "$result/id" } }`, written as
+    /// `compensate` in policy.toml.
+    #[arg(long, value_name = "SERVER.TOOL=CALL")]
+    undo: Vec<String>,
+    /// Send this write without asking although nothing may be known to undo it.
+    #[arg(long, value_name = "SERVER.TOOL")]
+    once: Vec<String>,
+}
 
 /// The manifest at `path` and the text of the script or skill it names.
 pub(crate) fn read(path: &Path) -> anyhow::Result<(Manifest, String)> {
@@ -36,16 +59,108 @@ pub(crate) async fn review(gateway: &Gateway, path: &Path) -> anyhow::Result<Exi
     let (manifest, source) = read(path)?;
     refuse_plaintext_secrets(gateway, "script lines", &Value::from(source.as_str()))?;
     let review = gateway.draft_review(&manifest, &source).await?;
+    ask_and_record(gateway, &review, &source, "")
+}
+
+/// Reviews the script of a run. What it is and what it calls is taken from the log of the run.
+pub(crate) async fn keep(gateway: &Gateway, args: KeepArgs) -> anyhow::Result<ExitCode> {
+    let run = RunId::parse(&args.run)?;
+    let said = Manifest {
+        name: ScriptName::parse(&args.name)?,
+        kind: ReviewKind::Script,
+        description: args.description,
+        file: PathBuf::new(),
+        grants: requested_grants(&args.undo, &args.once)?,
+        runs: [].into(),
+    };
+    let kept = gateway.draft_kept(&run, &said).await?;
+    let source = Value::from(kept.source.as_str());
+    refuse_plaintext_secrets(gateway, "script lines", &source)?;
+    let origin = origin(gateway, &run, &kept)?;
+    ask_and_record(gateway, &kept.review, &kept.source, &origin)
+}
+
+fn requested_grants(undo: &[String], once: &[String]) -> anyhow::Result<Vec<RequestedGrant>> {
+    let mut grants = BTreeMap::new();
+    for text in undo {
+        let Some((name, call)) = text.split_once('=') else {
+            bail!("--undo {text:?} must be <server>.<tool>=<call>");
+        };
+        let tool = tool_target(name.trim())?;
+        let call = toml::de::ValueDeserializer::parse(call.trim())
+            .and_then(CallTemplate::deserialize)
+            .with_context(|| format!("invalid --undo of {name}"))?;
+        let grant = RequestedGrant {
+            tool: tool.clone(),
+            ask: None,
+            compensate: Some(call),
+        };
+        if grants.insert(tool, grant).is_some() {
+            bail!("--undo names {name} more than once");
+        }
+    }
+    for name in once {
+        let tool = tool_target(name)?;
+        let grant = grants.entry(tool.clone()).or_insert(RequestedGrant {
+            tool,
+            ask: None,
+            compensate: None,
+        });
+        grant.ask = Some(Ask::Once);
+    }
+    Ok(grants.into_values().collect())
+}
+
+/// Lines on where the kept script is from, what it replaces, and how the tools that only their
+/// server calls reads stop asking.
+fn origin(gateway: &Gateway, run: &RunId, kept: &Kept) -> anyhow::Result<String> {
+    let name = &kept.review.name;
+    let mut text = format!("From run {run}\n");
+    if gateway.reviews()?.iter().any(|it| it.review.name == *name) {
+        let _ = writeln!(text, "Replaces the current review of {name}");
+    }
+    for Grant {
+        server,
+        tool,
+        schema,
+        ..
+    } in &kept.claimed_reads
+    {
+        let called = escape_control(&format!("{server}.{tool}"));
+        let _ = writeln!(
+            text,
+            "{called} asks every time as a write: only its server says that it reads. If you know that it does, have this in policy.toml:\n[server.{server}.tool.{}]\nclass = \"read\"\nschema = \"{schema}\"",
+            toml_key(tool.as_str())
+        );
+    }
+    Ok(escape_keeping_layout(&gateway.redacted(&text)?))
+}
+
+fn toml_key(name: &str) -> String {
+    let is_bare = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    if name.chars().all(is_bare) {
+        return name.to_owned();
+    }
+    toml::Value::from(name).to_string()
+}
+
+/// Shows the review, with the lines of `origin` if it has any, and records it after a yes.
+fn ask_and_record(
+    gateway: &Gateway,
+    review: &Review,
+    source: &str,
+    origin: &str,
+) -> anyhow::Result<ExitCode> {
     // Stored and shown to agents as well.
-    let record = serde_json::to_value(&review)?;
+    let record = serde_json::to_value(review)?;
     refuse_plaintext_secrets(gateway, "contents of the manifest", &record)?;
 
-    let message = review_message(gateway, &review, &source)?;
+    let message = review_message(gateway, review, source, origin)?;
     if !ask_tty(&message, "A review needs an answer on a terminal.") {
         println!("not_reviewed name={}", review.name);
         return Ok(ExitCode::FAILURE);
     }
-    let hash = gateway.record_review(&review, &source)?;
+    let hash = gateway.record_review(review, source)?;
     println!("reviewed name={} review={hash}", review.name);
     Ok(ExitCode::SUCCESS)
 }
@@ -105,7 +220,12 @@ fn kind(review: &Review) -> &'static str {
     }
 }
 
-fn review_message(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<String> {
+fn review_message(
+    gateway: &Gateway,
+    review: &Review,
+    source: &str,
+    origin: &str,
+) -> anyhow::Result<String> {
     let effect = match review.kind {
         ReviewKind::Script => {
             "Any agent may then run exactly this text, with any input it chooses. It makes the granted calls with whatever arguments it makes of that input. One with ask=once is sent without asking you again, one with ask=every_time asks each time."
@@ -113,19 +233,19 @@ fn review_message(gateway: &Gateway, review: &Review, source: &str) -> anyhow::R
         ReviewKind::Skill => "Agents then get this text from search as instructions.",
     };
     Ok(format!(
-        "Approve the {} {}?\n{effect}\n{}",
+        "Approve the {} {}?\n{origin}{effect}\n{}",
         kind(review),
         review.name,
         details(gateway, review, source)?
     ))
 }
 
-/// What the review holds. Everything the manifest, a server or the text chose is escaped, and
-/// what one line shows cannot add another.
+/// What the review holds, with every secret redacted. Everything the manifest, a server or the
+/// text chose is escaped, and what one line shows cannot add another.
 fn details(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<String> {
     let mut text = format!(
         "Description: {}\nText hash: {}\n",
-        escape_control(&review.description),
+        escape_control(&gateway.redacted(&review.description)?),
         review.script
     );
     for grant in &review.grants {
@@ -137,7 +257,8 @@ fn details(gateway: &Gateway, review: &Review, source: &str) -> anyhow::Result<S
             "Runs: {name} under review {hash}, with its own grants"
         );
     }
-    let _ = write!(text, "Text:\n{}", escape_keeping_layout(source));
+    let source = escape_keeping_layout(&gateway.redacted(source)?);
+    let _ = write!(text, "Text:\n{source}");
     Ok(text)
 }
 

@@ -456,7 +456,7 @@ fn nothing_is_shown_while_a_stored_login_cannot_be_read() {
             "run": run,
             "status": "interrupted",
             "error": why,
-            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"),
+            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: {} resume {run}", notes.home.toolweir()),
             "dryRun": true,
         })
     );

@@ -268,7 +268,7 @@ fn interrupted_run_answers_with_its_id_and_writes_and_is_not_sent_again_on_resum
             "run": run,
             "status": "interrupted",
             "error": "sqlite error: disk full",
-            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: toolweir resume {run}"),
+            "next": format!("Do not execute the script again: that would repeat the writes it sent. Ask the user to run: {} resume {run}", home.toolweir()),
             "writes": [
                 { "step": "pay", "tool": "fake.write_once", "state": "done" },
                 { "step": "look", "tool": "fake.read_thing", "state": "intended" },

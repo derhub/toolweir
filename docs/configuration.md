@@ -259,7 +259,7 @@ seconds.
 | `fork <run> --at <step>` | Run again from a step |
 | `rollback <run>` | Undo a run's writes |
 | `purge` | Delete what is past retention |
-| `scripts review\|list\|show\|withdraw` | Reviewed scripts and skills |
+| `scripts review\|keep\|list\|show\|withdraw` | Reviewed scripts and skills |
 | `secret set <name>` | Store a secret |
 | `oauth login <server>` | Log in to a server |
 | `mcp`, `daemon start\|status\|stop\|attach` | Serve agents |
